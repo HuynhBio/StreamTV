@@ -1,0 +1,30 @@
+# Maintainer: StreamTV Contributors
+pkgname=streamtv
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight GPU-accelerated IPTV desktop player built with Rust, GPUI, and libmpv"
+arch=('x86_64')
+url="https://github.com/streamtv/streamtv"
+license=('MIT')
+depends=('mpv' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libxcb')
+optdepends=(
+  'ffmpeg: scheduled background recording and remuxing'
+  'acestream-engine: AceStream channel playback'
+)
+makedepends=('cargo' 'git')
+source=()
+sha256sums=()
+
+build() {
+  cd "${startdir}/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --release --locked
+}
+
+package() {
+  cd "${startdir}/../.."
+  install -Dm755 "target/release/streamtv" "${pkgdir}/usr/bin/streamtv"
+  install -Dm644 "packaging/linux/streamtv.desktop" "${pkgdir}/usr/share/applications/streamtv.desktop"
+  install -Dm644 "assets/logo.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/streamtv.svg"
+}
+

@@ -1,6 +1,7 @@
 //! StreamTV desktop shell: custom titlebar, left/right virtualized TV sidebar,
 //! M3U Manager, Settings, compact/frameless mode, always-on-top, numeric 0-9 zapping, and shortcuts.
 use super::pages::epg::EpgPage;
+use super::pages::epg_panel::TvEpgPanel;
 use super::pages::settings::SettingsPage;
 use super::pages::sources::SourcesPage;
 use super::pages::tv::TvSidebar;
@@ -28,8 +29,26 @@ pub struct UiState {
     pub compact: bool,
     pub always_on_top: bool,
     pub sidebar_open: bool,
+    pub epg_panel_open: bool,
 }
 impl Global for UiState {}
+
+pub fn toggle_epg_panel(cx: &mut App) {
+    let next = {
+        let ui = cx.default_global::<UiState>();
+        ui.epg_panel_open = !ui.epg_panel_open;
+        ui.epg_panel_open
+    };
+    store::update_settings(|s| s.show_epg_panel = next);
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            if next && a.route != Route::Tv {
+                a.route = Route::Tv;
+            }
+            cx.notify();
+        });
+    }
+}
 
 pub struct AppHandle(pub WeakEntity<AppView>);
 impl Global for AppHandle {}
@@ -41,18 +60,29 @@ pub fn go_to(route: Route, window: &mut Window, cx: &mut App) {
 }
 
 pub fn notify_catalog_changed(cx: &mut App) {
-    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| {
-            a.tv_sidebar.update(cx, |sb, cx| sb.reload(cx));
-            if let Some(ep) = &a.epg_page {
-                ep.update(cx, |p, cx| p.reload(cx));
-            }
-            if let Some(sp) = &a.sources_page {
-                sp.update(cx, |p, cx| p.reload(cx));
-            }
-            cx.notify();
-        });
-    }
+    cx.defer(|cx| {
+        let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) else {
+            return;
+        };
+        let (tv_sidebar, epg_panel, epg_page, sources_page) = {
+            let a = app.read(cx);
+            (
+                a.tv_sidebar.clone(),
+                a.epg_panel.clone(),
+                a.epg_page.clone(),
+                a.sources_page.clone(),
+            )
+        };
+        tv_sidebar.update(cx, |sb, cx| sb.reload(cx));
+        epg_panel.update(cx, |ep, cx| ep.reload(cx));
+        if let Some(ep) = epg_page {
+            ep.update(cx, |p, cx| p.reload(cx));
+        }
+        if let Some(sp) = sources_page {
+            sp.update(cx, |p, cx| p.reload(cx));
+        }
+        app.update(cx, |_, cx| cx.notify());
+    });
 }
 
 pub fn play_channel_with_history(ch: ChannelRecord, cx: &mut App) {
@@ -61,21 +91,53 @@ pub fn play_channel_with_history(ch: ChannelRecord, cx: &mut App) {
         .active_channel
         .as_ref()
         .map(|c| c.channel_key.clone());
-    if let Some(prev) = prev_key
-        && prev != ch.channel_key
-        && let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade())
-    {
-        app.update(cx, |a, _| {
-            a.previous_channel_key = Some(prev);
-        });
-    }
     let key = ch.channel_key.clone();
     player(cx).update(cx, |pl, cx| pl.play_channel(ch, None, cx));
-    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| {
-            a.tv_sidebar.read(cx).scroll_to_channel(&key);
-            cx.notify();
-        });
+    cx.defer(move |cx| {
+        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+            app.update(cx, |a, cx| {
+                if let Some(prev) = prev_key
+                    && prev != key
+                {
+                    a.previous_channel_key = Some(prev);
+                }
+                a.tv_sidebar.read(cx).scroll_to_channel(&key);
+                cx.notify();
+            });
+        }
+    });
+}
+
+pub fn step_channel(delta: isize, cx: &mut App) {
+    let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) else {
+        return;
+    };
+    let channels: Vec<ChannelRecord> = app.read(cx).tv_sidebar.read(cx).channels().to_vec();
+    if channels.is_empty() {
+        return;
+    }
+    let active_key = player(cx).read(cx).current.as_ref().map(|c| c.id.clone());
+    let cur_idx = active_key
+        .as_deref()
+        .and_then(|k| channels.iter().position(|c| c.channel_key == k));
+    let len = channels.len() as isize;
+    let next_idx = match cur_idx {
+        Some(i) => ((i as isize + delta).rem_euclid(len)) as usize,
+        None => 0,
+    };
+    play_channel_with_history(channels[next_idx].clone(), cx);
+}
+
+pub fn switch_previous_channel(cx: &mut App) {
+    let Some(prev_key) = cx
+        .try_global::<AppHandle>()
+        .and_then(|h| h.0.upgrade())
+        .and_then(|app| app.read(cx).previous_channel_key.clone())
+    else {
+        return;
+    };
+    if let Some(ch) = iptv_store::find_channel_by_key(&prev_key) {
+        play_channel_with_history(ch, cx);
     }
 }
 
@@ -168,6 +230,7 @@ impl Shell {
             compact: false,
             always_on_top: false,
             sidebar_open: true,
+            epg_panel_open: store::settings_snapshot().show_epg_panel,
         });
         crate::idle_inhibit::set_main_window(cx, window);
         crate::ui::pip::set_main_display(window, cx);
@@ -297,12 +360,14 @@ pub struct AppView {
     pub route: Route,
     focus: FocusHandle,
     tv_sidebar: Entity<TvSidebar>,
+    epg_panel: Entity<TvEpgPanel>,
     epg_page: Option<Entity<EpgPage>>,
     sources_page: Option<Entity<SourcesPage>>,
     settings_page: Option<Entity<SettingsPage>>,
     previous_channel_key: Option<String>,
     digit_buffer: String,
     digit_timer: Option<Task<()>>,
+    _sched_task: Task<()>,
 }
 
 impl AppView {
@@ -311,19 +376,38 @@ impl AppView {
         let _ = image_cache::init(cx);
 
         let tv_sidebar = cx.new(|cx| TvSidebar::new(window, cx));
+        let epg_panel = cx.new(TvEpgPanel::new);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+
+        // Background recording scheduler ticker (checks due scheduled recordings every 5s)
+        let _sched_task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let notices = blocking(crate::iptv::record::tick_scheduler).await;
+            if !notices.is_empty() {
+                let _ = this.update(cx, |app, cx| {
+                    for msg in notices {
+                        toast(cx, msg);
+                    }
+                    if let Some(ep) = &app.epg_page {
+                        ep.update(cx, |p, cx| p.reload(cx));
+                    }
+                });
+            }
+        });
 
         Self {
             route: Route::Tv,
             focus,
             tv_sidebar,
+            epg_panel,
             epg_page: None,
             sources_page: None,
             settings_page: None,
             previous_channel_key: None,
             digit_buffer: String::new(),
             digit_timer: None,
+            _sched_task,
         }
     }
 
@@ -334,16 +418,18 @@ impl AppView {
         if route == Route::Epg && self.epg_page.is_none() {
             self.epg_page = Some(cx.new(|cx| EpgPage::new(window, cx)));
         } else if route == Route::Epg
-            && let Some(ep) = &self.epg_page
+            && self.route != Route::Epg
+            && let Some(ep) = self.epg_page.clone()
         {
-            ep.update(cx, |p, cx| p.reload(cx));
+            cx.defer(move |cx| ep.update(cx, |p, cx| p.reload(cx)));
         }
         if route == Route::Sources && self.sources_page.is_none() {
             self.sources_page = Some(cx.new(|cx| SourcesPage::new(window, cx)));
         } else if route == Route::Sources
-            && let Some(sp) = &self.sources_page
+            && self.route != Route::Sources
+            && let Some(sp) = self.sources_page.clone()
         {
-            sp.update(cx, |p, cx| p.reload(cx));
+            cx.defer(move |cx| sp.update(cx, |p, cx| p.reload(cx)));
         }
         if route != Route::Tv {
             slot::clear_slot(window, cx);
@@ -501,20 +587,21 @@ impl AppView {
                 }
             }
             Some(Action::OpenEpg) => {
-                let next = if self.route == Route::Epg {
-                    Route::Tv
-                } else {
-                    Route::Epg
+                let next = {
+                    let ui = cx.default_global::<UiState>();
+                    ui.epg_panel_open = !ui.epg_panel_open;
+                    ui.epg_panel_open
                 };
-                self.go(next, window, cx);
+                store::update_settings(|s| s.show_epg_panel = next);
+                cx.notify();
             }
             Some(Action::Record) => {
-                toast(cx, t("Recording arrives in Phase 5"));
+                player(cx).update(cx, |pl, cx| pl.toggle_recording(cx));
             }
             Some(Action::Fullscreen) => toggle_fullscreen(window, cx),
             Some(Action::CompactMode) => toggle_compact(cx),
             Some(Action::AlwaysOnTop) => toggle_always_on_top(window, cx),
-            Some(Action::Pip) => pip::open(cx),
+            Some(Action::Pip) => pip::toggle(cx),
             Some(Action::ZoomIn) => {
                 store::update_settings(|s| s.ui_scale = store::ui_scale_step(s.ui_scale, 1));
                 apply_theme(Some(window), cx);
@@ -712,6 +799,40 @@ impl AppView {
                     .gap_1()
                     .child(
                         div()
+                            .id("toggle-epg-panel")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size_9()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .when(ui.epg_panel_open && self.route == Route::Tv, |d| d.bg(p.hover))
+                            .hover(move |s| s.bg(p.hover))
+                            .child(
+                                icon("panel-right").size_4().text_color(
+                                    if ui.epg_panel_open && self.route == Route::Tv {
+                                        p.accent
+                                    } else {
+                                        p.text
+                                    },
+                                ),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = {
+                                    let ui = cx.default_global::<UiState>();
+                                    ui.epg_panel_open = !ui.epg_panel_open;
+                                    ui.epg_panel_open
+                                };
+                                store::update_settings(|s| s.show_epg_panel = next);
+                                if next && this.route != Route::Tv {
+                                    this.route = Route::Tv;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
                             .id("win-pin")
                             .flex()
                             .flex_none()
@@ -732,9 +853,27 @@ impl AppView {
                             }),
                     )
                     .child(
-                        icon_button("win-pip", "picture-in-picture", cx).on_click(|_, _, cx| {
-                            pip::open(cx);
-                        }),
+                        div()
+                            .id("win-pip")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size_9()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .when(pip::is_open(cx), |d| d.bg(p.hover))
+                            .hover(move |s| s.bg(p.hover))
+                            .child(icon("picture-in-picture").size_4().text_color(
+                                if pip::is_open(cx) {
+                                    p.accent
+                                } else {
+                                    p.text
+                                },
+                            ))
+                            .on_click(|_, _, cx| {
+                                pip::toggle(cx);
+                            }),
                     )
                     .child(
                         icon_button("win-min", "minus", cx).on_click(|_, window, _| {
@@ -780,6 +919,7 @@ impl AppView {
     fn render_tv_body(&self, cx: &mut Context<Self>) -> Div {
         let ui = *cx.global::<UiState>();
         let show_sidebar = ui.sidebar_open && !ui.fullscreen && !ui.compact;
+        let show_epg = ui.epg_panel_open && !ui.fullscreen && !ui.compact;
         let side_right = store::settings_snapshot().sidebar_side == "right";
 
         let video_pane = div()
@@ -796,6 +936,9 @@ impl AppView {
             row = row.child(video_pane).child(self.tv_sidebar.clone());
         } else {
             row = row.child(video_pane);
+        }
+        if show_epg {
+            row = row.child(self.epg_panel.clone());
         }
         row
     }

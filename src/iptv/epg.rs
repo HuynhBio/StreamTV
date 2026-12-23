@@ -16,6 +16,249 @@ pub const MAX_EPG_BYTES: u64 = 64 * 1024 * 1024;
 /// Retention window for past programmes before automatic pruning (24 hours).
 const PAST_RETENTION_SECS: i64 = 24 * 3600;
 
+/// Built-in public community XMLTV EPG source preset.
+#[derive(Clone, Copy, Debug)]
+pub struct EpgPreset {
+    pub name: &'static str,
+    pub url: &'static str,
+    pub default_seeded: bool,
+}
+
+/// Curated public XMLTV EPG presets (Vietnam + International) available for 1-click import.
+pub const BUILTIN_EPG_PRESETS: &[EpgPreset] = &[
+    EpgPreset {
+        name: "Lịch Phát Sóng VN",
+        url: "https://lichphatsong.io.vn/epg.xml",
+        default_seeded: true,
+    },
+    EpgPreset {
+        name: "VNEPG",
+        url: "https://vnepg.site/epg.xml",
+        default_seeded: true,
+    },
+    EpgPreset {
+        name: "EPG.io.vn",
+        url: "https://epg.io.vn/epg.xml",
+        default_seeded: true,
+    },
+    EpgPreset {
+        name: "Open-EPG (VN)",
+        url: "https://www.open-epg.com/files/vietnam.xml.gz",
+        default_seeded: false,
+    },
+    EpgPreset {
+        name: "Free-EPG (VN)",
+        url: "https://free-epg.de/api/epg/vn.xml.gz",
+        default_seeded: false,
+    },
+    EpgPreset {
+        name: "EPGShare01 (VN)",
+        url: "https://epgshare01.online/epgshare01/epg_ripper_VN1.xml.gz",
+        default_seeded: false,
+    },
+    EpgPreset {
+        name: "EPG.pw (VN)",
+        url: "https://epg.pw/xmltv/epg_VN.xml.gz",
+        default_seeded: false,
+    },
+    EpgPreset {
+        name: "EPGShare01 (Global)",
+        url: "https://epgshare01.online/epgshare01/epg_ripper_ALL_SOURCES1.xml.gz",
+        default_seeded: false,
+    },
+];
+
+/// Curated EPG directory/index web pages that list downloadable `.xml` / `.xml.gz` guides.
+#[derive(Clone, Copy, Debug)]
+pub struct EpgDirectory {
+    pub name: &'static str,
+    pub url: &'static str,
+}
+
+pub const BUILTIN_EPG_DIRECTORIES: &[EpgDirectory] = &[
+    EpgDirectory {
+        name: "Open-EPG",
+        url: "https://www.open-epg.com/app/guides.php",
+    },
+    EpgDirectory {
+        name: "IPTV-EPG.org",
+        url: "https://iptv-epg.org/guides",
+    },
+    EpgDirectory {
+        name: "EPG.lat",
+        url: "https://epg.lat/files/",
+    },
+    EpgDirectory {
+        name: "EPGShare01",
+        url: "https://epgshare01.online/epgshare01/",
+    },
+];
+
+/// An XMLTV `.xml` or `.xml.gz` guide discovered from an online EPG directory page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredEpg {
+    pub name: String,
+    pub url: String,
+    pub is_gzip: bool,
+}
+
+fn is_xmltv_url_path(candidate: &str) -> Option<bool> {
+    let before_q = candidate.split(&['?', '#'][..]).next().unwrap_or(candidate);
+    let lower = before_q.to_ascii_lowercase();
+    if lower.ends_with(".xml.gz") {
+        Some(true)
+    } else if lower.ends_with(".xml") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn friendly_epg_name(u: &url::Url) -> String {
+    let fname = u
+        .path_segments()
+        .and_then(|mut segs| segs.next_back())
+        .unwrap_or("epg");
+    let stem = fname
+        .strip_suffix(".xml.gz")
+        .or_else(|| fname.strip_suffix(".XML.GZ"))
+        .or_else(|| fname.strip_suffix(".xml"))
+        .or_else(|| fname.strip_suffix(".XML"))
+        .unwrap_or(fname);
+    let clean = stem.replace(['_', '-'], " ").trim().to_string();
+    if clean.is_empty() {
+        u.host_str().unwrap_or("XMLTV EPG").to_string()
+    } else {
+        clean
+    }
+}
+
+/// Extracts all unique `.xml` and `.xml.gz` EPG URLs from an HTML directory/index page,
+/// supporting `<a href=...>`, `<input value=...>`, `data-url=...`, and bare `http(s)://` URLs.
+pub fn extract_xmltv_links(html: &str, base_url: &str) -> Vec<DiscoveredEpg> {
+    let Ok(base) = url::Url::parse(base_url.trim()) else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<DiscoveredEpg> = Vec::new();
+
+    let mut consider = |raw: &str| {
+        let trimmed = raw.trim().trim_matches(&['"', '\'', '(', ')', ',', ';'][..]);
+        if trimmed.is_empty()
+            || trimmed.starts_with("javascript:")
+            || trimmed.starts_with("mailto:")
+            || trimmed.starts_with('#')
+        {
+            return;
+        }
+        let unescaped = unescape_xml(trimmed);
+        let Some(is_gzip) = is_xmltv_url_path(&unescaped) else {
+            return;
+        };
+        let Ok(resolved) = base.join(&unescaped) else {
+            return;
+        };
+        if !matches!(resolved.scheme(), "http" | "https") || !resolved.has_host() {
+            return;
+        }
+        let url_str = resolved.to_string();
+        if seen.insert(url_str.to_ascii_lowercase()) {
+            out.push(DiscoveredEpg {
+                name: friendly_epg_name(&resolved),
+                url: url_str,
+                is_gzip,
+            });
+        }
+    };
+
+    // 1. Scan common HTML attribute values (`href=`, `value=`, `data-url=`, `data-clipboard-text=`)
+    let lower_html = html.to_ascii_lowercase();
+    for attr in ["href=", "value=", "data-url=", "data-clipboard-text="] {
+        let mut pos = 0usize;
+        while let Some(rel) = lower_html[pos..].find(attr) {
+            let val_start = pos + rel + attr.len();
+            let rest = &html[val_start..];
+            let trimmed_start = rest.trim_start();
+            let advance = rest.len() - trimmed_start.len();
+            if let Some(quote) = trimmed_start.chars().next().filter(|&c| c == '"' || c == '\'') {
+                let inner = &trimmed_start[1..];
+                if let Some(end) = inner.find(quote) {
+                    consider(&inner[..end]);
+                    pos = val_start + advance + 1 + end + 1;
+                    continue;
+                }
+            } else {
+                let end = trimmed_start
+                    .find(|c: char| c.is_whitespace() || c == '>' || c == '<')
+                    .unwrap_or(trimmed_start.len());
+                consider(&trimmed_start[..end]);
+                pos = val_start + advance + end;
+                continue;
+            }
+            pos = val_start;
+        }
+    }
+
+    // 2. Scan bare http:// and https:// URLs in text/JSON/tables
+    for scheme in ["https://", "http://"] {
+        let mut pos = 0usize;
+        while let Some(rel) = html[pos..].find(scheme) {
+            let start = pos + rel;
+            let tail = &html[start..];
+            let end = tail
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\' | '[' | ']' | '{' | '}')
+                })
+                .unwrap_or(tail.len());
+            consider(&tail[..end]);
+            pos = start + end.max(scheme.len());
+        }
+    }
+
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+/// Downloads an EPG directory/index page (e.g. Open-EPG, IPTV-EPG.org, EPG.lat) and returns
+/// all discovered `.xml` and `.xml.gz` links. Blocking — call on a background thread.
+pub fn discover_epg_links(directory_url: &str) -> Result<Vec<DiscoveredEpg>> {
+    let trimmed = directory_url.trim();
+    let u = url::Url::parse(trimmed).context("invalid EPG directory URL")?;
+    if !matches!(u.scheme(), "http" | "https") || !u.has_host() {
+        bail!("only http:// and https:// directory URLs are supported");
+    }
+    let bytes = crate::http::get_bytes_limited(trimmed, &[], 16 * 1024 * 1024)
+        .with_context(|| format!("failed to fetch EPG directory {trimmed}"))?;
+    let html = String::from_utf8_lossy(&bytes);
+    let links = extract_xmltv_links(&html, trimmed);
+    if links.is_empty() {
+        bail!("no .xml or .xml.gz EPG links found on this page");
+    }
+    Ok(links)
+}
+
+/// Registers the lightweight default EPG presets once on first launch (only when no EPG sources
+/// exist yet and the user hasn't already initialized/cleared them).
+pub fn seed_default_epg_sources() -> usize {
+    if crate::store::kv_get("epg_defaults_seeded").as_deref() == Some("1") {
+        return 0;
+    }
+    let existing = list_epg_sources();
+    if !existing.is_empty() {
+        crate::store::kv_set("epg_defaults_seeded", "1");
+        return 0;
+    }
+    let mut added = 0usize;
+    for preset in BUILTIN_EPG_PRESETS.iter().filter(|p| p.default_seeded) {
+        if upsert_epg_source(preset.name, preset.url, false, 0).is_ok() {
+            added += 1;
+        }
+    }
+    crate::store::kv_set("epg_defaults_seeded", "1");
+    added
+}
+
 /// SQLite DDL for EPG sources, channel aliases, and indexed programmes.
 pub const EPG_TABLES: &str = "\
 CREATE TABLE IF NOT EXISTS epg_sources (
@@ -25,6 +268,7 @@ CREATE TABLE IF NOT EXISTS epg_sources (
     is_local INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     offset_hours INTEGER NOT NULL DEFAULT 0,
+    stored_path TEXT,
     updated_at INTEGER NOT NULL DEFAULT 0,
     programme_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT
@@ -63,6 +307,7 @@ pub struct EpgSourceRecord {
     pub is_local: bool,
     pub enabled: bool,
     pub offset_hours: i32,
+    pub stored_path: Option<String>,
     pub updated_at: i64,
     pub programme_count: usize,
     pub last_error: Option<String>,
@@ -451,7 +696,7 @@ pub fn list_epg_sources() -> Vec<EpgSourceRecord> {
 
 pub(crate) fn list_epg_sources_in(conn: &Connection) -> Vec<EpgSourceRecord> {
     let Ok(mut st) = conn.prepare(
-        "SELECT id, name, location, is_local, enabled, offset_hours, updated_at, programme_count, last_error
+        "SELECT id, name, location, is_local, enabled, offset_hours, stored_path, updated_at, programme_count, last_error
          FROM epg_sources ORDER BY id ASC",
     ) else {
         return Vec::new();
@@ -464,9 +709,10 @@ pub(crate) fn list_epg_sources_in(conn: &Connection) -> Vec<EpgSourceRecord> {
             is_local: r.get::<_, i32>(3)? != 0,
             enabled: r.get::<_, i32>(4)? != 0,
             offset_hours: r.get(5)?,
-            updated_at: r.get(6)?,
-            programme_count: r.get::<_, i64>(7)?.max(0) as usize,
-            last_error: r.get(8)?,
+            stored_path: r.get(6)?,
+            updated_at: r.get(7)?,
+            programme_count: r.get::<_, i64>(8)?.max(0) as usize,
+            last_error: r.get(9)?,
         })
     })
     .map(|rows| rows.filter_map(Result::ok).collect())
@@ -515,13 +761,42 @@ pub fn set_epg_source_offset(id: i64, offset_hours: i32) -> Result<()> {
 }
 
 pub fn delete_epg_source(id: i64) -> Result<()> {
-    let mut conn = db().lock();
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM epg_programmes WHERE source_id = ?1", [id])?;
-    tx.execute("DELETE FROM epg_channels WHERE source_id = ?1", [id])?;
-    tx.execute("DELETE FROM epg_sources WHERE id = ?1", [id])?;
-    tx.commit()?;
+    let stored: Option<String> = db()
+        .lock()
+        .query_row(
+            "SELECT stored_path FROM epg_sources WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    {
+        let mut conn = db().lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM epg_programmes WHERE source_id = ?1", [id])?;
+        tx.execute("DELETE FROM epg_channels WHERE source_id = ?1", [id])?;
+        tx.execute("DELETE FROM epg_sources WHERE id = ?1", [id])?;
+        tx.commit()?;
+    }
+    if let Some(p) = stored {
+        crate::store::remove_managed_file(Path::new(&p), &crate::store::epg_store_dir());
+    }
     Ok(())
+}
+
+fn epg_ext(path_or_url: &str, bytes: &[u8]) -> &'static str {
+    let is_gz = (bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)
+        || path_or_url.to_ascii_lowercase().contains(".xml.gz");
+    if is_gz { "xml.gz" } else { "xml" }
+}
+
+fn set_epg_stored_path(id: i64, stored_path: &str) {
+    let _ = db().lock().execute(
+        "UPDATE epg_sources SET stored_path = ?2 WHERE id = ?1",
+        params![id, stored_path],
+    );
 }
 
 /// Saves parsed XMLTV data into SQLite for `source_id` and prunes expired programmes.
@@ -593,10 +868,16 @@ pub(crate) fn save_parsed_epg_in(
     Ok(kept)
 }
 
-/// Downloads or reads an EPG source (`.xml` or `.xml.gz`), parses it, and indexes it into SQLite.
+/// Downloads or reads an EPG source (`.xml` or `.xml.gz`), saves a managed local copy in
+/// `<data_dir>/sources/epg/`, parses it, and indexes it into SQLite.
 pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
     let bytes_res = if src.is_local {
-        let p = Path::new(&src.location);
+        let local_path = src
+            .stored_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_file())
+            .unwrap_or(&src.location);
+        let p = Path::new(local_path);
         let meta = std::fs::metadata(p).with_context(|| format!("cannot read {}", p.display()))?;
         if meta.len() > MAX_EPG_BYTES {
             bail!("EPG file exceeds maximum size limit");
@@ -608,8 +889,43 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
     };
 
     let bytes = match bytes_res {
-        Ok(b) => b,
+        Ok(b) => {
+            // Persist managed snapshot inside `<data_dir>/sources/epg/`
+            let epg_dir = crate::store::epg_store_dir();
+            let already_managed = src.is_local
+                && std::fs::canonicalize(Path::new(&src.location))
+                    .ok()
+                    .zip(std::fs::canonicalize(&epg_dir).ok())
+                    .is_some_and(|(p, d)| p.starts_with(&d));
+            if already_managed {
+                if src.stored_path.is_none() {
+                    set_epg_stored_path(src.id, &src.location);
+                }
+            } else if let Ok(saved) = crate::store::save_managed_file(
+                &epg_dir,
+                &src.location,
+                &src.name,
+                epg_ext(&src.location, &b),
+                &b,
+            ) {
+                set_epg_stored_path(src.id, &saved.to_string_lossy());
+            }
+            b
+        }
         Err(e) => {
+            // If offline for a remote EPG, re-index from our local managed copy if present
+            if !src.is_local
+                && let Some(cached) = src
+                    .stored_path
+                    .as_deref()
+                    .filter(|p| Path::new(p).is_file())
+                && let Ok(cached_bytes) = std::fs::read(cached)
+            {
+                let min_stop = now_unix() - PAST_RETENTION_SECS;
+                if let Ok(parsed) = parse_xmltv_bytes(&cached_bytes, min_stop) {
+                    let _ = save_parsed_epg(src.id, &parsed);
+                }
+            }
             let _ = db().lock().execute(
                 "UPDATE epg_sources SET last_error = ?2 WHERE id = ?1",
                 params![src.id, e.to_string()],
@@ -638,7 +954,8 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
     })
 }
 
-/// Imports a new EPG source from URL or local file and immediately indexes it.
+/// Imports a new EPG source from URL or local file into StreamTV's managed `<data_dir>/sources/epg/`
+/// folder and immediately indexes it into SQLite.
 pub fn import_epg_source(
     location: &str,
     name: Option<&str>,
@@ -672,7 +989,40 @@ pub fn import_epg_source(
                     .unwrap_or_else(|| "XMLTV EPG".into())
             }
         });
-    let id = upsert_epg_source(&display, trimmed, is_local, offset_hours)?;
+
+    // For local EPG files, copy into `<data_dir>/sources/epg/` first so we never read from the external source path again
+    let final_location = if is_local {
+        let p = Path::new(trimmed);
+        let meta = std::fs::metadata(p).with_context(|| format!("cannot read {}", p.display()))?;
+        if meta.len() > MAX_EPG_BYTES {
+            bail!("EPG file exceeds maximum size limit");
+        }
+        let bytes = std::fs::read(p).with_context(|| format!("failed to read {}", p.display()))?;
+        let epg_dir = crate::store::epg_store_dir();
+        let already_managed = std::fs::canonicalize(p)
+            .ok()
+            .zip(std::fs::canonicalize(&epg_dir).ok())
+            .is_some_and(|(cp, cd)| cp.starts_with(&cd));
+        let managed = if already_managed {
+            p.to_path_buf()
+        } else {
+            crate::store::save_managed_file(
+                &epg_dir,
+                trimmed,
+                &display,
+                epg_ext(trimmed, &bytes),
+                &bytes,
+            )?
+        };
+        managed.to_string_lossy().into_owned()
+    } else {
+        trimmed.to_string()
+    };
+
+    let id = upsert_epg_source(&display, &final_location, is_local, offset_hours)?;
+    if is_local {
+        set_epg_stored_path(id, &final_location);
+    }
     let src = list_epg_sources()
         .into_iter()
         .find(|s| s.id == id)
@@ -1000,6 +1350,71 @@ mod tests {
         let nn_shifted = now_next_for_channel_in(&conn, Some("vtv1hd"), "VTV1", now_ts, 1);
         assert!(nn_shifted.now.is_none());
         assert_eq!(nn_shifted.next.as_ref().unwrap().title, "Thời sự 19h & Tin tức");
+    }
+
+    #[test]
+    fn extracts_relative_and_absolute_xmltv_links_from_directory_html() {
+        // Apache autoindex style (e.g. https://epg.lat/files/)
+        let autoindex = r#"<html><body>
+            <a href="../">Parent Directory</a>
+            <a href="vietnam.xml.gz">vietnam.xml.gz</a>
+            <a href="epg_vn.xml">epg_vn.xml</a>
+            <a href="readme.txt">readme.txt</a>
+        </body></html>"#;
+        let lat = extract_xmltv_links(autoindex, "https://epg.lat/files/");
+        assert_eq!(lat.len(), 2);
+        assert!(lat.iter().any(|e| e.url == "https://epg.lat/files/vietnam.xml.gz" && e.is_gzip));
+        assert!(lat.iter().any(|e| e.url == "https://epg.lat/files/epg_vn.xml" && !e.is_gzip));
+
+        // Guides table / copy-input / bare text style (e.g. open-epg.com & iptv-epg.org)
+        let guides = r#"<table>
+            <tr><td>Vietnam</td><td><input value="https://www.open-epg.com/files/vietnam1.xml.gz"></td></tr>
+            <tr><td>VN</td><td>https://iptv-epg.org/files/epg-vn.xml.gz</td></tr>
+            <tr><td>Dup</td><td><a href="https://www.open-epg.com/files/vietnam1.xml.gz">DL</a></td></tr>
+        </table>"#;
+        let found = extract_xmltv_links(guides, "https://www.open-epg.com/app/guides.php");
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|e| e.url == "https://www.open-epg.com/files/vietnam1.xml.gz"));
+        assert!(found.iter().any(|e| e.url == "https://iptv-epg.org/files/epg-vn.xml.gz"));
+    }
+
+    #[test]
+    fn copies_local_epg_to_managed_storage_and_cleans_up_on_delete() {
+        let orig = std::env::temp_dir().join(format!(
+            "streamtv-epg-orig-{}.xml",
+            std::process::id()
+        ));
+        let now_str = Utc::now().format("%Y%m%d%H%M%S +0000").to_string();
+        let stop_str = (Utc::now() + chrono::Duration::hours(2))
+            .format("%Y%m%d%H%M%S +0000")
+            .to_string();
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><tv>
+            <channel id="vtv_local"><display-name>VTV Local</display-name></channel>
+            <programme start="{now_str}" stop="{stop_str}" channel="vtv_local"><title>Live Test</title></programme>
+            </tv>"#
+        );
+        std::fs::write(&orig, xml).unwrap();
+
+        let sum = import_epg_source(&orig.to_string_lossy(), Some("LocalEPGTest"), true, 0).unwrap();
+        assert_eq!(sum.programme_count, 1);
+
+        // Delete original file — StreamTV must still refresh from its managed copy!
+        std::fs::remove_file(&orig).unwrap();
+        let src = list_epg_sources()
+            .into_iter()
+            .find(|s| s.name == "LocalEPGTest")
+            .expect("saved epg source");
+        let stored = src.stored_path.as_deref().expect("stored_path set");
+        assert!(Path::new(stored).is_file());
+        assert!(Path::new(stored).starts_with(crate::store::epg_store_dir()));
+
+        let refreshed = refresh_epg_source(&src).unwrap();
+        assert_eq!(refreshed.programme_count, 1);
+
+        let stored_path = std::path::PathBuf::from(stored);
+        delete_epg_source(src.id).unwrap();
+        assert!(!stored_path.exists());
     }
 }
 

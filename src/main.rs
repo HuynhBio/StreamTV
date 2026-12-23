@@ -156,6 +156,7 @@ fn main() {
             .detach();
             cx.on_app_quit(|cx| {
                 idle_inhibit::release(cx);
+                iptv::record::shutdown_all_jobs();
                 iptv::acestream::shutdown_managed_engine();
                 std::future::ready(())
             })

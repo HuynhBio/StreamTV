@@ -14,6 +14,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("icons/hard-drive.svg", r#"<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>"#),
     ("icons/wifi.svg", r#"<path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/>"#),
     ("icons/panel-left.svg", r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#),
+    ("icons/panel-right.svg", r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#),
     ("icons/camera.svg", r#"<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>"#),
     ("icons/circle-dot.svg", r#"<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="1"/>"#),
     ("icons/external-link.svg", r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#),
@@ -32,6 +33,8 @@ const EXTRA: &[(&str, &str)] = &[
     ("icons/eye-off.svg", r#"<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>"#),
     ("icons/arrow-up.svg", r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#),
     ("icons/arrow-down.svg", r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#),
+    ("icons/chevron-left.svg", r#"<path d="m15 18-6-6 6-6"/>"#),
+    ("icons/chevron-right.svg", r#"<path d="m9 18 6-6-6-6"/>"#),
 ];
 
 pub struct Assets;

@@ -1,8 +1,11 @@
 //! Phase 4: XMLTV EPG Guide, Stream Health Checker, Hidden Groups, Multiple Favorite Lists,
 //! manual channel ordering, and local custom channel name/number editor.
 use crate::i18n::{t, tf};
-use crate::iptv::epg::{self, EpgProgramme, EpgSourceRecord};
+use crate::iptv::catchup;
+use crate::iptv::epg::{self, DiscoveredEpg, EpgProgramme, EpgSourceRecord};
 use crate::iptv::health::{self, HealthScanHandle, HealthScanSummary, HealthStatus};
+use crate::iptv::merge::fold_vietnamese;
+use crate::iptv::record::{self, ScheduleStatus, ScheduledRecording};
 use crate::iptv::store::{self as iptv_store, ChannelQuery, ChannelRecord, FavoriteListRecord};
 use crate::store;
 use crate::ui::widgets::*;
@@ -15,6 +18,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EpgTab {
     Guide,
+    Recordings,
     Health,
     Organize,
 }
@@ -26,6 +30,9 @@ pub struct EpgPage {
     show_sources_drawer: bool,
     epg_name_input: Entity<InputState>,
     epg_url_input: Entity<InputState>,
+    dir_filter_input: Entity<InputState>,
+    discovered_from: Option<String>,
+    discovered_epgs: Vec<DiscoveredEpg>,
     prog_search_input: Entity<InputState>,
     epg_busy: Option<String>,
     channels: Vec<ChannelRecord>,
@@ -33,6 +40,8 @@ pub struct EpgPage {
     selected_channel_key: Option<String>,
     selected_schedule: Vec<EpgProgramme>,
     search_results: Vec<EpgProgramme>,
+    // Scheduled recordings state
+    scheduled_recs: Vec<ScheduledRecording>,
     // Health & Groups state
     all_groups: Vec<(String, usize, bool)>,
     scan_group: Option<String>,
@@ -62,7 +71,10 @@ impl EpgPage {
             InputState::new(window, cx).placeholder(t("EPG name (optional)"))
         });
         let epg_url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t("XMLTV URL (.xml or .xml.gz)"))
+            InputState::new(window, cx).placeholder(t("XMLTV URL (.xml / .xml.gz) or directory page"))
+        });
+        let dir_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Filter discovered EPGs (e.g. vietnam, vn, sports)…"))
         });
         let prog_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("Search programmes…"))
@@ -87,6 +99,15 @@ impl EpgPage {
             |this: &mut Self, _, ev: &InputEvent, _, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.add_epg_url(cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &dir_filter_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         ));
@@ -124,6 +145,9 @@ impl EpgPage {
             show_sources_drawer: false,
             epg_name_input,
             epg_url_input,
+            dir_filter_input,
+            discovered_from: None,
+            discovered_epgs: Vec::new(),
             prog_search_input,
             epg_busy: None,
             channels: Vec::new(),
@@ -131,6 +155,7 @@ impl EpgPage {
             selected_channel_key: None,
             selected_schedule: Vec::new(),
             search_results: Vec::new(),
+            scheduled_recs: Vec::new(),
             all_groups: Vec::new(),
             scan_group: None,
             scan_handle: None,
@@ -150,6 +175,7 @@ impl EpgPage {
             scroll_schedule: ScrollHandle::new(),
             _subs: subs,
         };
+        epg::seed_default_epg_sources();
         epg::sync_epg_urls_from_playlists();
         page.reload(cx);
         if page.epg_sources.is_empty() {
@@ -168,6 +194,7 @@ impl EpgPage {
         self.epg_now_map = epg::current_programmes_map(offset);
         self.all_groups = iptv_store::list_all_groups_with_visibility();
         self.fav_lists = iptv_store::list_favorite_lists();
+        self.scheduled_recs = record::list_scheduled_recordings();
         if let Some(lid) = self.selected_fav_list
             && !self.fav_lists.iter().any(|l| l.id == lid)
         {
@@ -268,6 +295,70 @@ impl EpgPage {
         self.editing_membership = iptv_store::favorite_list_membership(&ch.channel_key);
         self.editing_channel = Some(ch);
         cx.notify();
+    }
+
+    fn discover_directory(&mut self, name: String, url: String, cx: &mut Context<Self>) {
+        if self.epg_busy.is_some() {
+            return;
+        }
+        self.epg_busy = Some(tf!("Scanning {0}…", name));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let url_bg = url.clone();
+            let res = blocking(move || epg::discover_epg_links(&url_bg)).await;
+            let _ = this.update(cx, |page, cx| {
+                page.epg_busy = None;
+                match res {
+                    Ok(items) => {
+                        let count = items.len();
+                        page.discovered_from = Some(name.clone());
+                        page.discovered_epgs = items;
+                        toast(cx, tf!("Found {0} EPG guides on {1}", count, name));
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        toast(cx, tf!("EPG directory scan failed: {0}", e));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn add_epg_preset(&mut self, name: String, url: String, cx: &mut Context<Self>) {
+        if self.epg_busy.is_some() {
+            return;
+        }
+        self.epg_busy = Some(tf!("Refreshing {0}…", name));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res =
+                blocking(move || epg::import_epg_source(&url, Some(&name), false, 0)).await;
+            let _ = this.update(cx, |page, cx| {
+                page.epg_busy = None;
+                match res {
+                    Ok(sum) => {
+                        toast(
+                            cx,
+                            tf!(
+                                "Loaded EPG {0} ({1} channels, {2} programmes)",
+                                sum.source_name,
+                                sum.channel_count,
+                                sum.programme_count
+                            ),
+                        );
+                        page.reload(cx);
+                        crate::ui::app::notify_catalog_changed(cx);
+                    }
+                    Err(e) => {
+                        toast(cx, tf!("EPG load failed: {0}", e));
+                        page.reload(cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn add_epg_url(&mut self, cx: &mut Context<Self>) {
@@ -401,6 +492,7 @@ impl EpgPage {
         if self.epg_busy.is_some() {
             return;
         }
+        epg::seed_default_epg_sources();
         epg::sync_epg_urls_from_playlists();
         let sources: Vec<EpgSourceRecord> = epg::list_epg_sources()
             .into_iter()
@@ -583,10 +675,255 @@ impl EpgPage {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text2)
+                            .mr_1()
+                            .child(t("Built-in EPG presets:").to_string()),
+                    )
+                    .children(epg::BUILTIN_EPG_PRESETS.iter().enumerate().map(|(i, pr)| {
+                        let added = self.epg_sources.iter().any(|s| s.location == pr.url);
+                        let p_name = pr.name;
+                        let p_url = pr.url;
+                        pill_chip(
+                            SharedString::from(format!("epg-preset-{i}")),
+                            if added {
+                                format!("✓ {}", pr.name)
+                            } else {
+                                format!("+ {}", pr.name)
+                            },
+                            added,
+                            cx,
+                            cx.listener(move |this, _, _, cx| {
+                                if !busy {
+                                    this.add_epg_preset(p_name.into(), p_url.into(), cx);
+                                }
+                            }),
+                        )
+                    })),
+            )
+            // Built-in EPG online directory scanner (Open-EPG, IPTV-EPG.org, EPG.lat, EPGShare01)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text2)
+                            .mr_1()
+                            .child(t("Browse EPG directories:").to_string()),
+                    )
+                    .children(epg::BUILTIN_EPG_DIRECTORIES.iter().enumerate().map(|(i, dir)| {
+                        let active = self.discovered_from.as_deref() == Some(dir.name);
+                        let d_name = dir.name.to_string();
+                        let d_url = dir.url.to_string();
+                        pill_chip(
+                            SharedString::from(format!("epg-dir-{i}")),
+                            dir.name.to_string(),
+                            active,
+                            cx,
+                            cx.listener(move |this, _, _, cx| {
+                                if !busy {
+                                    this.discover_directory(d_name.clone(), d_url.clone(), cx);
+                                }
+                            }),
+                        )
+                    })),
+            )
+            .when(!self.discovered_epgs.is_empty(), |d| {
+                let q = fold_vietnamese(self.dir_filter_input.read(cx).value().trim());
+                let filtered: Vec<&DiscoveredEpg> = self
+                    .discovered_epgs
+                    .iter()
+                    .filter(|item| {
+                        q.is_empty()
+                            || fold_vietnamese(&item.name).contains(&q)
+                            || item.url.to_ascii_lowercase().contains(&q)
+                    })
+                    .collect();
+                let shown_count = filtered.len();
+                let total_count = self.discovered_epgs.len();
+                let from_lbl = self.discovered_from.clone().unwrap_or_default();
+
+                d.child(
+                    div()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(tf!(
+                                            "{0}: showing {1}/{2} guides",
+                                            from_lbl,
+                                            shown_count,
+                                            total_count
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(260.))
+                                                .child(Input::new(&self.dir_filter_input)),
+                                        )
+                                        .child(
+                                            icon_button("epg-dir-close", "x", cx).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.discovered_epgs.clear();
+                                                    this.discovered_from = None;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("epg-dir-results")
+                                .max_h(px(210.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .when(filtered.is_empty(), |box_d| {
+                                    box_d.child(
+                                        div()
+                                            .py_4()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(p.text3)
+                                            .child(t("No matching EPG files").to_string()),
+                                    )
+                                })
+                                .children(filtered.into_iter().take(120).enumerate().map(
+                                    |(idx, item)| {
+                                        let added =
+                                            self.epg_sources.iter().any(|s| s.location == item.url);
+                                        let i_name = item.name.clone();
+                                        let i_url = item.url.clone();
+                                        div()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text)
+                                                                    .truncate()
+                                                                    .child(item.name.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1()
+                                                                    .rounded_sm()
+                                                                    .bg(p.chip)
+                                                                    .text_xs()
+                                                                    .text_color(p.text3)
+                                                                    .child(if item.is_gzip {
+                                                                        ".xml.gz"
+                                                                    } else {
+                                                                        ".xml"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text3)
+                                                            .truncate()
+                                                            .child(item.url.clone()),
+                                                    ),
+                                            )
+                                            .child(action_btn(
+                                                SharedString::from(format!("epg-dir-add-{idx}")),
+                                                if added { "check" } else { "plus" },
+                                                if added { t("Reload") } else { t("Add") },
+                                                !added,
+                                                cx,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if !busy {
+                                                        this.add_epg_preset(
+                                                            i_name.clone(),
+                                                            i_url.clone(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }),
+                                            ))
+                                    },
+                                )),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
                     .items_center()
                     .gap_2()
                     .child(div().w(px(200.)).child(Input::new(&self.epg_name_input)))
                     .child(div().flex_1().child(Input::new(&self.epg_url_input)))
+                    .child(action_btn(
+                        "epg-scan-url",
+                        "search",
+                        t("Scan page"),
+                        false,
+                        cx,
+                        cx.listener(move |this, _, _, cx| {
+                            if !busy {
+                                let url = this.epg_url_input.read(cx).value().trim().to_string();
+                                if !url.is_empty() {
+                                    let host = url::Url::parse(&url)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string))
+                                        .unwrap_or_else(|| "Directory".into());
+                                    this.discover_directory(host, url, cx);
+                                }
+                            }
+                        }),
+                    ))
                     .child(action_btn(
                         "epg-add-url",
                         "plus",
@@ -1031,7 +1368,7 @@ impl EpgPage {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .when_some(selected_channel, |d, ch| {
+                .when_some(selected_channel.clone(), |d, ch| {
                     let ch_play = ch.clone();
                     d.child(
                         div()
@@ -1131,7 +1468,7 @@ impl EpgPage {
                                                 SharedString::from(format!("epg-slot-{i}")),
                                                 prog,
                                                 now_ts,
-                                                None,
+                                                selected_channel.clone(),
                                                 false,
                                                 cx,
                                             )
@@ -1153,6 +1490,223 @@ impl EpgPage {
         }
 
         root
+    }
+
+    fn render_recordings_tab(&self, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
+        let active_jobs = record::active_job_count();
+        let rec_dir = record::recordings_dir();
+        let rec_dir_str = rec_dir.to_string_lossy().into_owned();
+        let rec_dir_open = rec_dir.clone();
+
+        let header = div()
+            .p_4()
+            .rounded_xl()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(t("Recording Scheduler").to_string()),
+                            )
+                            .when(active_jobs > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(rgb(0xdc2626))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(white())
+                                        .child(tf!("{0} recording", active_jobs)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text2)
+                            .truncate()
+                            .child(tf!("Output folder: {0}", rec_dir_str)),
+                    ),
+            )
+            .child(action_btn(
+                "rec-open-dir",
+                "folder-open",
+                t("Open folder"),
+                false,
+                cx,
+                move |_, _, _| {
+                    let _ = open::that_detached(&rec_dir_open);
+                },
+            ));
+
+        let list = div()
+            .p_4()
+            .rounded_xl()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(self.scheduled_recs.is_empty(), |d| {
+                d.child(
+                    div()
+                        .py_8()
+                        .text_center()
+                        .text_sm()
+                        .text_color(p.text2)
+                        .child(
+                            t("No scheduled recordings yet. Click 'Schedule' on any upcoming programme in the EPG Guide.")
+                                .to_string(),
+                        ),
+                )
+            })
+            .children(self.scheduled_recs.iter().map(|rec| {
+                let id = rec.id;
+                let st = rec.status_enum();
+                let (st_label, st_color) = match st {
+                    ScheduleStatus::Pending => (t("Pending"), rgb(0x3b82f6)),
+                    ScheduleStatus::Recording => (t("Recording"), rgb(0xef4444)),
+                    ScheduleStatus::Done => (t("Done"), rgb(0x22c55e)),
+                    ScheduleStatus::Failed => (t("Failed"), rgb(0xf97316)),
+                    ScheduleStatus::Cancelled => (t("Cancelled"), rgb(0x9ca3af)),
+                };
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_lg()
+                    .bg(p.surface2)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(st_color)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(white())
+                                            .child(st_label.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(rec.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text2)
+                                    .child(format!(
+                                        "{} · {} {} – {}",
+                                        rec.channel_name,
+                                        format_day(rec.start_ts),
+                                        format_hm(rec.start_ts),
+                                        format_hm(rec.stop_ts)
+                                    )),
+                            )
+                            .when_some(rec.output_path.clone(), |d, path| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text3)
+                                        .truncate()
+                                        .child(path),
+                                )
+                            })
+                            .when_some(rec.last_error.clone(), |d, err| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xf87171))
+                                        .truncate()
+                                        .child(err),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(st == ScheduleStatus::Recording, |d| {
+                                d.child(action_btn(
+                                    SharedString::from(format!("rec-stop-{id}")),
+                                    "square",
+                                    t("Stop"),
+                                    false,
+                                    cx,
+                                    cx.listener(move |this, _, _, cx| {
+                                        record::stop_background_job(id);
+                                        this.reload(cx);
+                                    }),
+                                ))
+                            })
+                            .child(
+                                icon_button(
+                                    SharedString::from(format!("rec-del-{id}")),
+                                    "trash-2",
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = record::delete_scheduled_recording(id);
+                                    this.reload(cx);
+                                })),
+                            ),
+                    )
+            }));
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                page_scroll("epg-rec-scroll", &self.scroll_main)
+                    .flex_col()
+                    .child(div().flex().flex_col().gap_4().pb_6().child(header).child(list)),
+            )
     }
 
     fn render_health_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1368,7 +1922,7 @@ impl EpgPage {
                                     .hover(move |s| s.bg(p.hover))
                             })
                             .child(icon(if hide_dead { "eye-off" } else { "eye" }).size_3p5())
-                            .child(t("Hide dead channels").to_string())
+                            .child(t("Hide dead channels & sources").to_string())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 store::update_settings(|s| {
                                     s.hide_dead_channels = !s.hide_dead_channels;
@@ -1991,6 +2545,7 @@ impl Render for EpgPage {
         let p = pal(cx);
         let tabs = [
             (EpgTab::Guide, "calendar", "EPG Guide"),
+            (EpgTab::Recordings, "circle-dot", "Recordings"),
             (EpgTab::Health, "activity", "Health & Groups"),
             (EpgTab::Organize, "star", "Lists & Channels"),
         ];
@@ -2046,6 +2601,7 @@ impl Render for EpgPage {
             )
             .child(match self.tab {
                 EpgTab::Guide => self.render_guide_tab(cx),
+                EpgTab::Recordings => self.render_recordings_tab(cx),
                 EpgTab::Health => self.render_health_tab(cx),
                 EpgTab::Organize => self.render_organize_tab(cx),
             })
@@ -2062,6 +2618,7 @@ fn render_programme_card(
 ) -> Stateful<Div> {
     let p = pal(cx);
     let live = prog.is_live_at(now_ts);
+    let is_past = prog.stop_ts <= now_ts;
     let progress = prog.progress_at(now_ts);
     let time_range = format!(
         "{} – {}",
@@ -2069,6 +2626,40 @@ fn render_programme_card(
         format_hm(prog.stop_ts)
     );
     let day_label = format_day(prog.start_ts);
+
+    // Resolve Catch-up URL when this is a past programme on a channel declaring catchup metadata.
+    let catchup_target = if is_past {
+        watch_channel.as_ref().and_then(|ch| {
+            ch.catchup.as_deref()?;
+            let streams = iptv_store::playable_channel_streams(ch.id);
+            let idx = iptv_store::preferred_stream_index(&streams, ch.last_stream_key.as_deref());
+            let live_url = streams.get(idx)?.url.as_str();
+            let url = catchup::build_catchup_url(
+                live_url,
+                ch.catchup.as_deref(),
+                ch.catchup_source.as_deref(),
+                prog.start_ts,
+                prog.stop_ts,
+            )?;
+            Some((ch.clone(), prog.title.clone(), url))
+        })
+    } else {
+        None
+    };
+
+    let schedule_target = (!is_past).then(|| {
+        watch_channel.as_ref().map(|ch| {
+            (
+                ch.channel_key.clone(),
+                ch.name.clone(),
+                prog.title.clone(),
+                prog.start_ts,
+                prog.stop_ts,
+            )
+        })
+    }).flatten();
+
+    let id_str = id.clone();
 
     div()
         .id(id)
@@ -2141,19 +2732,66 @@ fn render_programme_card(
                             )
                         }),
                 )
-                .when_some(watch_channel, |d, ch| {
-                    d.child(action_btn(
-                        SharedString::from(format!("epg-play-sr-{}", ch.id)),
-                        "play-fill",
-                        t("Watch"),
-                        false,
-                        cx,
-                        move |_, window, cx| {
-                            crate::ui::app::play_channel_with_history(ch.clone(), cx);
-                            crate::ui::app::go_to(crate::ui::app::Route::Tv, window, cx);
-                        },
-                    ))
-                }),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(catchup_target, |d, (ch, title, url)| {
+                            d.child(action_btn(
+                                SharedString::from(format!("{id_str}-cu")),
+                                "history",
+                                t("Catch-up"),
+                                true,
+                                cx,
+                                move |_, window, cx| {
+                                    crate::player::controller::player(cx).update(cx, |pl, cx| {
+                                        pl.play_catchup(ch.clone(), &title, url.clone(), cx);
+                                    });
+                                    crate::ui::app::go_to(crate::ui::app::Route::Tv, window, cx);
+                                },
+                            ))
+                        })
+                        .when_some(schedule_target, |d, (ck, cname, title, s_ts, e_ts)| {
+                            d.child(action_btn(
+                                SharedString::from(format!("{id_str}-rec")),
+                                "circle-dot",
+                                t("Schedule"),
+                                false,
+                                cx,
+                                move |_, _, cx| {
+                                    match record::add_scheduled_recording(
+                                        &ck, &cname, &title, s_ts, e_ts,
+                                    ) {
+                                        Ok(_) => {
+                                            toast(cx, tf!("Scheduled recording: {0}", title));
+                                            crate::ui::app::notify_catalog_changed(cx);
+                                        }
+                                        Err(e) => toast(cx, format!("{e}")),
+                                    }
+                                },
+                            ))
+                        })
+                        .when(show_channel_tag, |d| {
+                            d.when_some(watch_channel.clone(), |d2, ch| {
+                                d2.child(action_btn(
+                                    SharedString::from(format!("{id_str}-play")),
+                                    "play-fill",
+                                    t("Watch"),
+                                    false,
+                                    cx,
+                                    move |_, window, cx| {
+                                        crate::ui::app::play_channel_with_history(ch.clone(), cx);
+                                        crate::ui::app::go_to(
+                                            crate::ui::app::Route::Tv,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                            })
+                        }),
+                ),
         )
         .child(
             div()

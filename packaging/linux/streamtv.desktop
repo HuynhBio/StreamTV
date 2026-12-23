@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=StreamTV
+GenericName=IPTV Player
+Comment=Lightweight GPU-accelerated IPTV desktop player with EPG, failover mirrors, and recording
+Exec=streamtv %U
+Icon=streamtv
+Terminal=false
+Categories=AudioVideo;Video;TV;Player;
+MimeType=audio/x-mpegurl;application/vnd.apple.mpegurl;application/x-mpegurl;
+StartupWMClass=streamtv
+Keywords=IPTV;TV;M3U;M3U8;EPG;XMLTV;Live;
+

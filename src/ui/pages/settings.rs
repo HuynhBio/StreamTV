@@ -36,6 +36,7 @@ pub struct SettingsPage {
     timeout_input: Entity<InputState>,
     external_input: Entity<InputState>,
     ffmpeg_input: Entity<InputState>,
+    rec_template_input: Entity<InputState>,
     detected_players: Vec<crate::external::DetectedPlayer>,
     ffmpeg_found: Option<bool>,
     acestream_found: Option<bool>,
@@ -93,6 +94,12 @@ impl SettingsPage {
         let ffmpeg_input = make_input(
             s.ffmpeg_path.clone(),
             "ffmpeg (from PATH)",
+            window,
+            cx,
+        );
+        let rec_template_input = make_input(
+            s.recording_template.clone(),
+            "{channel}_{date}_{time}",
             window,
             cx,
         );
@@ -191,6 +198,25 @@ impl SettingsPage {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &rec_template_input,
+            window,
+            |_, st, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let v = st.read(cx).value().trim().to_string();
+                    store::update_settings(|s| {
+                        s.recording_template = if v.is_empty() {
+                            "{channel}_{date}_{time}".into()
+                        } else {
+                            v
+                        };
+                    });
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Saved"));
+                    }
+                }
+            },
+        ));
 
         let mut page = Self {
             section: Section::Appearance,
@@ -204,6 +230,7 @@ impl SettingsPage {
             timeout_input,
             external_input,
             ffmpeg_input,
+            rec_template_input,
             detected_players: Vec::new(),
             ffmpeg_found: None,
             acestream_found: None,
@@ -539,9 +566,22 @@ impl SettingsPage {
         ));
 
         col = col.child(toggle_row(
+            "pip-on-top",
+            t("PiP always on top"),
+            None,
+            s.pip_always_on_top,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.pip_always_on_top = on);
+                crate::ui::pip::apply_always_on_top(cx);
+                cx.refresh_windows();
+            },
+        ));
+
+        col = col.child(toggle_row(
             "hide-dead-ch",
-            t("Hide dead channels"),
-            Some(t("Hide channels marked Dead by Stream Health Check from the TV sidebar")),
+            t("Hide dead channels & sources"),
+            Some(t("Hide dead channels, dead backup stream sources, and failed playlists")),
             s.hide_dead_channels,
             cx,
             |on, _, cx| {
@@ -713,6 +753,139 @@ impl SettingsPage {
                         .child(Input::new(&self.ffmpeg_input)),
                 ),
         );
+
+        // Recording output folder, filename template & format
+        let rec_dir_actual = crate::iptv::record::recordings_dir();
+        let rec_dir_disp = rec_dir_actual.to_string_lossy().into_owned();
+        let rec_dir_open = rec_dir_actual.clone();
+        let rec_formats = [("ts", "TS"), ("mp4", "MP4"), ("mkv", "MKV")];
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded_xl()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child(t("Recording folder & format").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text2)
+                                        .truncate()
+                                        .child(rec_dir_disp),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(small_btn("rec-choose-dir", t("Browse…"), cx, |_, cx| {
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some(t("Choose recording folder").into()),
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        if let Ok(Ok(Some(paths))) = rx.await
+                                            && let Some(dir) = paths.into_iter().next()
+                                        {
+                                            let s = dir.to_string_lossy().into_owned();
+                                            store::update_settings(|st| st.recording_dir = s);
+                                            let _ = cx.update(|cx| {
+                                                toast(cx, t("Saved"));
+                                                cx.refresh_windows();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }))
+                                .child(small_btn(
+                                    "rec-open-folder",
+                                    t("Open folder"),
+                                    cx,
+                                    move |_, _| {
+                                        let _ = open::that_detached(&rec_dir_open);
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(360.))
+                                .child(Input::new(&self.rec_template_input)),
+                        )
+                        .child(div().flex().gap_1p5().children(rec_formats.into_iter().map(
+                            |(val, lbl)| {
+                                let active = s.recording_format == val;
+                                choice_btn(
+                                    SharedString::from(format!("recfmt-{val}")),
+                                    lbl,
+                                    active,
+                                    cx,
+                                    move |_, cx| {
+                                        store::update_settings(|st| {
+                                            st.recording_format = val.into()
+                                        });
+                                        cx.refresh_windows();
+                                    },
+                                )
+                            },
+                        ))),
+                ),
+        );
+
+        // Timeshift RAM buffer size
+        let ts_sizes: &[u32] = &[64, 128, 256, 512];
+        col = col.child(setting_row(
+            t("Timeshift buffer"),
+            Some(t("RAM buffer for pausing and rewinding live TV streams")),
+            div()
+                .flex()
+                .gap_2()
+                .children(ts_sizes.iter().copied().map(|mb| {
+                    let active = s.timeshift_mb == mb;
+                    choice_btn(
+                        SharedString::from(format!("tsbuf-{mb}")),
+                        &format!("{mb} MB"),
+                        active,
+                        cx,
+                        move |_, cx| {
+                            store::update_settings(|st| st.timeshift_mb = mb);
+                            cx.refresh_windows();
+                        },
+                    )
+                })),
+            cx,
+        ));
 
         col
     }
@@ -1044,6 +1217,9 @@ impl SettingsPage {
         let dir = store::data_dir();
         let dir_str = dir.to_string_lossy().into_owned();
         let dir_open = dir.clone();
+        let src_dir = store::sources_store_dir();
+        let src_dir_str = src_dir.to_string_lossy().into_owned();
+        let src_dir_open = src_dir.clone();
         let portable = store::is_portable();
         let mpv_ready = mpv::available();
 
@@ -1099,6 +1275,45 @@ impl SettingsPage {
                     .border_1()
                     .border_color(p.border)
                     .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(t("Managed sources folder (Playlists & EPG)").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text2)
+                                    .truncate()
+                                    .child(src_dir_str),
+                            ),
+                    )
+                    .child(
+                        pill("open-src-store-dir", Some("folder-open"), "Open folder", cx)
+                            .on_click(move |_, _, _| {
+                                let _ = open::that_detached(&src_dir_open);
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
                     .flex_col()
                     .gap_1()
                     .child(
@@ -1116,6 +1331,133 @@ impl SettingsPage {
                         })
                         .to_string(),
                     )),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(t("Backup & Restore").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text2)
+                                    .child(
+                                        t("Export or restore all playlists, EPG sources, favorites, custom lists, hidden groups, and settings.")
+                                            .to_string(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(small_btn("bk-export-json", t("Export Backup (JSON)"), cx, |_, cx| {
+                                let dir = store::data_dir();
+                                let rx = cx.prompt_for_new_path(&dir, Some("streamtv-backup.json"));
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(path))) = rx.await {
+                                        let p_str = path.to_string_lossy().into_owned();
+                                        let res = blocking(move || {
+                                            crate::iptv::backup::export_json_file(&path)
+                                        })
+                                        .await;
+                                        let _ = cx.update(|cx| match res {
+                                            Ok(()) => toast(cx, tf!("Backup exported to {0}", p_str)),
+                                            Err(e) => toast(cx, tf!("Backup failed: {0}", e)),
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }))
+                            .child(small_btn("bk-import-json", t("Import Backup (JSON)"), cx, |_, cx| {
+                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: false,
+                                    prompt: Some(t("Import StreamTV JSON backup").into()),
+                                });
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(paths))) = rx.await
+                                        && let Some(path) = paths.into_iter().next()
+                                    {
+                                        let res = blocking(move || {
+                                            crate::iptv::backup::import_json_file(&path)
+                                        })
+                                        .await;
+                                        let _ = cx.update(|cx| match res {
+                                            Ok(sum) => {
+                                                toast(
+                                                    cx,
+                                                    tf!(
+                                                        "Restored {0} playlists, {1} EPG sources, {2} channel states, {3} lists",
+                                                        sum.sources,
+                                                        sum.epg_sources,
+                                                        sum.channel_states,
+                                                        sum.favorite_lists
+                                                    ),
+                                                );
+                                                crate::ui::app::notify_catalog_changed(cx);
+                                                cx.refresh_windows();
+                                            }
+                                            Err(e) => toast(cx, tf!("Restore failed: {0}", e)),
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }))
+                            .child(small_btn("bk-export-m3u", t("Export M3U8"), cx, |_, cx| {
+                                let dir = store::data_dir();
+                                let rx = cx.prompt_for_new_path(&dir, Some("streamtv-channels.m3u8"));
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(path))) = rx.await {
+                                        let res = blocking(move || {
+                                            crate::iptv::backup::export_m3u8_file(&path, false)
+                                        })
+                                        .await;
+                                        let _ = cx.update(|cx| match res {
+                                            Ok(n) => toast(cx, tf!("Exported {0} channels to M3U8", n)),
+                                            Err(e) => toast(cx, tf!("Export failed: {0}", e)),
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }))
+                            .child(small_btn("bk-export-fav-m3u", t("Export Favorites M3U8"), cx, |_, cx| {
+                                let dir = store::data_dir();
+                                let rx = cx.prompt_for_new_path(&dir, Some("streamtv-favorites.m3u8"));
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(path))) = rx.await {
+                                        let res = blocking(move || {
+                                            crate::iptv::backup::export_m3u8_file(&path, true)
+                                        })
+                                        .await;
+                                        let _ = cx.update(|cx| match res {
+                                            Ok(n) => toast(cx, tf!("Exported {0} channels to M3U8", n)),
+                                            Err(e) => toast(cx, tf!("Export failed: {0}", e)),
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
+                    ),
             )
             .child(
                 div()

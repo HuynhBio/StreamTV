@@ -74,36 +74,56 @@ pub struct HealthScanSummary {
     pub cancelled: bool,
 }
 
+/// Probes every failover stream of a channel, returning the channel's overall `(HealthStatus, latency_ms)`
+/// along with individual `(stream_key, HealthStatus, latency_ms)` results for every mirror source.
+pub fn probe_channel_streams_detailed(
+    streams: &[ChannelStreamRecord],
+    agent: &ureq::Agent,
+    udpxy: Option<&str>,
+) -> (HealthStatus, u32, Vec<(String, HealthStatus, u32)>) {
+    if streams.is_empty() {
+        return (HealthStatus::Dead, 0, Vec::new());
+    }
+    let mut per_stream = Vec::with_capacity(streams.len());
+    let mut best: Option<(HealthStatus, u32)> = None;
+    for st in streams {
+        let (status, ms) = if st
+            .options
+            .drm_scheme
+            .is_some_and(DrmScheme::is_unsupported_hardware_drm)
+        {
+            (HealthStatus::Dead, 0)
+        } else {
+            probe_single_stream(st, agent, udpxy)
+        };
+        per_stream.push((st.stream_key.clone(), status, ms));
+        best = match (best, status) {
+            (None, s) => Some((s, ms)),
+            (Some((HealthStatus::Ok, b_ms)), HealthStatus::Ok) => {
+                Some((HealthStatus::Ok, b_ms.min(ms)))
+            }
+            (Some((HealthStatus::Ok, b_ms)), _) => Some((HealthStatus::Ok, b_ms)),
+            (_, HealthStatus::Ok) => Some((HealthStatus::Ok, ms)),
+            (Some((HealthStatus::Slow, b_ms)), _) => Some((HealthStatus::Slow, b_ms)),
+            (_, HealthStatus::Slow) => Some((HealthStatus::Slow, ms)),
+            (Some((HealthStatus::Dead, b_ms)), HealthStatus::Dead) => {
+                Some((HealthStatus::Dead, b_ms))
+            }
+        };
+    }
+    let (overall, latency) = best.unwrap_or((HealthStatus::Dead, 0));
+    (overall, latency, per_stream)
+}
+
 /// Probes a single channel's failover streams and returns its best `(HealthStatus, latency_ms)`.
+#[cfg(test)]
 pub fn probe_channel_streams(
     streams: &[ChannelStreamRecord],
     agent: &ureq::Agent,
     udpxy: Option<&str>,
 ) -> (HealthStatus, u32) {
-    if streams.is_empty() {
-        return (HealthStatus::Dead, 0);
-    }
-    let mut best: Option<(HealthStatus, u32)> = None;
-    for st in streams {
-        if st
-            .options
-            .drm_scheme
-            .is_some_and(DrmScheme::is_unsupported_hardware_drm)
-        {
-            continue;
-        }
-        let (status, ms) = probe_single_stream(st, agent, udpxy);
-        match status {
-            HealthStatus::Ok => return (HealthStatus::Ok, ms),
-            HealthStatus::Slow => {
-                if best.is_none() {
-                    best = Some((HealthStatus::Slow, ms));
-                }
-            }
-            HealthStatus::Dead => {}
-        }
-    }
-    best.unwrap_or((HealthStatus::Dead, 0))
+    let (status, ms, _) = probe_channel_streams_detailed(streams, agent, udpxy);
+    (status, ms)
 }
 
 fn probe_single_stream(
@@ -225,8 +245,11 @@ pub fn run_health_scan(
                 let Some((channel_key, streams)) = jobs.get(idx) else {
                     break;
                 };
-                let (status, latency_ms) =
-                    probe_channel_streams(streams, &agent, udpxy.as_deref());
+                let (status, latency_ms, per_stream) =
+                    probe_channel_streams_detailed(streams, &agent, udpxy.as_deref());
+                for (skey, st, ms) in per_stream {
+                    let _ = iptv_store::set_stream_health(&skey, st, ms);
+                }
                 let _ = iptv_store::set_channel_health(channel_key, status, latency_ms);
                 match status {
                     HealthStatus::Ok => ok_cnt.fetch_add(1, Ordering::Relaxed),
@@ -294,6 +317,8 @@ mod tests {
             url: format!("http://{addr}{path}"),
             kind: StreamKind::Http,
             options: StreamOptions::default(),
+            health_status: None,
+            health_latency_ms: 0,
         };
 
         let (st_ok, _) = probe_channel_streams(&[make("/ok")], &agent, None);

@@ -54,6 +54,12 @@ pub struct Settings {
     pub external_player: String,
     pub ffmpeg_path: String,
     pub recording_dir: String,
+    /// Filename template for recordings (placeholders: `{channel}`, `{title}`, `{date}`, `{time}`).
+    pub recording_template: String,
+    /// Recording container format: `"ts"` | `"mp4"` | `"mkv"`.
+    pub recording_format: String,
+    /// Live Timeshift RAM buffer size in MiB (16..=512).
+    pub timeshift_mb: u32,
 
     // Network & Platform
     pub proxy: String,
@@ -74,6 +80,8 @@ pub struct Settings {
     // EPG & Channel management
     /// Global EPG time shift in hours (-12..=+12).
     pub epg_offset_hours: i32,
+    /// Show the right-side EPG schedule panel alongside the TV video player.
+    pub show_epg_panel: bool,
     /// Hide channels marked as dead by Stream Health Check.
     pub hide_dead_channels: bool,
 
@@ -106,6 +114,9 @@ impl Default for Settings {
             external_player: String::new(),
             ffmpeg_path: String::new(),
             recording_dir: String::new(),
+            recording_template: "{channel}_{date}_{time}".into(),
+            recording_format: "ts".into(),
+            timeshift_mb: 128,
             proxy: String::new(),
             ipv4_only: false,
             stream_timeout_secs: 8,
@@ -116,6 +127,7 @@ impl Default for Settings {
             acestream_path: String::new(),
             display_server: "auto".into(),
             epg_offset_hours: 0,
+            show_epg_panel: true,
             hide_dead_channels: false,
             shortcuts: HashMap::new(),
         }
@@ -201,6 +213,10 @@ fn normalize_settings(s: &mut Settings) {
     s.volume = s.volume.clamp(0.0, 150.0);
     s.stream_timeout_secs = s.stream_timeout_secs.clamp(3, 60);
     s.epg_offset_hours = s.epg_offset_hours.clamp(-12, 12);
+    s.timeshift_mb = s.timeshift_mb.clamp(16, 512);
+    if !matches!(s.recording_format.as_str(), "ts" | "mp4" | "mkv") {
+        s.recording_format = "ts".into();
+    }
 }
 
 pub fn settings_snapshot() -> Arc<Settings> {
@@ -282,6 +298,78 @@ pub fn data_dir() -> PathBuf {
     .clone()
 }
 
+/// Dedicated managed storage root for locally saved copies of imported playlists & EPG feeds.
+pub fn sources_store_dir() -> PathBuf {
+    let d = data_dir().join("sources");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Dedicated managed directory for saved playlist files (`.m3u`, `.m3u8`, `.txt`).
+pub fn playlists_store_dir() -> PathBuf {
+    let d = sources_store_dir().join("playlists");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Dedicated managed directory for saved EPG XMLTV files (`.xml`, `.xml.gz`).
+pub fn epg_store_dir() -> PathBuf {
+    let d = sources_store_dir().join("epg");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Atomically writes `bytes` into `dir` using a deterministic safe filename derived from `key`
+/// and `preferred_name` + `ext`, returning the managed file path.
+pub fn save_managed_file(
+    dir: &std::path::Path,
+    key: &str,
+    preferred_name: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let safe = crate::iptv::record::sanitize_filename(preferred_name);
+    let short: String = safe.chars().take(48).collect();
+    let hash = fnv1a64(key.as_bytes());
+    let clean_ext = ext.trim().trim_start_matches('.');
+    let file_name = if clean_ext.is_empty() {
+        format!("{short}_{hash:016x}")
+    } else {
+        format!("{short}_{hash:016x}.{clean_ext}")
+    };
+    let dest = dir.join(file_name);
+    let tmp = dir.join(format!(".{hash:016x}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&tmp, &dest)?;
+    Ok(dest)
+}
+
+/// Removes a managed file only if it lives inside `allowed_dir` (never deletes arbitrary user files).
+pub fn remove_managed_file(path: &std::path::Path, allowed_dir: &std::path::Path) {
+    let Ok(p_canon) = std::fs::canonicalize(path) else {
+        return;
+    };
+    let Ok(d_canon) = std::fs::canonicalize(allowed_dir) else {
+        return;
+    };
+    if p_canon.starts_with(&d_canon) && p_canon.is_file() {
+        let _ = std::fs::remove_file(p_canon);
+    }
+}
+
 #[cfg(not(test))]
 fn system_data_dir() -> PathBuf {
     if let Some(root) = portable_root_dir() {
@@ -304,9 +392,10 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
 
 fn all_tables_sql() -> String {
     format!(
-        "{TABLES}\n{}\n{}",
+        "{TABLES}\n{}\n{}\n{}",
         crate::iptv::store::IPTV_TABLES,
-        crate::iptv::epg::EPG_TABLES
+        crate::iptv::epg::EPG_TABLES,
+        crate::iptv::record::RECORDING_TABLES
     )
 }
 

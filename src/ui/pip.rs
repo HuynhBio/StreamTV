@@ -1,6 +1,11 @@
-//! Multi-monitor Picture-in-Picture window for StreamTV.
+//! Optimized multi-monitor Picture-in-Picture window for StreamTV:
+//! remembers exact position/size/monitor, enforces OS always-on-top, provides compact hover controls
+//! (channel up/down, play/pause, mute, mirror switch, 16:9 size presets, pin, return), and stops
+//! main-window video repaints while active.
+use crate::i18n::{t, tf};
 use crate::player::controller::{KeyboardFeedback, Player, player};
 use crate::player::view::PlayerView;
+use crate::store;
 use crate::ui::*;
 
 #[derive(Default)]
@@ -11,8 +16,21 @@ pub struct PipView {
     view: Entity<PlayerView>,
     player: Entity<Player>,
     focus: FocusHandle,
+    last_hud_sig: (Option<String>, bool, bool, i32, usize, usize),
+    _player_sub: Subscription,
     _bounds: Subscription,
     save_bounds: Option<Task<()>>,
+}
+
+fn hud_sig(pl: &Player) -> (Option<String>, bool, bool, i32, usize, usize) {
+    (
+        pl.current.as_ref().map(|c| c.id.clone()),
+        pl.paused,
+        pl.muted,
+        pl.volume.round() as i32,
+        pl.active_stream_idx,
+        pl.streams.len(),
+    )
 }
 
 const BOUNDS_KEY: &str = "pip_window";
@@ -24,6 +42,12 @@ const MIN_SIZE: Size<Pixels> = Size {
     width: px(256.),
     height: px(144.),
 };
+const SIZE_PRESETS: &[(f32, f32)] = &[(384., 216.), (480., 270.), (640., 360.)];
+
+struct SavedPipBounds {
+    bounds: Bounds<Pixels>,
+    display_uuid: Option<String>,
+}
 
 fn save_bounds(window: &Window, cx: &App) {
     let b = window.bounds();
@@ -39,14 +63,25 @@ fn save_bounds(window: &Window, cx: &App) {
         "w": f32::from(b.size.width), "h": f32::from(b.size.height),
         "display": display,
     });
-    crate::store::kv_set(BOUNDS_KEY, &v.to_string());
+    store::kv_set(BOUNDS_KEY, &v.to_string());
 }
 
-fn saved_size() -> Option<Size<Pixels>> {
-    let v: serde_json::Value = serde_json::from_str(&crate::store::kv_get(BOUNDS_KEY)?).ok()?;
+fn load_saved_bounds() -> Option<SavedPipBounds> {
+    let v: serde_json::Value = serde_json::from_str(&store::kv_get(BOUNDS_KEY)?).ok()?;
     let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| px(x as f32));
     let sz = size(f("w")?, f("h")?);
-    (sz.width >= MIN_SIZE.width && sz.height >= MIN_SIZE.height).then_some(sz)
+    if sz.width < MIN_SIZE.width || sz.height < MIN_SIZE.height {
+        return None;
+    }
+    let origin = point(f("x")?, f("y")?);
+    let display_uuid = v
+        .get("display")
+        .and_then(|d| d.as_str())
+        .map(str::to_string);
+    Some(SavedPipBounds {
+        bounds: Bounds::new(origin, sz),
+        display_uuid,
+    })
 }
 
 #[derive(Default)]
@@ -63,8 +98,47 @@ pub(crate) fn set_main_display(window: &Window, cx: &mut App) {
     }
 }
 
-fn bottom_right_bounds(cx: &App) -> (Bounds<Pixels>, Option<DisplayId>) {
-    let sz = saved_size().unwrap_or(DEFAULT_SIZE);
+/// Restores the saved PiP position & size clamped inside its monitor's visible bounds,
+/// or places PiP cleanly at the bottom-right corner of the main display on first use.
+fn resolved_pip_bounds(cx: &App) -> (Bounds<Pixels>, Option<DisplayId>) {
+    if let Some(saved) = load_saved_bounds() {
+        let displays = cx.displays();
+        let target_display = saved
+            .display_uuid
+            .as_deref()
+            .and_then(|uuid| {
+                displays
+                    .iter()
+                    .find(|d| d.uuid().is_ok_and(|id| id.to_string() == uuid))
+            })
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|d| d.visible_bounds().intersects(&saved.bounds))
+            })
+            .cloned()
+            .or_else(|| cx.primary_display());
+
+        if let Some(d) = target_display {
+            let vb = d.visible_bounds();
+            let w = saved
+                .bounds
+                .size
+                .width
+                .clamp(MIN_SIZE.width, (vb.size.width - px(24.)).max(MIN_SIZE.width));
+            let h = saved
+                .bounds
+                .size
+                .height
+                .clamp(MIN_SIZE.height, (vb.size.height - px(24.)).max(MIN_SIZE.height));
+            let max_x = (vb.origin.x + vb.size.width - w).max(vb.origin.x);
+            let max_y = (vb.origin.y + vb.size.height - h).max(vb.origin.y);
+            let x = saved.bounds.origin.x.clamp(vb.origin.x, max_x);
+            let y = saved.bounds.origin.y.clamp(vb.origin.y, max_y);
+            return (Bounds::new(point(x, y), size(w, h)), Some(d.id()));
+        }
+    }
+
     let target_display = cx
         .try_global::<MainDisplay>()
         .and_then(|m| m.0)
@@ -73,8 +147,10 @@ fn bottom_right_bounds(cx: &App) -> (Bounds<Pixels>, Option<DisplayId>) {
     match target_display {
         Some(d) => {
             let b = d.visible_bounds();
-            let w = sz.width.min((b.size.width - px(48.)).max(MIN_SIZE.width));
-            let h = sz
+            let w = DEFAULT_SIZE
+                .width
+                .min((b.size.width - px(48.)).max(MIN_SIZE.width));
+            let h = DEFAULT_SIZE
                 .height
                 .min((b.size.height - px(48.)).max(MIN_SIZE.height));
             let clamped = Size {
@@ -87,13 +163,17 @@ fn bottom_right_bounds(cx: &App) -> (Bounds<Pixels>, Option<DisplayId>) {
             );
             (Bounds::new(origin, clamped), Some(d.id()))
         }
-        None => (Bounds::new(point(px(80.), px(80.)), sz), None),
+        None => (Bounds::new(point(px(80.), px(80.)), DEFAULT_SIZE), None),
     }
 }
 
 pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<PipWindow>()
         .and_then(|p| p.0.as_ref().map(|(handle, _)| *handle))
+}
+
+pub fn is_open(cx: &App) -> bool {
+    handle(cx).is_some()
 }
 
 pub fn main_window(cx: &App) -> Option<AnyWindowHandle> {
@@ -106,13 +186,33 @@ fn owner(cx: &App) -> Option<Entity<Player>> {
         .and_then(|p| p.0.as_ref().map(|(_, player)| player.clone()))
 }
 
+/// Toggles Picture-in-Picture on or off.
+pub fn toggle(cx: &mut App) {
+    if let Some(h) = handle(cx) {
+        let _ = h.update(cx, |_, window, cx| return_to_main(window, cx));
+    } else {
+        open(cx);
+    }
+}
+
+/// Applies the current `Settings::pip_always_on_top` flag to an already-open PiP window.
+pub fn apply_always_on_top(cx: &mut App) {
+    let on_top = store::settings_snapshot().pip_always_on_top;
+    if let Some(h) = handle(cx) {
+        let _ = h.update(cx, |_, window, _| {
+            let _ = set_window_always_on_top(window, on_top);
+        });
+    }
+}
+
 pub fn open(cx: &mut App) {
     let active = player(cx);
     if let Some(h) = handle(cx) {
         let _ = h.update(cx, |_, window, _| window.activate_window());
         return;
     }
-    let (bounds, display_id) = bottom_right_bounds(cx);
+    let on_top = store::settings_snapshot().pip_always_on_top;
+    let (bounds, display_id) = resolved_pip_bounds(cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
@@ -127,6 +227,7 @@ pub fn open(cx: &mut App) {
         ..Default::default()
     };
     let res = gpui_kit::open_window(opts, cx, |window, cx| {
+        let _ = set_window_always_on_top(window, on_top);
         let pl = active.clone();
         let view = cx.new(|cx| {
             let mut v = PlayerView::new(pl.clone(), cx);
@@ -136,6 +237,15 @@ pub fn open(cx: &mut App) {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         cx.new(|cx| {
+            let init_sig = hud_sig(pl.read(cx));
+            // Only re-render PipView chrome when playback metadata changes (not on every 60fps frame!)
+            let _player_sub = cx.observe(&pl, |this: &mut PipView, pl, cx| {
+                let sig = hud_sig(pl.read(cx));
+                if sig != this.last_hud_sig {
+                    this.last_hud_sig = sig;
+                    cx.notify();
+                }
+            });
             let _bounds = cx.observe_window_bounds(window, |this: &mut PipView, window, cx| {
                 this.save_bounds = Some(cx.spawn_in(window, async move |_, cx| {
                     cx.background_executor()
@@ -148,6 +258,8 @@ pub fn open(cx: &mut App) {
                 view,
                 player: pl,
                 focus,
+                last_hud_sig: init_sig,
+                _player_sub,
                 _bounds,
                 save_bounds: None,
             }
@@ -157,6 +269,7 @@ pub fn open(cx: &mut App) {
         Ok((h, _)) => {
             cx.set_global(PipWindow(Some((h, active.clone()))));
             let _ = h.update(cx, |_, window, cx| {
+                let _ = set_window_always_on_top(window, on_top);
                 crate::idle_inhibit::set_pip_window(cx, Some(window));
             });
             active.update(cx, |p, cx| p.set_in_pip(true, cx));
@@ -173,6 +286,17 @@ pub fn close(window: &mut Window, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Closes PiP and restores/activates the main StreamTV window.
+pub fn return_to_main(window: &mut Window, cx: &mut App) {
+    close(window, cx);
+    if let Some(main) = main_window(cx) {
+        let _ = main.update(cx, |_, w, _| {
+            crate::ui::app::restore_window(w);
+            w.activate_window();
+        });
+    }
+}
+
 fn clear(cx: &mut App) {
     let previous = owner(cx);
     cx.set_global(PipWindow(None));
@@ -181,6 +305,17 @@ fn clear(cx: &mut App) {
     }
     crate::idle_inhibit::set_pip_window(cx, None);
     player(cx).update(cx, |p, cx| p.refresh_idle_guard(cx));
+}
+
+fn cycle_pip_size(window: &mut Window, cx: &mut App) {
+    let cur_w = f32::from(window.bounds().size.width);
+    let next = SIZE_PRESETS
+        .iter()
+        .copied()
+        .find(|&(w, _)| w > cur_w + 24.0)
+        .unwrap_or(SIZE_PRESETS[0]);
+    window.resize(size(px(next.0), px(next.1)));
+    save_bounds(window, cx);
 }
 
 /// Toggles the OS "always on top" flag for `window` (native Win32 `HWND_TOPMOST` on Windows).
@@ -349,7 +484,7 @@ fn placeholder() -> impl IntoElement {
         .justify_center()
         .gap_3()
         .child(icon("picture-in-picture").size_8().text_color(white()))
-        .child(crate::i18n::t("Playing in picture-in-picture").to_string())
+        .child(t("Playing in picture-in-picture").to_string())
         .child(
             div()
                 .id("return-from-pip")
@@ -360,10 +495,10 @@ fn placeholder() -> impl IntoElement {
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.25)))
                 .cursor_pointer()
                 .text_sm()
-                .child(crate::i18n::t("Return to player").to_string())
+                .child(t("Return to player").to_string())
                 .on_click(|_, _, cx| {
                     if let Some(h) = handle(cx) {
-                        let _ = h.update(cx, |_, window, cx| close(window, cx));
+                        let _ = h.update(cx, |_, window, cx| return_to_main(window, cx));
                     }
                 }),
         )
@@ -373,20 +508,51 @@ impl PipView {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         use crate::shortcuts::{self, Action};
         if ev.keystroke.key.eq_ignore_ascii_case("escape") {
-            close(window, cx);
+            return_to_main(window, cx);
+            cx.stop_propagation();
             return;
         }
-        let settings = crate::store::settings_snapshot();
+        let settings = store::settings_snapshot();
         const PIP_ACTIONS: &[Action] = &[
             Action::PlayPause,
             Action::VolumeUp,
             Action::VolumeDown,
             Action::Mute,
+            Action::ChannelUp,
+            Action::ChannelDown,
+            Action::PreviousChannel,
+            Action::NextStreamSource,
             Action::ReloadStream,
+            Action::Record,
             Action::Screenshot,
             Action::RotateVideo,
+            Action::Pip,
         ];
         let matched = shortcuts::match_in(&settings.shortcuts, PIP_ACTIONS, ev);
+        match matched {
+            Some(Action::Pip) => {
+                return_to_main(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            Some(Action::ChannelUp) => {
+                crate::ui::app::step_channel(1, cx);
+                cx.stop_propagation();
+                return;
+            }
+            Some(Action::ChannelDown) => {
+                crate::ui::app::step_channel(-1, cx);
+                cx.stop_propagation();
+                return;
+            }
+            Some(Action::PreviousChannel) => {
+                crate::ui::app::switch_previous_channel(cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
+
         let space = !ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.alt
             && !ev.keystroke.modifiers.platform
@@ -406,7 +572,9 @@ impl PipView {
                     pl.show_keyboard_feedback(KeyboardFeedback::Volume(pl.volume), cx);
                 }
                 Some(Action::Mute) => pl.toggle_mute_with_feedback(cx),
+                Some(Action::NextStreamSource) => pl.next_stream(cx),
                 Some(Action::ReloadStream) => pl.reload(cx),
+                Some(Action::Record) => pl.toggle_recording(cx),
                 Some(Action::Screenshot) => pl.screenshot(cx),
                 Some(Action::RotateVideo) => pl.cycle_rotation(),
                 None if space && !ev.is_held => pl.toggle_pause_with_feedback(cx),
@@ -423,6 +591,32 @@ impl PipView {
 
 impl Render for PipView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let on_top = store::settings_snapshot().pip_always_on_top;
+        let (title, ch_num, paused, muted, volume, is_live, stream_count, stream_idx) = {
+            let pl = self.player.read(cx);
+            (
+                pl.current
+                    .as_ref()
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| "StreamTV".into()),
+                pl.active_channel
+                    .as_ref()
+                    .map(|c| c.number)
+                    .filter(|&n| n > 0),
+                pl.paused,
+                pl.muted,
+                pl.volume,
+                pl.is_live(),
+                pl.streams.len(),
+                pl.active_stream_idx,
+            )
+        };
+        let pl_play = self.player.clone();
+        let pl_reload = self.player.clone();
+        let pl_mute = self.player.clone();
+        let pl_src = self.player.clone();
+
         div()
             .id("pip")
             .group("pip")
@@ -435,50 +629,186 @@ impl Render for PipView {
             .relative()
             .size_full()
             .bg(black())
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.16))
             .child(self.view.clone())
+            // Top hover bar: channel title + size cycle + pin + expand + close
             .child(
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(32.))
+                    .h(px(34.))
+                    .px_1p5()
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
+                    .gap_1()
                     .invisible()
                     .group_hover("pip", |s| s.visible())
                     .bg(linear_gradient(
                         180.,
-                        linear_color_stop(hsla(0., 0., 0., 0.6), 0.),
+                        linear_color_stop(hsla(0., 0., 0., 0.78), 0.),
                         linear_color_stop(hsla(0., 0., 0., 0.), 1.),
                     ))
                     .child(
                         div()
-                            .pl_1()
-                            .child(crate::player::view::expand_button(self.player.clone())),
-                    )
-                    .child(
-                        div()
                             .id("pip-drag")
                             .flex_1()
+                            .min_w_0()
                             .h_full()
-                            .window_control_area(WindowControlArea::Drag),
+                            .px_1p5()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .window_control_area(WindowControlArea::Drag)
+                            .when(is_live, |d| {
+                                d.child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(0xef4444)))
+                            })
+                            .when_some(ch_num, |d, num| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(hsla(0., 0., 1., 0.85))
+                                        .child(format!("#{num}")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(white())
+                                    .truncate()
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
-                            .id("pip-close")
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .size(px(32.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
-                            .child(icon("x").size_4().text_color(white()))
-                            .on_click(|_, window, cx| {
-                                cx.stop_propagation();
-                                close(window, cx);
-                            }),
+                            .gap_0p5()
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(pip_icon_btn("pip-size", "square", false, p.accent, |_, window, cx| {
+                                cycle_pip_size(window, cx);
+                            }))
+                            .child(pip_icon_btn("pip-pin", "pin", on_top, p.accent, |_, window, cx| {
+                                let next = !store::settings_snapshot().pip_always_on_top;
+                                store::update_settings(|s| s.pip_always_on_top = next);
+                                let _ = set_window_always_on_top(window, next);
+                                cx.refresh_windows();
+                            }))
+                            .child(crate::player::view::expand_button(self.player.clone()))
+                            .child(
+                                div()
+                                    .id("pip-close")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(28.))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0xdc2626)))
+                                    .child(icon("x").size_4().text_color(white()))
+                                    .on_click(|_, window, cx| {
+                                        cx.stop_propagation();
+                                        close(window, cx);
+                                    }),
+                            ),
+                    ),
+            )
+            // Bottom hover mini-controls: prev/play/next/reload/mute/mirror
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(38.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .invisible()
+                    .group_hover("pip", |s| s.visible())
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(hsla(0., 0., 0., 0.), 0.),
+                        linear_color_stop(hsla(0., 0., 0., 0.82), 1.),
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(pip_icon_btn("pip-prev", "chevron-left", false, p.accent, |_, _, cx| {
+                                crate::ui::app::step_channel(-1, cx);
+                            }))
+                            .child(pip_icon_btn(
+                                "pip-play",
+                                if paused { "play-fill" } else { "pause-fill" },
+                                false,
+                                p.accent,
+                                move |_, _, cx| {
+                                    pl_play.update(cx, |pl, cx| pl.toggle_pause(cx));
+                                },
+                            ))
+                            .child(pip_icon_btn("pip-next", "chevron-right", false, p.accent, |_, _, cx| {
+                                crate::ui::app::step_channel(1, cx);
+                            }))
+                            .child(pip_icon_btn("pip-reload", "refresh-cw", false, p.accent, move |_, _, cx| {
+                                pl_reload.update(cx, |pl, cx| pl.reload(cx));
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(stream_count > 1, |d| {
+                                d.child(
+                                    div()
+                                        .id("pip-next-src")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(hsla(0., 0., 1., 0.16))
+                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.28)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(white())
+                                        .child(tf!("Source {0}/{1}", stream_idx + 1, stream_count))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            pl_src.update(cx, |pl, cx| pl.next_stream(cx));
+                                        }),
+                                )
+                            })
+                            .child(pip_icon_btn(
+                                "pip-mute",
+                                if muted || volume <= 0.0 {
+                                    "volume-x"
+                                } else {
+                                    "volume-2"
+                                },
+                                false,
+                                p.accent,
+                                move |_, _, cx| {
+                                    pl_mute.update(cx, |pl, cx| pl.toggle_mute_with_feedback(cx));
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(hsla(0., 0., 1., 0.85))
+                                    .w(px(32.))
+                                    .child(format!("{volume:.0}%")),
+                            ),
                     ),
             )
             .child(pip_resize_handle("pip-rz-t", ResizeEdge::Top))
@@ -490,6 +820,35 @@ impl Render for PipView {
             .child(pip_resize_handle("pip-rz-bl", ResizeEdge::BottomLeft))
             .child(pip_resize_handle("pip-rz-br", ResizeEdge::BottomRight))
     }
+}
+
+fn pip_icon_btn(
+    id: &'static str,
+    ico: &'static str,
+    active: bool,
+    accent: Hsla,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded_md()
+        .cursor_pointer()
+        .when(active, |d| d.bg(hsla(0., 0., 1., 0.16)))
+        .hover(|s| s.bg(hsla(0., 0., 1., 0.18)))
+        .child(
+            icon(ico)
+                .size_3p5()
+                .text_color(if active { accent } else { rgb(0xffffff).into() }),
+        )
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
 }
 
 fn pip_resize_handle(id: &'static str, edge: ResizeEdge) -> Stateful<Div> {
@@ -531,4 +890,3 @@ fn pip_resize_handle(id: &'static str, edge: ResizeEdge) -> Stateful<Div> {
         begin_window_resize(window, edge);
     })
 }
-

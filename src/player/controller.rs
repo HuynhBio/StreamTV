@@ -232,6 +232,8 @@ pub struct Player {
     old_frames: Vec<Arc<RenderImage>>,
     pub auto_crop: super::aspect::AutoCrop,
     pub show_stats: bool,
+    pub recording_path: Option<String>,
+    pub recording_started_at: Option<Instant>,
     in_pip: bool,
     load_serial: u64,
     watchdog: Option<Task<()>>,
@@ -284,6 +286,8 @@ impl Player {
             old_frames: Vec::new(),
             auto_crop: super::aspect::AutoCrop::default(),
             show_stats: false,
+            recording_path: None,
+            recording_started_at: None,
             in_pip: false,
             load_serial: 0,
             watchdog: None,
@@ -302,6 +306,16 @@ impl Player {
 
     pub fn is_live(&self) -> bool {
         self.current.is_some() && self.duration <= 0.0
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording_path.is_some()
+    }
+
+    pub fn recording_elapsed_secs(&self) -> u64 {
+        self.recording_started_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0)
     }
 
     pub fn feedback(&self) -> Option<(KeyboardFeedback, u64)> {
@@ -388,6 +402,8 @@ impl Player {
         let timeout = s.stream_timeout_secs.to_string();
         let vol = format!("{:.0}", self.volume);
         let af = eq_filter(&s.eq_preset);
+        let max_bytes = format!("{}MiB", s.timeshift_mb);
+        let back_bytes = format!("{}MiB", (s.timeshift_mb / 2).max(16));
 
         let mut opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
@@ -395,8 +411,9 @@ impl Player {
             ("deinterlace", deinterlace),
             ("keep-open", "yes"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "32MiB"),
-            ("demuxer-max-back-bytes", "8MiB"),
+            ("cache-secs", "1800"),
+            ("demuxer-max-bytes", &max_bytes),
+            ("demuxer-max-back-bytes", &back_bytes),
             ("network-timeout", &timeout),
             ("volume", &vol),
             ("volume-max", "150"),
@@ -605,6 +622,9 @@ impl Player {
 
     /// Low-level `libmpv` loader with clean per-stream header/demuxer/proxy reset & watchdog.
     pub fn play_target(&mut self, target: StreamTarget, cx: &mut Context<Self>) {
+        if self.recording_path.is_some() {
+            self.stop_recording(cx);
+        }
         let Some(mpv) = self.ensure_mpv(cx) else {
             return;
         };
@@ -765,7 +785,7 @@ impl Player {
         stream_idx: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let streams = iptv_store::channel_streams(ch.id);
+        let streams = iptv_store::playable_channel_streams(ch.id);
         if streams.is_empty() {
             toast(cx, translate("No streams available for this channel"));
             return;
@@ -923,6 +943,9 @@ impl Player {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.recording_path.is_some() {
+            self.stop_recording(cx);
+        }
         self.load_serial = self.load_serial.wrapping_add(1);
         self.watchdog = None;
         self.stop_active_ace();
@@ -1097,6 +1120,110 @@ impl Player {
         }
     }
 
+    /// Toggles lossless stream recording (`libmpv` `stream-record`) for the active IPTV stream.
+    pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording_path.is_some() {
+            self.stop_recording(cx);
+            return;
+        }
+        let Some(cur) = self.current.clone() else {
+            toast(cx, translate("No active stream to record"));
+            return;
+        };
+        let Some(mpv) = &self.mpv else { return };
+        let s = store::settings_snapshot();
+        let dir = crate::iptv::record::recordings_dir();
+        let out_path = crate::iptv::record::build_recording_path(
+            &dir,
+            &s.recording_template,
+            &cur.title,
+            None,
+            &s.recording_format,
+        );
+        let path_str = out_path.to_string_lossy().into_owned();
+        mpv.set("stream-record", &path_str);
+        self.recording_path = Some(path_str.clone());
+        self.recording_started_at = Some(Instant::now());
+        toast(cx, tf!("Recording started: {0}", path_str));
+        cx.notify();
+    }
+
+    pub fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(mpv) = &self.mpv {
+            mpv.set("stream-record", "");
+        }
+        self.recording_started_at = None;
+        if let Some(path) = self.recording_path.take() {
+            toast(cx, tf!("Recording saved to {0}", path));
+        }
+        cx.notify();
+    }
+
+    /// Seeks backward/forward within the live Timeshift RAM buffer (or VOD/Catch-up stream).
+    pub fn seek_relative(&mut self, secs: f64, cx: &mut Context<Self>) {
+        let Some(mpv) = &self.mpv else { return };
+        let delta = format!("{secs:.0}");
+        if mpv.command(&["seek", &delta, "relative"]).is_ok() {
+            let label = if secs < 0.0 {
+                tf!("Timeshift {0}s", secs as i64)
+            } else {
+                tf!("Timeshift +{0}s", secs as i64)
+            };
+            toast(cx, label);
+            cx.notify();
+        }
+    }
+
+    /// Jumps back to the live edge of the current stream.
+    pub fn jump_to_live(&mut self, cx: &mut Context<Self>) {
+        if self.paused {
+            self.set_paused(false, cx);
+        }
+        if let Some(mpv) = &self.mpv {
+            let _ = mpv.command(&["seek", "100", "absolute-percent"]);
+            toast(cx, translate("Jumped to live edge"));
+        }
+    }
+
+    /// Plays a Catch-up archive URL for a past EPG programme on `ch`.
+    pub fn play_catchup(
+        &mut self,
+        ch: ChannelRecord,
+        prog_title: &str,
+        catchup_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_active_ace();
+        let streams = iptv_store::playable_channel_streams(ch.id);
+        let idx = preferred_stream_index(&streams, ch.last_stream_key.as_deref());
+        let headers = streams
+            .get(idx)
+            .map(|s| s.options.headers.clone())
+            .unwrap_or_default();
+        self.active_channel = Some(ch.clone());
+        self.streams = streams;
+        self.tried_streams.clear();
+        self.failover_notice = None;
+        self.play_target(
+            StreamTarget {
+                id: format!("catchup:{}", ch.channel_key),
+                title: format!("{} · {}", ch.name, prog_title),
+                group: translate("Catch-up").to_string(),
+                url: catchup_url,
+                logo: ch.logo,
+                headers,
+                decryption_key: None,
+                network_caching_ms: Some(5000),
+                is_acestream: false,
+            },
+            cx,
+        );
+    }
+
+    pub fn is_in_pip(&self) -> bool {
+        self.in_pip
+    }
+
     pub fn set_in_pip(&mut self, in_pip: bool, cx: &mut Context<Self>) {
         self.in_pip = in_pip;
         self.refresh_idle_guard(cx);
@@ -1150,6 +1277,8 @@ mod tests {
                 drm_scheme: drm,
                 ..Default::default()
             },
+            health_status: None,
+            health_latency_ms: 0,
         };
         let streams = vec![
             make(1, None),

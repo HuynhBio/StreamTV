@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS sources (
     priority INTEGER NOT NULL DEFAULT 0,
     refresh_interval_mins INTEGER NOT NULL DEFAULT 0,
     epg_url TEXT,
+    stored_path TEXT,
     updated_at INTEGER NOT NULL DEFAULT 0,
     channel_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT
@@ -96,6 +97,12 @@ CREATE TABLE IF NOT EXISTS favorite_list_items (
     channel_key TEXT NOT NULL,
     position INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (list_id, channel_key)
+);
+CREATE TABLE IF NOT EXISTS stream_health (
+    stream_key TEXT PRIMARY KEY,
+    health_status TEXT NOT NULL,
+    health_checked_at INTEGER NOT NULL DEFAULT 0,
+    health_latency_ms INTEGER NOT NULL DEFAULT 0
 );";
 
 /// Ensures Phase 4 columns exist on pre-existing databases created in earlier phases.
@@ -106,6 +113,8 @@ pub fn migrate_schema(conn: &Connection) {
         "ALTER TABLE channel_state ADD COLUMN health_status TEXT",
         "ALTER TABLE channel_state ADD COLUMN health_checked_at INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE channel_state ADD COLUMN health_latency_ms INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sources ADD COLUMN stored_path TEXT",
+        "ALTER TABLE epg_sources ADD COLUMN stored_path TEXT",
     ] {
         let _ = conn.execute(stmt, []);
     }
@@ -122,6 +131,7 @@ pub struct SourceRecord {
     pub priority: i32,
     pub refresh_interval_mins: u32,
     pub epg_url: Option<String>,
+    pub stored_path: Option<String>,
     pub updated_at: i64,
     pub channel_count: usize,
     pub last_error: Option<String>,
@@ -136,6 +146,9 @@ pub struct ChannelRecord {
     pub group_name: String,
     pub logo: Option<String>,
     pub tvg_id: Option<String>,
+    pub catchup: Option<String>,
+    pub catchup_days: Option<u32>,
+    pub catchup_source: Option<String>,
     pub video_title: Option<String>,
     pub video_desc: Option<String>,
     pub is_drm: bool,
@@ -168,6 +181,8 @@ pub struct ChannelStreamRecord {
     pub url: String,
     pub kind: StreamKind,
     pub options: StreamOptions,
+    pub health_status: Option<HealthStatus>,
+    pub health_latency_ms: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -241,7 +256,7 @@ pub fn list_sources() -> Vec<SourceRecord> {
 pub(crate) fn list_sources_in(conn: &Connection) -> Vec<SourceRecord> {
     let Ok(mut st) = conn.prepare(
         "SELECT id, name, location, is_local, mode, enabled, priority, refresh_interval_mins,
-                epg_url, updated_at, channel_count, last_error
+                epg_url, stored_path, updated_at, channel_count, last_error
          FROM sources
          ORDER BY priority ASC, id ASC",
     ) else {
@@ -258,9 +273,10 @@ pub(crate) fn list_sources_in(conn: &Connection) -> Vec<SourceRecord> {
             priority: r.get(6)?,
             refresh_interval_mins: r.get::<_, i64>(7)?.max(0) as u32,
             epg_url: r.get(8)?,
-            updated_at: r.get(9)?,
-            channel_count: r.get::<_, i64>(10)?.max(0) as usize,
-            last_error: r.get(11)?,
+            stored_path: r.get(9)?,
+            updated_at: r.get(10)?,
+            channel_count: r.get::<_, i64>(11)?.max(0) as usize,
+            last_error: r.get(12)?,
         })
     })
     .map(|rows| rows.filter_map(Result::ok).collect())
@@ -303,6 +319,15 @@ pub(crate) fn save_source_entries_in(
     let total = rebuild_channels_tx(&tx)?;
     tx.commit()?;
     Ok(total)
+}
+
+pub fn set_source_stored_path(source_id: i64, stored_path: &str) -> Result<()> {
+    let conn = db().lock();
+    conn.execute(
+        "UPDATE sources SET stored_path = ?2 WHERE id = ?1",
+        params![source_id, stored_path],
+    )?;
+    Ok(())
 }
 
 pub fn set_source_error(source_id: i64, err: &str) -> Result<()> {
@@ -356,8 +381,28 @@ pub fn update_source_meta(
 }
 
 pub fn delete_source(source_id: i64) -> Result<usize> {
-    let mut conn = db().lock();
-    delete_source_in(&mut conn, source_id)
+    let stored: Option<String> = db()
+        .lock()
+        .query_row(
+            "SELECT stored_path FROM sources WHERE id = ?1",
+            [source_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let total = {
+        let mut conn = db().lock();
+        delete_source_in(&mut conn, source_id)?
+    };
+    if let Some(p) = stored {
+        crate::store::remove_managed_file(
+            std::path::Path::new(&p),
+            &crate::store::playlists_store_dir(),
+        );
+    }
+    Ok(total)
 }
 
 pub(crate) fn delete_source_in(conn: &mut Connection, source_id: i64) -> Result<usize> {
@@ -473,13 +518,22 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
     let folded_search = fold_vietnamese(q.search);
     let num_search = q.search.trim().parse::<u32>().ok();
 
-    let mut sql = String::from(
+    let stream_count_expr = if q.hide_dead {
+        "(SELECT COUNT(*) FROM channel_streams s
+          LEFT JOIN stream_health sh ON sh.stream_key = s.stream_key
+          WHERE s.channel_id = c.id AND COALESCE(sh.health_status, '') != 'dead') AS stream_count"
+    } else {
+        "(SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count"
+    };
+
+    let mut sql = format!(
         "SELECT c.id, c.channel_key,
                 COALESCE(NULLIF(st.custom_number, 0), c.number) AS eff_number,
                 COALESCE(NULLIF(st.custom_name, ''), c.name) AS eff_name,
                 c.group_name, c.logo, c.tvg_id,
+                c.catchup, c.catchup_days, c.catchup_source,
                 c.video_title, c.video_desc, c.is_drm, c.drm_scheme, c.is_acestream,
-                (SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count,
+                {stream_count_expr},
                 COALESCE(st.favorite, 0) AS favorite,
                 COALESCE(st.last_played_at, 0) AS last_played_at,
                 st.last_stream_key,
@@ -488,7 +542,7 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
                 st.health_status,
                 COALESCE(st.health_latency_ms, 0) AS health_latency_ms
          FROM channels c
-         LEFT JOIN channel_state st ON st.channel_key = c.channel_key",
+         LEFT JOIN channel_state st ON st.channel_key = c.channel_key"
     );
 
     let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
@@ -554,19 +608,47 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
         .unwrap_or_default()
 }
 
-/// Returns all ordered failover streams for `channel_id`.
+/// Returns all ordered failover streams for `channel_id` (including any marked dead).
 pub fn channel_streams(channel_id: i64) -> Vec<ChannelStreamRecord> {
     let conn = db().lock();
     channel_streams_in(&conn, channel_id)
 }
 
+/// Returns playable failover streams for `channel_id`, hiding dead sources when `hide_dead_channels`
+/// is enabled (falling back to all streams only if every single stream was marked dead).
+pub fn playable_channel_streams(channel_id: i64) -> Vec<ChannelStreamRecord> {
+    let hide_dead = crate::store::settings_snapshot().hide_dead_channels;
+    let conn = db().lock();
+    playable_channel_streams_in(&conn, channel_id, hide_dead)
+}
+
+pub(crate) fn playable_channel_streams_in(
+    conn: &Connection,
+    channel_id: i64,
+    hide_dead: bool,
+) -> Vec<ChannelStreamRecord> {
+    let all = channel_streams_in(conn, channel_id);
+    if !hide_dead {
+        return all;
+    }
+    let alive: Vec<ChannelStreamRecord> = all
+        .iter()
+        .filter(|s| s.health_status != Some(HealthStatus::Dead))
+        .cloned()
+        .collect();
+    if alive.is_empty() { all } else { alive }
+}
+
 pub(crate) fn channel_streams_in(conn: &Connection, channel_id: i64) -> Vec<ChannelStreamRecord> {
     let Ok(mut stmt) = conn.prepare(
-        "SELECT id, channel_id, source_id, source_name, stream_key, url, kind, drm_scheme,
-                user_agent, referrer, origin, cookie, extra_headers, decryption_key, network_caching
-         FROM channel_streams
-         WHERE channel_id = ?1
-         ORDER BY sort_order ASC, id ASC",
+        "SELECT cs.id, cs.channel_id, cs.source_id, cs.source_name, cs.stream_key, cs.url,
+                cs.kind, cs.drm_scheme, cs.user_agent, cs.referrer, cs.origin, cs.cookie,
+                cs.extra_headers, cs.decryption_key, cs.network_caching,
+                sh.health_status, COALESCE(sh.health_latency_ms, 0)
+         FROM channel_streams cs
+         LEFT JOIN stream_health sh ON sh.stream_key = cs.stream_key
+         WHERE cs.channel_id = ?1
+         ORDER BY cs.sort_order ASC, cs.id ASC",
     ) else {
         return Vec::new();
     };
@@ -598,6 +680,11 @@ pub(crate) fn channel_streams_in(conn: &Connection, channel_id: i64) -> Vec<Chan
                 decryption_key: r.get(13)?,
                 network_caching_ms: r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u32),
             },
+            health_status: r
+                .get::<_, Option<String>>(15)?
+                .as_deref()
+                .and_then(HealthStatus::from_str),
+            health_latency_ms: r.get::<_, i64>(16)?.max(0) as u32,
         })
     })
     .map(|rows| rows.filter_map(Result::ok).collect())
@@ -630,6 +717,7 @@ pub fn find_channel_by_number(number: u32) -> Option<ChannelRecord> {
                     COALESCE(NULLIF(st.custom_number, 0), c.number) AS eff_number,
                     COALESCE(NULLIF(st.custom_name, ''), c.name) AS eff_name,
                     c.group_name, c.logo, c.tvg_id,
+                    c.catchup, c.catchup_days, c.catchup_source,
                     c.video_title, c.video_desc, c.is_drm, c.drm_scheme, c.is_acestream,
                     (SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count,
                     COALESCE(st.favorite, 0) AS favorite,
@@ -661,6 +749,7 @@ pub fn find_channel_by_key(channel_key: &str) -> Option<ChannelRecord> {
                     COALESCE(NULLIF(st.custom_number, 0), c.number) AS eff_number,
                     COALESCE(NULLIF(st.custom_name, ''), c.name) AS eff_name,
                     c.group_name, c.logo, c.tvg_id,
+                    c.catchup, c.catchup_days, c.catchup_source,
                     c.video_title, c.video_desc, c.is_drm, c.drm_scheme, c.is_acestream,
                     (SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count,
                     COALESCE(st.favorite, 0) AS favorite,
@@ -691,28 +780,31 @@ fn row_to_channel(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRecord> {
         group_name: r.get(4)?,
         logo: r.get(5)?,
         tvg_id: r.get(6)?,
-        video_title: r.get(7)?,
-        video_desc: r.get(8)?,
-        is_drm: r.get::<_, i32>(9)? != 0,
+        catchup: r.get(7)?,
+        catchup_days: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+        catchup_source: r.get(9)?,
+        video_title: r.get(10)?,
+        video_desc: r.get(11)?,
+        is_drm: r.get::<_, i32>(12)? != 0,
         drm_scheme: r
-            .get::<_, Option<String>>(10)?
+            .get::<_, Option<String>>(13)?
             .as_deref()
             .and_then(DrmScheme::from_str),
-        is_acestream: r.get::<_, i32>(11)? != 0,
-        stream_count: r.get::<_, i64>(12)?.max(0) as usize,
-        favorite: r.get::<_, i32>(13)? != 0,
-        last_played_at: r.get(14)?,
-        last_stream_key: r.get(15)?,
-        custom_name: r.get(16)?,
+        is_acestream: r.get::<_, i32>(14)? != 0,
+        stream_count: r.get::<_, i64>(15)?.max(0) as usize,
+        favorite: r.get::<_, i32>(16)? != 0,
+        last_played_at: r.get(17)?,
+        last_stream_key: r.get(18)?,
+        custom_name: r.get(19)?,
         custom_number: r
-            .get::<_, Option<i64>>(17)?
+            .get::<_, Option<i64>>(20)?
             .filter(|&n| n > 0)
             .map(|n| n as u32),
         health_status: r
-            .get::<_, Option<String>>(18)?
+            .get::<_, Option<String>>(21)?
             .as_deref()
             .and_then(HealthStatus::from_str),
-        health_latency_ms: r.get::<_, i64>(19)?.max(0) as u32,
+        health_latency_ms: r.get::<_, i64>(22)?.max(0) as u32,
     })
 }
 
@@ -813,12 +905,41 @@ pub fn set_channel_health(
     Ok(())
 }
 
+/// Stores the latest health probe status for an individual failover stream source.
+pub fn set_stream_health(
+    stream_key: &str,
+    status: HealthStatus,
+    latency_ms: u32,
+) -> Result<()> {
+    let conn = db().lock();
+    set_stream_health_in(&conn, stream_key, status, latency_ms)
+}
+
+pub(crate) fn set_stream_health_in(
+    conn: &Connection,
+    stream_key: &str,
+    status: HealthStatus,
+    latency_ms: u32,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO stream_health (stream_key, health_status, health_checked_at, health_latency_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(stream_key) DO UPDATE SET
+            health_status = excluded.health_status,
+            health_checked_at = excluded.health_checked_at,
+            health_latency_ms = excluded.health_latency_ms",
+        params![stream_key, status.as_str(), now_unix(), i64::from(latency_ms)],
+    )?;
+    Ok(())
+}
+
 pub fn clear_health_statuses() -> Result<()> {
     let conn = db().lock();
     conn.execute(
         "UPDATE channel_state SET health_status = NULL, health_checked_at = 0, health_latency_ms = 0",
         [],
     )?;
+    conn.execute("DELETE FROM stream_health", [])?;
     Ok(())
 }
 
@@ -1315,6 +1436,42 @@ mod tests {
         );
         assert_eq!(live_only.len(), 1);
         assert_eq!(live_only[0].channel_key, k1);
+
+        // 5. Per-stream dead hiding: when one mirror source is dead and another is OK,
+        //    `hide_dead` hides only the dead mirror source while keeping the channel playable.
+        let s2 = upsert_source_in(&conn, "S2", "https://ex/p2.m3u", false, SourceMode::Merge, 0)
+            .unwrap();
+        let parsed2 = parse(
+            "#EXTM3U\n#EXTINF:-1 group-title=\"News\",VTV1\nhttps://ex/1-backup.m3u8\n",
+            ParseConfig::default(),
+        );
+        save_source_entries_in(&mut conn, s2, &parsed2.entries, None).unwrap();
+        let vtv1 = query_channels_in(&conn, &ChannelQuery::default())
+            .into_iter()
+            .find(|c| c.channel_key == k1)
+            .unwrap();
+        assert_eq!(vtv1.stream_count, 2);
+        let streams = channel_streams_in(&conn, vtv1.id);
+        set_stream_health_in(&conn, &streams[0].stream_key, HealthStatus::Dead, 3500).unwrap();
+        set_stream_health_in(&conn, &streams[1].stream_key, HealthStatus::Ok, 120).unwrap();
+
+        let filtered_channels = query_channels_in(
+            &conn,
+            &ChannelQuery {
+                hide_dead: true,
+                ..Default::default()
+            },
+        );
+        let vtv1_filtered = filtered_channels
+            .iter()
+            .find(|c| c.channel_key == k1)
+            .unwrap();
+        assert_eq!(vtv1_filtered.stream_count, 1);
+
+        let playable = playable_channel_streams_in(&conn, vtv1.id, true);
+        assert_eq!(playable.len(), 1);
+        assert_eq!(playable[0].stream_key, streams[1].stream_key);
+        assert_eq!(playable[0].health_status, Some(HealthStatus::Ok));
     }
 }
 

@@ -23,10 +23,17 @@ pub struct PlayerView {
 impl PlayerView {
     pub fn new(player: Entity<Player>, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&player, |this: &mut Self, pl, cx| {
-            let next_id = pl.read(cx).current.as_ref().map(|c| c.id.clone());
+            let p_ref = pl.read(cx);
+            // Skip main-window PlayerView repaints while video is rendered in the floating PiP window.
+            if !this.pip && p_ref.is_in_pip() {
+                return;
+            }
+            let next_id = p_ref.current.as_ref().map(|c| c.id.clone());
             if next_id != this.last_channel_id {
                 this.last_channel_id = next_id;
-                this.refresh_epg(pl.read(cx));
+                if !this.pip {
+                    this.refresh_epg(p_ref);
+                }
                 this.poke(cx);
             }
             cx.notify();
@@ -123,10 +130,14 @@ impl Render for PlayerView {
         let fps = pl.fps;
         let error = pl.error.clone();
         let is_live = pl.is_live();
+        let is_recording = pl.is_recording();
+        let rec_secs = pl.recording_elapsed_secs();
         let show_stats = pl.show_stats;
         let feedback = pl.feedback();
         let failover_notice = pl.failover_notice.clone();
         let stream_count = pl.streams.len();
+        let stream_healths: Vec<Option<crate::iptv::health::HealthStatus>> =
+            pl.streams.iter().map(|s| s.health_status).collect();
         let active_stream_idx = pl.active_stream_idx;
         let source_name = pl.active_source_name().map(str::to_string);
         let codec_summary = pl.active_codec_summary();
@@ -263,7 +274,11 @@ impl Render for PlayerView {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     if pip {
-                        crate::ui::pip::begin_window_move(window);
+                        if ev.click_count == 2 {
+                            crate::ui::pip::return_to_main(window, cx);
+                        } else {
+                            crate::ui::pip::begin_window_move(window);
+                        }
                         return;
                     }
                     if ev.click_count == 2 && double_click_fullscreen {
@@ -416,6 +431,37 @@ impl Render for PlayerView {
             );
         }
 
+        // Persistent recording indicator pill (visible even when OSD auto-hides)
+        if is_recording {
+            let rec_label = format!("REC {:02}:{:02}", rec_secs / 60, rec_secs % 60);
+            let pl_stop_rec = self.player.clone();
+            root = root.child(
+                div()
+                    .id("rec-pill")
+                    .absolute()
+                    .top_4()
+                    .right_4()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(rgb(0xdc2626))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(white())
+                    .child(div().size_2().rounded_full().bg(white()))
+                    .child(rec_label)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        pl_stop_rec.update(cx, |p, cx| p.stop_recording(cx));
+                    }),
+            );
+        }
+
         // Stream stats overlay (Shift+I)
         if show_stats
             && let Some(cur) = &current
@@ -503,9 +549,13 @@ impl Render for PlayerView {
             let now_next = self.now_next.clone();
             let now_ts = chrono::Utc::now().timestamp();
             let pl_play = self.player.clone();
+            let pl_back = self.player.clone();
+            let pl_fwd = self.player.clone();
+            let pl_live = self.player.clone();
             let pl_reload = self.player.clone();
             let pl_stop = self.player.clone();
             let pl_mute = self.player.clone();
+            let pl_rec = self.player.clone();
             let pl_qual = self.player.clone();
             let pl_aud = self.player.clone();
             let pl_sub = self.player.clone();
@@ -665,12 +715,30 @@ impl Render for PlayerView {
                                             row.children((0..stream_count.min(8)).map(|idx| {
                                                 let active = idx == active_stream_idx;
                                                 let pl_s = pl_src.clone();
+                                                let dot = stream_healths
+                                                    .get(idx)
+                                                    .copied()
+                                                    .flatten()
+                                                    .map(|st| match st {
+                                                        crate::iptv::health::HealthStatus::Ok => {
+                                                            rgb(0x22c55e)
+                                                        }
+                                                        crate::iptv::health::HealthStatus::Slow => {
+                                                            rgb(0xeab308)
+                                                        }
+                                                        crate::iptv::health::HealthStatus::Dead => {
+                                                            rgb(0xef4444)
+                                                        }
+                                                    });
                                                 div()
                                                     .id(SharedString::from(format!("osd-src-{idx}")))
                                                     .px_2()
                                                     .py_0p5()
                                                     .rounded_md()
                                                     .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .when(active, |b| b.bg(p.accent).text_color(white()))
@@ -678,6 +746,14 @@ impl Render for PlayerView {
                                                         b.bg(hsla(0., 0., 1., 0.14))
                                                             .text_color(hsla(0., 0., 1., 0.85))
                                                             .hover(|s| s.bg(hsla(0., 0., 1., 0.24)))
+                                                    })
+                                                    .when_some(dot, |b, col| {
+                                                        b.child(
+                                                            div()
+                                                                .size(px(6.))
+                                                                .rounded_full()
+                                                                .bg(col),
+                                                        )
                                                     })
                                                     .child(tf!("Source {0}", idx + 1))
                                                     .on_click(move |_, _, cx| {
@@ -722,6 +798,40 @@ impl Render for PlayerView {
                                             pl_play.update(cx, |p, cx| p.toggle_pause(cx));
                                         },
                                     ))
+                                    .child(
+                                        div()
+                                            .id("osd-ts-back")
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(hsla(0., 0., 1., 0.85))
+                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                            .child("-30s")
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                pl_back.update(cx, |p, cx| p.seek_relative(-30.0, cx));
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("osd-ts-fwd")
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(hsla(0., 0., 1., 0.85))
+                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                            .child("+30s")
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                pl_fwd.update(cx, |p, cx| p.seek_relative(30.0, cx));
+                                            }),
+                                    )
                                     .child(osd_btn("osd-reload", "refresh-cw", move |_, _, cx| {
                                         pl_reload.update(cx, |p, cx| p.reload(cx));
                                     }))
@@ -750,14 +860,20 @@ impl Render for PlayerView {
                                     .when(is_live, |d| {
                                         d.child(
                                             div()
+                                                .id("osd-live-jump")
                                                 .px_2()
                                                 .py_0p5()
                                                 .rounded_sm()
                                                 .bg(rgb(0xef4444))
+                                                .cursor_pointer()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(white())
-                                                .child(translate("LIVE").to_string()),
+                                                .child(translate("LIVE").to_string())
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    pl_live.update(cx, |p, cx| p.jump_to_live(cx));
+                                                }),
                                         )
                                     })
                                     .when_some(cur.logo.clone(), |d, logo_url| {
@@ -839,16 +955,60 @@ impl Render for PlayerView {
                                                 }),
                                         )
                                     })
-                                    .child(osd_btn("osd-epg", "calendar", |_, window, cx| {
-                                        crate::ui::app::go_to(
-                                            crate::ui::app::Route::Epg,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(osd_btn("osd-rec", "circle-dot", |_, _, cx| {
-                                        toast(cx, translate("Recording arrives in Phase 5"));
-                                    }))
+                                    .child(
+                                        div()
+                                            .id("osd-epg")
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size_8()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .when(ui.epg_panel_open, |d| {
+                                                d.bg(hsla(0., 0., 1., 0.18))
+                                            })
+                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                            .child(
+                                                icon("calendar").size_4().text_color(
+                                                    if ui.epg_panel_open {
+                                                        p.accent
+                                                    } else {
+                                                        rgb(0xffffff).into()
+                                                    },
+                                                ),
+                                            )
+                                            .on_click(|_, _, cx| {
+                                                cx.stop_propagation();
+                                                crate::ui::app::toggle_epg_panel(cx);
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("osd-rec")
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size_8()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .when(is_recording, |d| d.bg(rgb(0xdc2626)))
+                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                            .child(
+                                                icon("circle-dot").size_4().text_color(
+                                                    if is_recording {
+                                                        rgb(0xffffff)
+                                                    } else {
+                                                        rgb(0xf87171)
+                                                    },
+                                                ),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                pl_rec.update(cx, |p, cx| p.toggle_recording(cx));
+                                            }),
+                                    )
                                     .when(video_track_count > 1, |d| {
                                         d.child(osd_btn(
                                             "osd-qual",
@@ -899,7 +1059,7 @@ impl Render for PlayerView {
                                         crate::ui::app::toggle_compact(cx);
                                     }))
                                     .child(osd_btn("osd-pip", "picture-in-picture", |_, _, cx| {
-                                        crate::ui::pip::open(cx);
+                                        crate::ui::pip::toggle(cx);
                                     }))
                                     .child(osd_btn(
                                         "osd-fs",

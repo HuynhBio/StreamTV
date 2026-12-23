@@ -181,20 +181,20 @@
 ### Giai đoạn 5 — Tính năng nâng cao & Đóng gói phát hành (Windows + Linux)
 > **Mục tiêu**: Bổ sung các tính năng mạnh nhất của Viet-SimpleTV (Ghi hình, Hẹn giờ, Catch-up, Xtream) và đóng gói phát hành hoàn chỉnh.
 
-- [ ] **Ghi hình luồng IPTV & Hẹn giờ ghi (Record & Scheduler)**:
-  - [ ] Ghi tức thì luồng đang xem ra tệp `.ts` / `.mp4` qua `stream-record` của `libmpv` (không cần mã hóa lại, nhẹ CPU) hoặc remux bằng `ffmpeg`.
-  - [ ] Chọn thư mục lưu bản ghi (có hộp thoại chọn thư mục) và mẫu đặt tên tệp (`{channel}_{date}_{time}`).
-  - [ ] **Lịch hẹn giờ ghi (Scheduler)** dựa trên thời gian hoặc bấm trực tiếp từ mục trong bảng EPG (chạy nền hoặc nhắc khi đến giờ).
-- [ ] **Timeshift & Xem lại (Catch-up TV)**:
-  - [ ] Tạm dừng / tua lùi luồng trực tiếp trong bộ đệm Timeshift (RAM/ổ đĩa) của `libmpv`.
-  - [ ] Hỗ trợ cú pháp Catch-up chuẩn (`default`, `append`, `shift`, `flussonic`) cho phép bấm vào chương trình cũ trong EPG để xem lại.
-- [ ] **Hỗ trợ nguồn nâng cao & Tiện ích**:
-  - [ ] **Xtream Codes API**: Đăng nhập bằng `Server URL + Username + Password` để nạp trực tiếp Live TV, VOD và EPG.
-  - [ ] **Sao lưu & Khôi phục**: Xuất/nhập toàn bộ nguồn playlist, kênh yêu thích, nhóm ẩn và cài đặt ra tệp JSON/M3U.
-  - [ ] **Chế độ Portable** hoàn chỉnh (đặt tệp cờ cạnh file chạy để lưu toàn bộ `settings.json`, DB SQLite và bản ghi ngay trong thư mục ứng dụng).
-- [ ] **Đóng gói & Phát hành đa nền tảng**:
-  - [ ] **Windows**: Bộ cài Inno Setup (`.exe`) + gói **Portable (`.zip`)** kèm sẵn `libmpv-2.dll`.
-  - [ ] **Linux**: Đóng gói **AppImage**, **`.deb`** (Ubuntu/Debian) và **`PKGBUILD`** (Arch Linux / AUR) kèm tệp `.desktop` và icon.
+- [x] **Ghi hình luồng IPTV & Hẹn giờ ghi (Record & Scheduler)**:
+  - [x] Ghi tức thì luồng đang xem ra tệp `.ts` / `.mp4` / `.mkv` qua `stream-record` của `libmpv` (không cần mã hóa lại, nhẹ CPU) kèm huy hiệu `REC MM:SS` trực tiếp trên video và remux nền bằng `ffmpeg -c copy` cho lịch hẹn giờ.
+  - [x] Chọn thư mục lưu bản ghi (có hộp thoại chọn thư mục trong Cài đặt → Trình phát) và mẫu đặt tên tệp (`{channel}_{date}_{time}`).
+  - [x] **Lịch hẹn giờ ghi (Scheduler)** (`src/iptv/record.rs` + tab *Hẹn giờ ghi* trong trang EPG) cho phép bấm **Hẹn ghi** trực tiếp từ chương trình trong bảng EPG, tự động kích hoạt/kết thúc theo khung giờ và dọn tiến trình sạch khi thoát ứng dụng.
+- [x] **Timeshift & Xem lại (Catch-up TV)**:
+  - [x] Tạm dừng / tua lùi luồng trực tiếp (`-30s` / `+30s` / bấm `TRỰC TIẾP` để nhảy về thời điểm hiện tại) trong bộ đệm RAM Timeshift cấu hình được (`64 / 128 / 256 / 512 MB`) của `libmpv`.
+  - [x] Hỗ trợ cú pháp Catch-up chuẩn (`default`, `append`, `shift`, `flussonic`) trong `src/iptv/catchup.rs` cho phép bấm **Xem lại** trực tiếp trên chương trình đã phát trong EPG.
+- [x] **Hỗ trợ nguồn nâng cao & Tiện ích**:
+  - [x] **Xtream Codes API** (`src/iptv/xtream.rs` + khung đăng nhập ngay trong trang *Nguồn phát*): Đăng nhập bằng `Server URL + Username + Password` để nạp trực tiếp Live TV, tùy chọn VOD và tự đăng ký EPG XMLTV.
+  - [x] **Sao lưu & Khôi phục** (`src/iptv/backup.rs` + Cài đặt → *Dữ liệu & Portable*): Xuất/nhập toàn bộ nguồn playlist, EPG, kênh yêu thích, danh sách tùy chỉnh, tên/số kênh cục bộ, nhóm ẩn, lịch hẹn ghi và cài đặt ra tệp JSON, đồng thời xuất danh sách kênh / yêu thích ra tệp `.m3u8`.
+  - [x] **Chế độ Portable** hoàn chỉnh (đặt tệp cờ `streamtv.portable` cạnh file chạy để lưu toàn bộ `settings.json`, `streamtv.db` và thư mục `recordings` ngay trong thư mục ứng dụng).
+- [x] **Đóng gói & Phát hành đa nền tảng** (`packaging/`):
+  - [x] **Windows**: Bộ cài Inno Setup ([streamtv.iss](packaging/windows/streamtv.iss)) + script đóng gói **Portable `.zip`** ([build-portable.ps1](packaging/windows/build-portable.ps1)) kèm sẵn `libmpv-2.dll` và cờ `streamtv.portable`.
+  - [x] **Linux**: Script đóng gói **AppImage** ([build-appimage.sh](packaging/linux/build-appimage.sh)), **`.deb`** ([build-deb.sh](packaging/linux/build-deb.sh)) và **`PKGBUILD`** ([PKGBUILD](packaging/linux/PKGBUILD)) kèm tệp [streamtv.desktop](packaging/linux/streamtv.desktop) và icon SVG.
 
 ---
 
@@ -223,4 +223,4 @@
 | 2026-12-23 | Giai đoạn 2 | Hoàn thành | Nâng cấp nhân phát `libmpv`: Auto-failover + watchdog timeout + lưu `LastPlay` sau khi lên hình, đổi nguồn dự phòng `1/2/3`, đọc `track-list` (`vid`/`aid`/`sid`), cầu nối `SOCKS5` + `UDPxy` + `AceStream Engine` cục bộ; 41/41 unit tests đạt, 0 lỗi/0 cảnh báo |
 | 2026-12-23 | Giai đoạn 3 | Hoàn thành | Xây dựng giao diện Desktop kiểu Viet-SimpleTV: sidebar ảo hóa `uniform_list` (trái/phải, logo kênh, lọc Tất cả/Yêu thích/Gần đây/Nhóm), M3U Manager đầy đủ (`sources.rs`), bấm số `0–9` chọn kênh + `Backspace` kênh vừa xem, chế độ gọn (`T`), luôn trên cùng (`P`), OSD kênh & song ngữ EN/VI; 41/41 tests đạt, 0 lỗi/0 cảnh báo |
 | 2026-12-23 | Giai đoạn 4 | Hoàn thành | Xây dựng hệ thống EPG XMLTV (`.xml`/`.xml.gz` qua `flate2` + `quick-xml`), tra cứu Now/Next trên OSD & thanh kênh, trang EPG Guide + tìm chương trình, Stream Health Check song song 8 luồng + ẩn kênh lỗi, ẩn/hiện nhóm kênh, đổi tên/số kênh cục bộ & nhiều danh sách Yêu thích có sắp xếp thủ công; 45/45 tests đạt, 0 lỗi/0 cảnh báo |
-| — | Giai đoạn 5 | Chưa bắt đầu | Ghi hình / Hẹn giờ, Timeshift / Catch-up, Xtream Codes & Đóng gói Win/Linux |
+| 2026-12-23 | Giai đoạn 5 | Hoàn thành | Ghi hình tức thì (`stream-record` + `REC` OSD), lịch hẹn ghi nền bằng `ffmpeg` (`record.rs`), Timeshift RAM buffer (`-30s`/`+30s`/Live), Catch-up TV (`default`/`append`/`shift`/`flussonic`), đăng nhập Xtream Codes API (`xtream.rs`), sao lưu/khôi phục JSON & xuất M3U8 (`backup.rs`), bộ script đóng gói Windows (Inno Setup + Portable ZIP) & Linux (AppImage / `.deb` / `PKGBUILD`); 50/50 tests đạt, 0 lỗi/0 cảnh báo |

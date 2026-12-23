@@ -4,6 +4,7 @@ use crate::i18n::{t, tf};
 use crate::iptv::loader;
 use crate::iptv::merge::SourceMode;
 use crate::iptv::store::{self as iptv_store, SourceRecord};
+use crate::iptv::xtream;
 use crate::ui::widgets::*;
 use crate::ui::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -13,6 +14,10 @@ pub struct SourcesPage {
     add_name: Entity<InputState>,
     add_url: Entity<InputState>,
     add_mode: SourceMode,
+    xtream_server: Entity<InputState>,
+    xtream_user: Entity<InputState>,
+    xtream_pass: Entity<InputState>,
+    xtream_include_vod: bool,
     busy_label: Option<String>,
     editing: Option<EditingSource>,
     scroll: ScrollHandle,
@@ -34,6 +39,15 @@ impl SourcesPage {
         let add_url = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("Playlist URL (http://, https://…)"))
         });
+        let xtream_server = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Server URL (http://host:port)"))
+        });
+        let xtream_user = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Username"))
+        });
+        let xtream_pass = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Password"))
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
@@ -45,12 +59,25 @@ impl SourcesPage {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &xtream_pass,
+            window,
+            |this: &mut Self, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.connect_xtream(cx);
+                }
+            },
+        ));
 
         Self {
             sources: iptv_store::list_sources(),
             add_name,
             add_url,
             add_mode: SourceMode::Merge,
+            xtream_server,
+            xtream_user,
+            xtream_pass,
+            xtream_include_vod: false,
             busy_label: None,
             editing: None,
             scroll: ScrollHandle::new(),
@@ -164,6 +191,56 @@ impl SourcesPage {
                     }
                     Err(e) => {
                         toast(cx, tf!("Playlist import failed: {0}", e));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn connect_xtream(&mut self, cx: &mut Context<Self>) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        let server = self.xtream_server.read(cx).value().trim().to_string();
+        let user = self.xtream_user.read(cx).value().trim().to_string();
+        let pass = self.xtream_pass.read(cx).value().trim().to_string();
+        if server.is_empty() || user.is_empty() || pass.is_empty() {
+            toast(cx, t("Enter Xtream Server URL, Username, and Password"));
+            return;
+        }
+        let include_vod = self.xtream_include_vod;
+        let mode = self.add_mode;
+        self.busy_label = Some(t("Connecting to Xtream Codes…").to_string());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = blocking(move || {
+                xtream::import_xtream_account(&server, &user, &pass, None, include_vod, mode)
+            })
+            .await;
+            let _ = this.update(cx, |page, cx| {
+                page.busy_label = None;
+                match res {
+                    Ok(sum) => {
+                        let epg_note = if sum.epg_registered { " + EPG" } else { "" };
+                        toast(
+                            cx,
+                            tf!(
+                                "Xtream {0}: {1} live, {2} VOD ({3} channels total{4})",
+                                sum.source_name,
+                                sum.live_count,
+                                sum.vod_count,
+                                sum.total_channels,
+                                epg_note
+                            ),
+                        );
+                        page.reload(cx);
+                        crate::ui::app::notify_catalog_changed(cx);
+                    }
+                    Err(e) => {
+                        toast(cx, tf!("Xtream login failed: {0}", e));
                         cx.notify();
                     }
                 }
@@ -420,7 +497,18 @@ impl Render for SourcesPage {
                     }),
             );
 
-        let list_cards = self.sources.iter().map(|src| {
+        let hide_dead = crate::store::settings_snapshot().hide_dead_channels;
+        let failed_count = self
+            .sources
+            .iter()
+            .filter(|s| s.last_error.is_some())
+            .count();
+
+        let list_cards = self
+            .sources
+            .iter()
+            .filter(|s| !hide_dead || s.last_error.is_none())
+            .map(|src| {
             let is_editing = self.editing.as_ref().is_some_and(|e| e.id == src.id);
             if is_editing && let Some(edit) = &self.editing {
                 let edit_mode = edit.mode;
@@ -668,6 +756,82 @@ impl Render for SourcesPage {
                 .into_any_element()
         });
 
+        let xtream_vod = self.xtream_include_vod;
+        let xtream_card = div()
+            .p_4()
+            .rounded_xl()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(t("Xtream Codes API").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text2)
+                                    .child(
+                                        t("Sign in with Server URL, Username, and Password to import Live TV, optional VOD, and XMLTV EPG.")
+                                            .to_string(),
+                                    ),
+                            ),
+                    )
+                    .child(mode_chip(
+                        "xtream-toggle-vod",
+                        t("Include VOD"),
+                        xtream_vod,
+                        cx,
+                        cx.listener(|this, _, _, cx| {
+                            this.xtream_include_vod = !this.xtream_include_vod;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.xtream_server)))
+                    .child(div().w(px(160.)).child(Input::new(&self.xtream_user)))
+                    .child(div().w(px(160.)).child(Input::new(&self.xtream_pass))),
+            )
+            .child(
+                div().flex().items_center().gap_2().child(
+                    div()
+                        .id("mgr-xtream-connect")
+                        .h_8()
+                        .px_4()
+                        .rounded_lg()
+                        .bg(p.accent)
+                        .text_color(white())
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .child(icon("plus").size_3p5().text_color(white()))
+                        .child(t("Connect Xtream").to_string())
+                        .on_click(cx.listener(|this, _, _, cx| this.connect_xtream(cx))),
+                ),
+            );
+
         div()
             .size_full()
             .bg(p.bg)
@@ -682,8 +846,37 @@ impl Render for SourcesPage {
                             .flex()
                             .flex_col()
                             .gap_5()
-                            .child(section_title(t("Playlist Manager").to_string(), cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(section_title(t("Playlist Manager").to_string(), cx))
+                                    .when(failed_count > 0 || hide_dead, |d| {
+                                        d.child(mode_chip(
+                                            "mgr-hide-dead-sources",
+                                            &if hide_dead && failed_count > 0 {
+                                                tf!(
+                                                    "Hide dead channels & sources ({0})",
+                                                    failed_count
+                                                )
+                                            } else {
+                                                t("Hide dead channels & sources").to_string()
+                                            },
+                                            hide_dead,
+                                            cx,
+                                            cx.listener(|_, _, _, cx| {
+                                                crate::store::update_settings(|s| {
+                                                    s.hide_dead_channels = !s.hide_dead_channels;
+                                                });
+                                                crate::ui::app::notify_catalog_changed(cx);
+                                            }),
+                                        ))
+                                    }),
+                            )
                             .child(add_card)
+                            .child(xtream_card)
                             .children(list_cards),
                     ),
             )
