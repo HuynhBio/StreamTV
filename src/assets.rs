@@ -35,6 +35,8 @@ const EXTRA: &[(&str, &str)] = &[
     ("icons/arrow-down.svg", r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#),
     ("icons/chevron-left.svg", r#"<path d="m15 18-6-6 6-6"/>"#),
     ("icons/chevron-right.svg", r#"<path d="m9 18 6-6-6-6"/>"#),
+    ("icons/chevron-down.svg", r#"<path d="m6 9 6 6 6-6"/>"#),
+    ("icons/chevron-up.svg", r#"<path d="m18 15-6-6-6 6"/>"#),
 ];
 
 pub struct Assets;

@@ -5,7 +5,7 @@ use gpui_kit::*;
 pub const ACCENTS: [u32; 7] = [
     0xFF0033, 0xF0307E, 0xAB47BC, 0x3EA6FF, 0x00BFA5, 0x2BA640, 0xFFA000,
 ];
-pub const BRAND: u32 = 0xF0307E;
+pub const BRAND: u32 = 0x3EA6FF;
 
 pub fn icon_accent(accent: u32) -> u32 {
     if ACCENTS.contains(&accent) {
@@ -83,7 +83,7 @@ fn shift(c: u32, dh: f64, sk: f64, lk: f64) -> u32 {
 
 pub fn accent_stops(accent: u32) -> [u32; 3] {
     if accent == BRAND {
-        return [0xFF5A5F, 0xF0307E, 0x7A3CF5];
+        return [0x38BDF8, 0x2563EB, 0x4F46E5];
     }
     [
         shift(accent, -12., 1.0, 1.18),
@@ -95,9 +95,9 @@ pub fn accent_stops(accent: u32) -> [u32; 3] {
 pub fn logo_svg(accent: u32) -> String {
     let base = include_str!("../../assets/logo.svg");
     let [a, b, c] = accent_stops(accent);
-    base.replace("#FF5A5F", &format!("#{a:06X}"))
-        .replace("#F0307E", &format!("#{b:06X}"))
-        .replace("#7A3CF5", &format!("#{c:06X}"))
+    base.replace("#38BDF8", &format!("#{a:06X}"))
+        .replace("#2563EB", &format!("#{b:06X}"))
+        .replace("#4F46E5", &format!("#{c:06X}"))
 }
 
 pub fn apply(cx: &mut App) {
@@ -175,12 +175,12 @@ pub fn set_window_icon(window: &Window, accent: u32) {
 fn update_menu_icon(accent: u32) {
     let png: &[u8] = match accent {
         0xFF0033 => include_bytes!("../../assets/accent/ff0033.png"),
+        0xF0307E => include_bytes!("../../assets/accent/f0307e.png"),
         0xAB47BC => include_bytes!("../../assets/accent/ab47bc.png"),
-        0x3EA6FF => include_bytes!("../../assets/accent/3ea6ff.png"),
         0x00BFA5 => include_bytes!("../../assets/accent/00bfa5.png"),
         0x2BA640 => include_bytes!("../../assets/accent/2ba640.png"),
         0xFFA000 => include_bytes!("../../assets/accent/ffa000.png"),
-        _ => include_bytes!("../../assets/accent/f0307e.png"),
+        _ => include_bytes!("../../assets/accent/3ea6ff.png"),
     };
     let Some(base) = dirs::data_dir() else { return };
     let dir = base.join("icons/hicolor/256x256/apps");

@@ -15,6 +15,7 @@ pub struct XtreamSummary {
     pub source_name: String,
     pub live_count: usize,
     pub vod_count: usize,
+    pub filtered_out: usize,
     pub total_channels: usize,
     pub epg_registered: bool,
 }
@@ -246,6 +247,7 @@ pub fn map_xtream_entries(
 
 /// Connects to an Xtream Codes server, validates credentials, imports Live TV + optional VOD,
 /// and registers the XMLTV EPG source. Blocking — run on background thread.
+#[allow(dead_code)]
 pub fn import_xtream_account(
     server_url: &str,
     username: &str,
@@ -253,6 +255,30 @@ pub fn import_xtream_account(
     display_name: Option<&str>,
     include_vod: bool,
     mode: SourceMode,
+) -> Result<XtreamSummary> {
+    import_xtream_account_filtered(
+        server_url,
+        username,
+        password,
+        display_name,
+        include_vod,
+        mode,
+        super::health::ImportQualityFilter::All,
+        None,
+    )
+}
+
+/// Same as `import_xtream_account`, optionally pre-probing streams to keep only channels matching `quality`.
+#[allow(clippy::too_many_arguments)]
+pub fn import_xtream_account_filtered(
+    server_url: &str,
+    username: &str,
+    password: &str,
+    display_name: Option<&str>,
+    include_vod: bool,
+    mode: SourceMode,
+    quality: super::health::ImportQualityFilter,
+    progress: Option<super::health::HealthScanHandle>,
 ) -> Result<XtreamSummary> {
     let base = normalize_server(server_url)?;
     let user = username.trim();
@@ -302,7 +328,7 @@ pub fn import_xtream_account(
         (None, None)
     };
 
-    let (entries, live_count, vod_count) = map_xtream_entries(
+    let (mut entries, live_count, vod_count) = map_xtream_entries(
         &base,
         user,
         pass,
@@ -314,6 +340,27 @@ pub fn import_xtream_account(
     if entries.is_empty() {
         bail!("no channels returned by Xtream server");
     }
+
+    let (filtered_out, probed_health) = if quality != super::health::ImportQualityFilter::All {
+        let (kept, dropped, probed) =
+            super::health::filter_entries_by_quality(entries, quality, progress.clone());
+        if progress
+            .as_ref()
+            .is_some_and(super::health::HealthScanHandle::is_cancelled)
+        {
+            bail!("{}", crate::i18n::t("Import cancelled"));
+        }
+        if kept.is_empty() {
+            bail!(
+                "{}",
+                crate::i18n::t("No channels matched the allowed quality filter")
+            );
+        }
+        entries = kept;
+        (dropped, probed)
+    } else {
+        (0, Vec::new())
+    };
 
     let name = display_name
         .map(str::trim)
@@ -332,12 +379,17 @@ pub fn import_xtream_account(
     let source_id = iptv_store::upsert_source(&name, &location, false, mode, 0)?;
     let total_channels =
         iptv_store::save_source_entries(source_id, &entries, Some(&epg_url))?;
-    let epg_registered = epg::upsert_epg_source(&format!("{name} EPG"), &epg_url, false, 0).is_ok();
+    if !probed_health.is_empty() {
+        let _ = iptv_store::sync_probed_import_health(&probed_health);
+    }
+    let epg_registered =
+        epg::import_epg_source(&epg_url, Some(&format!("{name} EPG")), false, 0).is_ok();
 
     Ok(XtreamSummary {
         source_name: name,
         live_count,
         vod_count,
+        filtered_out,
         total_channels,
         epg_registered,
     })

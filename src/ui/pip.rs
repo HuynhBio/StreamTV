@@ -12,11 +12,38 @@ use crate::ui::*;
 pub struct PipWindow(Option<(AnyWindowHandle, Entity<Player>)>);
 impl Global for PipWindow {}
 
+/// Whether the PiP window was opened automatically because the main window was minimized
+/// (Settings > Player > Automatic picture-in-picture), so restoring the main window closes it
+/// again — just like Stream Tube Desktop & Chrome. Manually opened PiP stays open.
+#[derive(Default)]
+struct AutoOpened(bool);
+impl Global for AutoOpened {}
+
+fn auto_opened(cx: &App) -> bool {
+    cx.try_global::<AutoOpened>().is_some_and(|a| a.0)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PipResizeDrag {
+    edge: ResizeEdge,
+    start_x: i32,
+    start_y: i32,
+    start_left: i32,
+    start_top: i32,
+    start_right: i32,
+    start_bottom: i32,
+    min_w: i32,
+    min_h: i32,
+}
+
 pub struct PipView {
     view: Entity<PlayerView>,
     player: Entity<Player>,
     focus: FocusHandle,
     last_hud_sig: (Option<String>, bool, bool, i32, usize, usize),
+    #[cfg(windows)]
+    resize_drag: Option<PipResizeDrag>,
     _player_sub: Subscription,
     _bounds: Subscription,
     save_bounds: Option<Task<()>>,
@@ -44,11 +71,6 @@ const MIN_SIZE: Size<Pixels> = Size {
 };
 const SIZE_PRESETS: &[(f32, f32)] = &[(384., 216.), (480., 270.), (640., 360.)];
 
-struct SavedPipBounds {
-    bounds: Bounds<Pixels>,
-    display_uuid: Option<String>,
-}
-
 fn save_bounds(window: &Window, cx: &App) {
     let b = window.bounds();
     if b.size.width < MIN_SIZE.width || b.size.height < MIN_SIZE.height {
@@ -66,22 +88,13 @@ fn save_bounds(window: &Window, cx: &App) {
     store::kv_set(BOUNDS_KEY, &v.to_string());
 }
 
-fn load_saved_bounds() -> Option<SavedPipBounds> {
+/// The saved PiP size, if valid. Position is anchored cleanly to the bottom-right corner
+/// of the display hosting the active main window (matching Stream Tube Desktop).
+fn saved_size() -> Option<Size<Pixels>> {
     let v: serde_json::Value = serde_json::from_str(&store::kv_get(BOUNDS_KEY)?).ok()?;
     let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| px(x as f32));
     let sz = size(f("w")?, f("h")?);
-    if sz.width < MIN_SIZE.width || sz.height < MIN_SIZE.height {
-        return None;
-    }
-    let origin = point(f("x")?, f("y")?);
-    let display_uuid = v
-        .get("display")
-        .and_then(|d| d.as_str())
-        .map(str::to_string);
-    Some(SavedPipBounds {
-        bounds: Bounds::new(origin, sz),
-        display_uuid,
-    })
+    (sz.width >= MIN_SIZE.width && sz.height >= MIN_SIZE.height).then_some(sz)
 }
 
 #[derive(Default)]
@@ -98,47 +111,17 @@ pub(crate) fn set_main_display(window: &Window, cx: &mut App) {
     }
 }
 
-/// Restores the saved PiP position & size clamped inside its monitor's visible bounds,
-/// or places PiP cleanly at the bottom-right corner of the main display on first use.
-fn resolved_pip_bounds(cx: &App) -> (Bounds<Pixels>, Option<DisplayId>) {
-    if let Some(saved) = load_saved_bounds() {
-        let displays = cx.displays();
-        let target_display = saved
-            .display_uuid
-            .as_deref()
-            .and_then(|uuid| {
-                displays
-                    .iter()
-                    .find(|d| d.uuid().is_ok_and(|id| id.to_string() == uuid))
-            })
-            .or_else(|| {
-                displays
-                    .iter()
-                    .find(|d| d.visible_bounds().intersects(&saved.bounds))
-            })
-            .cloned()
-            .or_else(|| cx.primary_display());
+pub(crate) fn main_display_id(cx: &App) -> Option<DisplayId> {
+    cx.try_global::<MainDisplay>()
+        .and_then(|m| m.0)
+        .filter(|id| cx.displays().iter().any(|d| d.id() == *id))
+        .or_else(|| cx.primary_display().map(|d| d.id()))
+}
 
-        if let Some(d) = target_display {
-            let vb = d.visible_bounds();
-            let w = saved
-                .bounds
-                .size
-                .width
-                .clamp(MIN_SIZE.width, (vb.size.width - px(24.)).max(MIN_SIZE.width));
-            let h = saved
-                .bounds
-                .size
-                .height
-                .clamp(MIN_SIZE.height, (vb.size.height - px(24.)).max(MIN_SIZE.height));
-            let max_x = (vb.origin.x + vb.size.width - w).max(vb.origin.x);
-            let max_y = (vb.origin.y + vb.size.height - h).max(vb.origin.y);
-            let x = saved.bounds.origin.x.clamp(vb.origin.x, max_x);
-            let y = saved.bounds.origin.y.clamp(vb.origin.y, max_y);
-            return (Bounds::new(point(x, y), size(w, h)), Some(d.id()));
-        }
-    }
-
+/// Bottom-right corner of the display hosting the active StreamTV window (falling back to primary),
+/// keeping the saved size if valid — matching Stream Tube Desktop's PiP placement.
+fn bottom_right_bounds(cx: &App) -> (Bounds<Pixels>, Option<DisplayId>) {
+    let sz = saved_size().unwrap_or(DEFAULT_SIZE);
     let target_display = cx
         .try_global::<MainDisplay>()
         .and_then(|m| m.0)
@@ -147,10 +130,8 @@ fn resolved_pip_bounds(cx: &App) -> (Bounds<Pixels>, Option<DisplayId>) {
     match target_display {
         Some(d) => {
             let b = d.visible_bounds();
-            let w = DEFAULT_SIZE
-                .width
-                .min((b.size.width - px(48.)).max(MIN_SIZE.width));
-            let h = DEFAULT_SIZE
+            let w = sz.width.min((b.size.width - px(48.)).max(MIN_SIZE.width));
+            let h = sz
                 .height
                 .min((b.size.height - px(48.)).max(MIN_SIZE.height));
             let clamped = Size {
@@ -163,7 +144,7 @@ fn resolved_pip_bounds(cx: &App) -> (Bounds<Pixels>, Option<DisplayId>) {
             );
             (Bounds::new(origin, clamped), Some(d.id()))
         }
-        None => (Bounds::new(point(px(80.), px(80.)), DEFAULT_SIZE), None),
+        None => (Bounds::new(point(px(80.), px(80.)), sz), None),
     }
 }
 
@@ -178,7 +159,10 @@ pub fn is_open(cx: &App) -> bool {
 
 pub fn main_window(cx: &App) -> Option<AnyWindowHandle> {
     let pip = handle(cx);
-    cx.windows().into_iter().find(|w| Some(*w) != pip)
+    let preview = super::preview::handle(cx);
+    cx.windows()
+        .into_iter()
+        .find(|w| Some(*w) != pip && Some(*w) != preview)
 }
 
 fn owner(cx: &App) -> Option<Entity<Player>> {
@@ -206,13 +190,49 @@ pub fn apply_always_on_top(cx: &mut App) {
 }
 
 pub fn open(cx: &mut App) {
-    let active = player(cx);
-    if let Some(h) = handle(cx) {
-        let _ = h.update(cx, |_, window, _| window.activate_window());
+    open_pip(cx, true);
+}
+
+/// Called when the main window is minimized (`true`) or restored (`false`).
+/// Mirrors Stream Tube Desktop's automatic PiP: minimizing while a stream is actively playing
+/// opens PiP without stealing focus; restoring the main window closes an auto-opened PiP.
+pub(crate) fn main_window_minimized(minimized: bool, cx: &mut App) {
+    if !minimized {
+        if auto_opened(cx)
+            && let Some(h) = handle(cx)
+        {
+            let _ = h.update(cx, |_, window, cx| close(window, cx));
+        }
         return;
     }
+    let s = store::settings_snapshot();
+    if !s.auto_pip || handle(cx).is_some() {
+        return;
+    }
+    let active = player(cx);
+    let playing = {
+        let p = active.read(cx);
+        p.current.is_some() && !p.paused && !p.eof && p.error.is_none()
+    };
+    if !playing {
+        return;
+    }
+    open_pip(cx, false);
+    if handle(cx).is_some() {
+        cx.set_global(AutoOpened(true));
+    }
+}
+
+fn open_pip(cx: &mut App, take_focus: bool) {
+    cx.set_global(AutoOpened(false));
+    let active = player(cx);
+    if let Some(h) = handle(cx) {
+        if !take_focus || h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return;
+        }
+    }
     let on_top = store::settings_snapshot().pip_always_on_top;
-    let (bounds, display_id) = resolved_pip_bounds(cx);
+    let (bounds, display_id) = bottom_right_bounds(cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
@@ -220,7 +240,7 @@ pub fn open(cx: &mut App) {
         kind: WindowKind::PopUp,
         is_resizable: true,
         is_minimizable: false,
-        focus: true,
+        focus: take_focus,
         window_min_size: Some(MIN_SIZE),
         inactive_frame_interval: None,
         low_power_frame_interval: None,
@@ -259,6 +279,8 @@ pub fn open(cx: &mut App) {
                 player: pl,
                 focus,
                 last_hud_sig: init_sig,
+                #[cfg(windows)]
+                resize_drag: None,
                 _player_sub,
                 _bounds,
                 save_bounds: None,
@@ -300,6 +322,7 @@ pub fn return_to_main(window: &mut Window, cx: &mut App) {
 fn clear(cx: &mut App) {
     let previous = owner(cx);
     cx.set_global(PipWindow(None));
+    cx.set_global(AutoOpened(false));
     if let Some(previous) = previous {
         previous.update(cx, |p, cx| p.set_in_pip(false, cx));
     }
@@ -401,55 +424,136 @@ pub(crate) fn begin_window_move(window: &Window) {
     window.start_window_move();
 }
 
-fn begin_window_resize(window: &Window, edge: ResizeEdge) {
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        #[repr(C)]
-        struct Pt {
+#[cfg(windows)]
+fn start_win32_resize(window: &Window, edge: ResizeEdge) -> Option<PipResizeDrag> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[repr(C)]
+    struct Pt {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(p: *mut Pt) -> i32;
+        fn GetWindowRect(hwnd: isize, r: *mut Rect) -> i32;
+    }
+    let RawWindowHandle::Win32(w) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
+        return None;
+    };
+    let mut pt = Pt { x: 0, y: 0 };
+    let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: Plain Win32 queries on a live HWND owned by this process.
+    let ok = unsafe {
+        GetCursorPos(&mut pt) != 0 && GetWindowRect(w.hwnd.get(), &mut rc) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let scale = window.scale_factor();
+    Some(PipResizeDrag {
+        edge,
+        start_x: pt.x,
+        start_y: pt.y,
+        start_left: rc.left,
+        start_top: rc.top,
+        start_right: rc.right,
+        start_bottom: rc.bottom,
+        min_w: (f32::from(MIN_SIZE.width) * scale).round() as i32,
+        min_h: (f32::from(MIN_SIZE.height) * scale).round() as i32,
+    })
+}
+
+#[cfg(windows)]
+fn apply_win32_resize(window: &Window, drag: PipResizeDrag) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[repr(C)]
+    struct Pt {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(p: *mut Pt) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
             x: i32,
             y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let Ok(h) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(w) = h.as_raw() else {
+        return;
+    };
+    let mut pt = Pt { x: 0, y: 0 };
+    // SAFETY: Plain Win32 calls on a live HWND owned by this process.
+    unsafe {
+        if GetCursorPos(&mut pt) == 0 {
+            return;
         }
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn ReleaseCapture() -> i32;
-            fn GetCursorPos(p: *mut Pt) -> i32;
-            fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
-            fn SetWindowLongW(hwnd: isize, index: i32, new_long: i32) -> i32;
-            fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
-        }
-        const GWL_STYLE: i32 = -16;
-        const WS_THICKFRAME: i32 = 0x0004_0000;
-        const WM_NCLBUTTONDOWN: u32 = 0x00A1;
-        let hit: usize = match edge {
-            ResizeEdge::Left => 10,
-            ResizeEdge::Right => 11,
-            ResizeEdge::Top => 12,
-            ResizeEdge::TopLeft => 13,
-            ResizeEdge::TopRight => 14,
-            ResizeEdge::Bottom => 15,
-            ResizeEdge::BottomLeft => 16,
-            ResizeEdge::BottomRight => 17,
-        };
-        if let Ok(h) = HasWindowHandle::window_handle(window)
-            && let RawWindowHandle::Win32(w) = h.as_raw()
-        {
-            // SAFETY: Plain Win32 calls on a live window owned by this process.
-            unsafe {
-                let hwnd = w.hwnd.get();
-                let style = GetWindowLongW(hwnd, GWL_STYLE);
-                if (style & WS_THICKFRAME) == 0 {
-                    SetWindowLongW(hwnd, GWL_STYLE, style | WS_THICKFRAME);
-                }
-                let mut p = Pt { x: 0, y: 0 };
-                GetCursorPos(&mut p);
-                let lparam = ((p.y as u16 as isize) << 16) | (p.x as u16 as isize);
-                ReleaseCapture();
-                PostMessageW(hwnd, WM_NCLBUTTONDOWN, hit, lparam);
+        let dx = pt.x - drag.start_x;
+        let dy = pt.y - drag.start_y;
+        let mut left = drag.start_left;
+        let mut top = drag.start_top;
+        let mut right = drag.start_right;
+        let mut bottom = drag.start_bottom;
+        match drag.edge {
+            ResizeEdge::Left => left = (drag.start_left + dx).min(drag.start_right - drag.min_w),
+            ResizeEdge::Right => right = (drag.start_right + dx).max(drag.start_left + drag.min_w),
+            ResizeEdge::Top => top = (drag.start_top + dy).min(drag.start_bottom - drag.min_h),
+            ResizeEdge::Bottom => {
+                bottom = (drag.start_bottom + dy).max(drag.start_top + drag.min_h)
+            }
+            ResizeEdge::TopLeft => {
+                left = (drag.start_left + dx).min(drag.start_right - drag.min_w);
+                top = (drag.start_top + dy).min(drag.start_bottom - drag.min_h);
+            }
+            ResizeEdge::TopRight => {
+                right = (drag.start_right + dx).max(drag.start_left + drag.min_w);
+                top = (drag.start_top + dy).min(drag.start_bottom - drag.min_h);
+            }
+            ResizeEdge::BottomLeft => {
+                left = (drag.start_left + dx).min(drag.start_right - drag.min_w);
+                bottom = (drag.start_bottom + dy).max(drag.start_top + drag.min_h);
+            }
+            ResizeEdge::BottomRight => {
+                right = (drag.start_right + dx).max(drag.start_left + drag.min_w);
+                bottom = (drag.start_bottom + dy).max(drag.start_top + drag.min_h);
             }
         }
+        SetWindowPos(
+            w.hwnd.get(),
+            0,
+            left,
+            top,
+            right - left,
+            bottom - top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
-    #[cfg(not(windows))]
+}
+
+#[cfg(not(windows))]
+fn begin_window_resize(window: &Window, edge: ResizeEdge) {
     window.start_window_resize(edge);
 }
 
@@ -617,7 +721,7 @@ impl Render for PipView {
         let pl_mute = self.player.clone();
         let pl_src = self.player.clone();
 
-        div()
+        let root = div()
             .id("pip")
             .group("pip")
             .track_focus(&self.focus)
@@ -625,7 +729,38 @@ impl Render for PipView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+            );
+
+        #[cfg(windows)]
+        let root = root
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if let Some(drag) = this.resize_drag {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        apply_win32_resize(window, drag);
+                    } else {
+                        this.resize_drag = None;
+                        save_bounds(window, cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.resize_drag.take().is_some() {
+                        save_bounds(window, cx);
+                    }
+                }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.resize_drag.take().is_some() {
+                        save_bounds(window, cx);
+                    }
+                }),
+            );
+
+        root
             .relative()
             .size_full()
             .bg(black())
@@ -811,14 +946,14 @@ impl Render for PipView {
                             ),
                     ),
             )
-            .child(pip_resize_handle("pip-rz-t", ResizeEdge::Top))
-            .child(pip_resize_handle("pip-rz-b", ResizeEdge::Bottom))
-            .child(pip_resize_handle("pip-rz-l", ResizeEdge::Left))
-            .child(pip_resize_handle("pip-rz-r", ResizeEdge::Right))
-            .child(pip_resize_handle("pip-rz-tl", ResizeEdge::TopLeft))
-            .child(pip_resize_handle("pip-rz-tr", ResizeEdge::TopRight))
-            .child(pip_resize_handle("pip-rz-bl", ResizeEdge::BottomLeft))
-            .child(pip_resize_handle("pip-rz-br", ResizeEdge::BottomRight))
+            .child(pip_resize_handle("pip-rz-t", ResizeEdge::Top, cx))
+            .child(pip_resize_handle("pip-rz-b", ResizeEdge::Bottom, cx))
+            .child(pip_resize_handle("pip-rz-l", ResizeEdge::Left, cx))
+            .child(pip_resize_handle("pip-rz-r", ResizeEdge::Right, cx))
+            .child(pip_resize_handle("pip-rz-tl", ResizeEdge::TopLeft, cx))
+            .child(pip_resize_handle("pip-rz-tr", ResizeEdge::TopRight, cx))
+            .child(pip_resize_handle("pip-rz-bl", ResizeEdge::BottomLeft, cx))
+            .child(pip_resize_handle("pip-rz-br", ResizeEdge::BottomRight, cx))
     }
 }
 
@@ -851,9 +986,9 @@ fn pip_icon_btn(
         })
 }
 
-fn pip_resize_handle(id: &'static str, edge: ResizeEdge) -> Stateful<Div> {
-    let edge_px = px(6.);
-    let corner_px = px(12.);
+fn pip_resize_handle(id: &'static str, edge: ResizeEdge, cx: &mut Context<PipView>) -> Stateful<Div> {
+    let edge_px = px(8.);
+    let corner_px = px(14.);
     let d = div().id(id).absolute();
     let d = match edge {
         ResizeEdge::Top => d
@@ -885,8 +1020,22 @@ fn pip_resize_handle(id: &'static str, edge: ResizeEdge) -> Stateful<Div> {
         ResizeEdge::BottomLeft => d.bottom_0().left_0().size(corner_px).cursor_nesw_resize(),
         ResizeEdge::BottomRight => d.bottom_0().right_0().size(corner_px).cursor_nwse_resize(),
     };
-    d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-        cx.stop_propagation();
-        begin_window_resize(window, edge);
-    })
+    #[cfg(windows)]
+    {
+        d.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.resize_drag = start_win32_resize(window, edge);
+            }),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cx;
+        d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            begin_window_resize(window, edge);
+        })
+    }
 }

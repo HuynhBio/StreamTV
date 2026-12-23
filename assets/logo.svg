@@ -1,21 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#FF5A5F"/>
-      <stop offset="0.5" stop-color="#F0307E"/>
-      <stop offset="1" stop-color="#7A3CF5"/>
+      <stop offset="0" stop-color="#38BDF8"/>
+      <stop offset="0.52" stop-color="#2563EB"/>
+      <stop offset="1" stop-color="#4F46E5"/>
     </linearGradient>
     <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.24"/>
       <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#bg)"/>
-  <rect x="2" y="2" width="60" height="30" rx="17" fill="url(#gloss)"/>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bg)"/>
+  <rect x="2" y="2" width="60" height="30" rx="16" fill="url(#gloss)"/>
+  <!-- Live broadcast signal arcs -->
   <g stroke="#FFFFFF" stroke-linecap="round" fill="none">
-    <line x1="11" y1="24" x2="21" y2="24" stroke-width="3.6" stroke-opacity="0.65"/>
-    <line x1="8" y1="32" x2="22" y2="32" stroke-width="3.6" stroke-opacity="0.9"/>
-    <line x1="11" y1="40" x2="21" y2="40" stroke-width="3.6" stroke-opacity="0.65"/>
+    <path d="M25.5 16.4 A9.2 9.2 0 0 1 38.5 16.4" stroke-width="2.6" stroke-opacity="0.95"/>
+    <path d="M20.6 12.2 A15.6 15.6 0 0 1 43.4 12.2" stroke-width="2.4" stroke-opacity="0.58"/>
   </g>
-  <path d="M29 19.5 L48.5 32 L29 44.5 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="5" stroke-linejoin="round"/>
+  <!-- Widescreen IPTV display bezel -->
+  <rect x="10.5" y="20.5" width="43" height="29" rx="7" fill="#FFFFFF" fill-opacity="0.14" stroke="#FFFFFF" stroke-width="3.6"/>
+  <!-- Minimal TV stand -->
+  <line x1="23" y1="54.5" x2="41" y2="54.5" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-opacity="0.92"/>
+  <!-- Centered rounded Play triangle -->
+  <path d="M28 28.8 L40.5 35 L28 41.2 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round"/>
+  <!-- Live broadcast indicator dot -->
+  <circle cx="46.2" cy="26.8" r="2.2" fill="#FFFFFF" fill-opacity="0.92"/>
 </svg>

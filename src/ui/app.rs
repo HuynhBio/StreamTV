@@ -42,8 +42,11 @@ pub fn toggle_epg_panel(cx: &mut App) {
     store::update_settings(|s| s.show_epg_panel = next);
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
-            if next && a.route != Route::Tv {
-                a.route = Route::Tv;
+            if next {
+                if a.route != Route::Tv {
+                    a.route = Route::Tv;
+                }
+                a.epg_panel.read(cx).scroll_to_live();
             }
             cx.notify();
         });
@@ -92,6 +95,7 @@ pub fn play_channel_with_history(ch: ChannelRecord, cx: &mut App) {
         .as_ref()
         .map(|c| c.channel_key.clone());
     let key = ch.channel_key.clone();
+    store::kv_set("last_channel_key", &key);
     player(cx).update(cx, |pl, cx| pl.play_channel(ch, None, cx));
     cx.defer(move |cx| {
         if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
@@ -166,8 +170,11 @@ pub fn toggle_compact(cx: &mut App) {
     );
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
-            if next && a.route != Route::Tv {
-                a.route = Route::Tv;
+            if next {
+                if a.route != Route::Tv {
+                    a.route = Route::Tv;
+                }
+                a.epg_panel.read(cx).scroll_to_live();
             }
             cx.notify();
         });
@@ -211,20 +218,87 @@ pub fn restore_window(window: &mut Window) {
     let _ = window;
 }
 
+const MINI_WIDTH_KEY: &str = "mini_player_width";
+const MINI_DEFAULT_WIDTH: f32 = 360.0;
+const MINI_MIN_WIDTH: f32 = 240.0;
+const MINI_MAX_WIDTH: f32 = 760.0;
+const MINI_BAR_HEIGHT: f32 = 46.0;
+const MINI_MARGIN: f32 = 16.0;
+
+#[derive(Clone, Copy)]
+enum MiniResizeAxis {
+    Left,
+    Top,
+    TopLeft,
+}
+
+#[derive(Clone, Copy)]
+struct MiniResizeDrag {
+    axis: MiniResizeAxis,
+    start_pos: Point<Pixels>,
+    start_width: f32,
+}
+
 /// Top-level window shell hosting `AppView` and the `SlotFollower` video surface
 /// so video frame updates only repaint `PlayerView` without rebuilding `AppView`.
 pub struct Shell {
     app: Entity<AppView>,
     player_view: Entity<PlayerView>,
+    mini_flag: std::rc::Rc<std::cell::Cell<bool>>,
+    last_mini_sig: (Option<String>, bool),
+    mini_width: f32,
+    mini_drag: Option<MiniResizeDrag>,
+    _player_sub: Subscription,
     _bounds: Subscription,
+    _activation: Subscription,
     save_bounds: Option<Task<()>>,
+}
+
+#[cfg(windows)]
+fn is_window_minimized(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsIconic(hwnd: isize) -> i32;
+    }
+    if crate::tray::is_hidden(window) {
+        return true;
+    }
+    if let Ok(h) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(w) = h.as_raw()
+    {
+        // SAFETY: Valid live HWND owned by this window.
+        return unsafe { IsIconic(w.hwnd.get()) != 0 };
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn is_window_minimized(_window: &Window) -> bool {
+    false
 }
 
 impl Shell {
     pub fn new(app: Entity<AppView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let pl = player(cx);
+        let init_mini_sig = {
+            let p = pl.read(cx);
+            (p.current.as_ref().map(|c| c.id.clone()), p.paused)
+        };
+        let _player_sub = cx.observe(&pl, |this: &mut Shell, pl, cx| {
+            let sig = {
+                let p = pl.read(cx);
+                (p.current.as_ref().map(|c| c.id.clone()), p.paused)
+            };
+            if sig != this.last_mini_sig {
+                this.last_mini_sig = sig;
+                cx.notify();
+            }
+        });
         let player_view = cx.new(|cx| PlayerView::new(pl, cx));
+        let mini_flag = player_view.read(cx).mini_flag.clone();
         cx.set_global(slot::PlayerSlot::default());
+        cx.set_global(slot::MiniSlot::default());
         cx.set_global(UiState {
             fullscreen: window.is_fullscreen(),
             compact: false,
@@ -235,8 +309,20 @@ impl Shell {
         crate::idle_inhibit::set_main_window(cx, window);
         crate::ui::pip::set_main_display(window, cx);
 
+        let _activation = cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                crate::ui::pip::set_main_display(window, cx);
+                crate::ui::pip::main_window_minimized(false, cx);
+            }
+        });
+
         let _bounds = cx.observe_window_bounds(window, |this: &mut Shell, window, cx| {
-            crate::ui::pip::set_main_display(window, cx);
+            let minimized = is_window_minimized(window);
+            if !minimized {
+                crate::ui::pip::set_main_display(window, cx);
+            }
+            crate::ui::pip::main_window_minimized(minimized, cx);
+
             let fs = window.is_fullscreen();
             let ui = cx.default_global::<UiState>();
             if ui.fullscreen != fs {
@@ -246,20 +332,33 @@ impl Shell {
             #[cfg(windows)]
             {
                 let hidden = crate::tray::is_hidden(window);
-                crate::idle_inhibit::set_main_visible(cx, !hidden);
+                crate::idle_inhibit::set_main_visible(cx, !hidden && !minimized);
             }
-            this.save_bounds = Some(cx.spawn_in(window, async move |_, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(350))
-                    .await;
-                let _ = cx.update(|window, cx| crate::save_window_bounds(window, cx));
-            }));
+            if !minimized {
+                this.save_bounds = Some(cx.spawn_in(window, async move |_, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    let _ = cx.update(|window, cx| crate::save_window_bounds(window, cx));
+                }));
+            }
         });
+
+        let mini_width = store::kv_get(MINI_WIDTH_KEY)
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(MINI_DEFAULT_WIDTH)
+            .clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH);
 
         Self {
             app,
             player_view,
+            mini_flag,
+            last_mini_sig: init_mini_sig,
+            mini_width,
+            mini_drag: None,
+            _player_sub,
             _bounds,
+            _activation,
             save_bounds: None,
         }
     }
@@ -275,6 +374,29 @@ impl Render for Shell {
         let toasts = cx.default_global::<Toasts>().items.clone();
         let p = pal(cx);
 
+        // In-app Miniplayer (Stream Tube style): when navigating away from TV while a stream
+        // is active and OS PiP isn't open, keep the video visible in the bottom-right corner.
+        let mini_info = if route != Route::Tv && !pip::is_open(cx) {
+            let pl = player(cx).read(cx);
+            pl.current.as_ref().map(|cur| {
+                (
+                    cur.title.clone(),
+                    cur.group.clone(),
+                    pl.active_channel
+                        .as_ref()
+                        .map(|c| c.number)
+                        .filter(|&n| n > 0),
+                    pl.paused,
+                    pl.is_live(),
+                )
+            })
+        } else {
+            None
+        };
+        let show_mini = mini_info.is_some();
+        self.mini_flag.set(show_mini);
+        let mini_slot = cx.global::<slot::MiniSlot>().for_window(window);
+
         // Preview channel name matching typed numeric digits (0-9 keypad zapping).
         let digit_preview = (!digit_buf.is_empty()).then(|| {
             let num = digit_buf.parse::<u32>().ok();
@@ -282,14 +404,263 @@ impl Render for Shell {
             (digit_buf, matched.map(|c| c.name))
         });
 
+        let vp = window.viewport_size();
+        let mini_max_w = (f32::from(vp.width) - 48.0)
+            .min((f32::from(vp.height) - 140.0) * 16.0 / 9.0)
+            .clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH);
+        let mw = self.mini_width.clamp(MINI_MIN_WIDTH, mini_max_w);
+        let mh = (mw * 9.0 / 16.0).round();
+        let mini_total_h = mh + MINI_BAR_HEIGHT;
+        let mini_resizing = self.mini_drag.is_some();
+
         div()
             .relative()
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.mini_drag else {
+                    return;
+                };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.mini_drag = None;
+                    store::kv_set(MINI_WIDTH_KEY, &format!("{:.0}", this.mini_width));
+                    cx.notify();
+                    return;
+                }
+                let dx = f32::from(drag.start_pos.x - ev.position.x);
+                let dy = f32::from(drag.start_pos.y - ev.position.y);
+                let delta = match drag.axis {
+                    MiniResizeAxis::Left => dx,
+                    MiniResizeAxis::Top => dy * (16.0 / 9.0),
+                    MiniResizeAxis::TopLeft => {
+                        let dy_w = dy * (16.0 / 9.0);
+                        if dx.abs() >= dy_w.abs() { dx } else { dy_w }
+                    }
+                };
+                let cur_vp = window.viewport_size();
+                let max_w = (f32::from(cur_vp.width) - 48.0)
+                    .min((f32::from(cur_vp.height) - 140.0) * 16.0 / 9.0)
+                    .clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH);
+                let next_w = (drag.start_width + delta).clamp(MINI_MIN_WIDTH, max_w);
+                if (next_w - this.mini_width).abs() >= 1.0 {
+                    this.mini_width = next_w;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.mini_drag.take().is_some() {
+                        store::kv_set(MINI_WIDTH_KEY, &format!("{:.0}", this.mini_width));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.mini_drag.take().is_some() {
+                        store::kv_set(MINI_WIDTH_KEY, &format!("{:.0}", this.mini_width));
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.app.clone())
             .when(route == Route::Tv, |d| {
                 d.child(pip::main_surface(&self.player_view, window, cx))
+            })
+            // Stream Tube-style floating resizable in-app Miniplayer when browsing EPG / Playlists / Settings
+            .when_some(mini_info, |d, (title, group, ch_num, paused, is_live)| {
+                let mini_slot_canvas = mini_slot.clone();
+                let mini_slot_follow = mini_slot.clone();
+                let pv = self.player_view.clone();
+                d.child(
+                    div()
+                        .id("in-app-miniplayer")
+                        .absolute()
+                        .right(px(MINI_MARGIN))
+                        .bottom(px(MINI_MARGIN))
+                        .w(px(mw))
+                        .rounded_xl()
+                        .overflow_hidden()
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(if mini_resizing { p.accent } else { p.border })
+                        .shadow_xl()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(mh))
+                                .bg(black())
+                                .cursor_pointer()
+                                .child(slot::slot_canvas(mini_slot_canvas)),
+                        )
+                        .child(
+                            div()
+                                .h(px(MINI_BAR_HEIGHT))
+                                .px_3()
+                                .bg(p.surface)
+                                .border_t_1()
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("mini-title-back")
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .when(is_live, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .size(px(6.))
+                                                            .flex_none()
+                                                            .rounded_full()
+                                                            .bg(rgb(0xef4444)),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .truncate()
+                                                        .child(match ch_num {
+                                                            Some(n) => format!("#{n} {title}"),
+                                                            None => title,
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text2)
+                                                .truncate()
+                                                .child(group),
+                                        )
+                                        .on_click(|_, window, cx| {
+                                            go_to(Route::Tv, window, cx);
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .flex_none()
+                                        .child(
+                                            icon_button(
+                                                "mini-play",
+                                                if paused { "play-fill" } else { "pause-fill" },
+                                                cx,
+                                            )
+                                            .on_click(|_, _, cx| {
+                                                player(cx).update(cx, |pl, cx| pl.toggle_pause(cx));
+                                            }),
+                                        )
+                                        .child(
+                                            icon_button("mini-pip", "picture-in-picture", cx)
+                                                .on_click(|_, _, cx| {
+                                                    pip::open(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            icon_button("mini-expand", "maximize", cx).on_click(
+                                                |_, window, cx| {
+                                                    go_to(Route::Tv, window, cx);
+                                                },
+                                            ),
+                                        )
+                                        .child(icon_button("mini-close", "x", cx).on_click(
+                                            |_, _, cx| {
+                                                player(cx).update(cx, |pl, cx| pl.stop(cx));
+                                                cx.refresh_windows();
+                                            },
+                                        )),
+                                ),
+                        ),
+                )
+                .child(slot::SlotFollower::with_slot(mini_slot_follow, pv))
+                // Resize handles layered above SlotFollower so edges & top-left corner are always grabbable
+                .child(
+                    div()
+                        .id("mini-rz-left")
+                        .absolute()
+                        .right(px(MINI_MARGIN + mw - 4.0))
+                        .bottom(px(MINI_MARGIN))
+                        .w(px(8.))
+                        .h(px(mini_total_h - 14.0))
+                        .cursor_ew_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.mini_drag = Some(MiniResizeDrag {
+                                    axis: MiniResizeAxis::Left,
+                                    start_pos: ev.position,
+                                    start_width: mw,
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("mini-rz-top")
+                        .absolute()
+                        .right(px(MINI_MARGIN))
+                        .bottom(px(MINI_MARGIN + mini_total_h - 4.0))
+                        .w(px(mw - 14.0))
+                        .h(px(8.))
+                        .cursor_ns_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.mini_drag = Some(MiniResizeDrag {
+                                    axis: MiniResizeAxis::Top,
+                                    start_pos: ev.position,
+                                    start_width: mw,
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("mini-rz-tl")
+                        .absolute()
+                        .right(px(MINI_MARGIN + mw - 12.0))
+                        .bottom(px(MINI_MARGIN + mini_total_h - 12.0))
+                        .size(px(18.))
+                        .rounded_tl_xl()
+                        .cursor_nwse_resize()
+                        .hover(move |s| s.bg(hsla(0., 0., 1., 0.16)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.mini_drag = Some(MiniResizeDrag {
+                                    axis: MiniResizeAxis::TopLeft,
+                                    start_pos: ev.position,
+                                    start_width: mw,
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                )
             })
             // Numeric 0-9 keypad channel zapping OSD overlay
             .when_some(digit_preview, |d, (digits, name)| {
@@ -379,6 +750,15 @@ impl AppView {
         let epg_panel = cx.new(TvEpgPanel::new);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+
+        // Auto-play the last watched channel on startup (or channel #1 if no history exists).
+        cx.defer(|cx| {
+            if player(cx).read(cx).current.is_none()
+                && let Some(ch) = iptv_store::startup_channel()
+            {
+                play_channel_with_history(ch, cx);
+            }
+        });
 
         // Background recording scheduler ticker (checks due scheduled recordings every 5s)
         let _sched_task = cx.spawn(async move |this, cx| loop {
@@ -593,6 +973,9 @@ impl AppView {
                     ui.epg_panel_open
                 };
                 store::update_settings(|s| s.show_epg_panel = next);
+                if next {
+                    self.epg_panel.read(cx).scroll_to_live();
+                }
                 cx.notify();
             }
             Some(Action::Record) => {
@@ -747,7 +1130,12 @@ impl AppView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded_lg()
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.border)
                     .child(
                         nav_tab("nav-tv", "tv", t("TV"), self.route == Route::Tv, cx).on_click(
                             cx.listener(|this, _, window, cx| {
@@ -758,8 +1146,8 @@ impl AppView {
                     .child(
                         nav_tab(
                             "nav-epg",
-                            "calendar",
-                            t("EPG"),
+                            "sliders-horizontal",
+                            t("Channel Manager"),
                             self.route == Route::Epg,
                             cx,
                         )
@@ -796,7 +1184,7 @@ impl AppView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         div()
                             .id("toggle-epg-panel")
@@ -804,8 +1192,8 @@ impl AppView {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size_9()
-                            .rounded_full()
+                            .size_8()
+                            .rounded_lg()
                             .cursor_pointer()
                             .when(ui.epg_panel_open && self.route == Route::Tv, |d| d.bg(p.hover))
                             .hover(move |s| s.bg(p.hover))
@@ -814,7 +1202,7 @@ impl AppView {
                                     if ui.epg_panel_open && self.route == Route::Tv {
                                         p.accent
                                     } else {
-                                        p.text
+                                        p.text2
                                     },
                                 ),
                             )
@@ -825,8 +1213,11 @@ impl AppView {
                                     ui.epg_panel_open
                                 };
                                 store::update_settings(|s| s.show_epg_panel = next);
-                                if next && this.route != Route::Tv {
-                                    this.route = Route::Tv;
+                                if next {
+                                    if this.route != Route::Tv {
+                                        this.route = Route::Tv;
+                                    }
+                                    this.epg_panel.read(cx).scroll_to_live();
                                 }
                                 cx.notify();
                             })),
@@ -838,15 +1229,15 @@ impl AppView {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size_9()
-                            .rounded_full()
+                            .size_8()
+                            .rounded_lg()
                             .cursor_pointer()
                             .when(ui.always_on_top, |d| d.bg(p.hover))
                             .hover(move |s| s.bg(p.hover))
                             .child(
                                 icon("pin")
                                     .size_4()
-                                    .text_color(if ui.always_on_top { p.accent } else { p.text }),
+                                    .text_color(if ui.always_on_top { p.accent } else { p.text2 }),
                             )
                             .on_click(|_, window, cx| {
                                 toggle_always_on_top(window, cx);
@@ -859,8 +1250,8 @@ impl AppView {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size_9()
-                            .rounded_full()
+                            .size_8()
+                            .rounded_lg()
                             .cursor_pointer()
                             .when(pip::is_open(cx), |d| d.bg(p.hover))
                             .hover(move |s| s.bg(p.hover))
@@ -868,15 +1259,17 @@ impl AppView {
                                 if pip::is_open(cx) {
                                     p.accent
                                 } else {
-                                    p.text
+                                    p.text2
                                 },
                             ))
                             .on_click(|_, _, cx| {
                                 pip::toggle(cx);
                             }),
                     )
+                    .child(div().w(px(1.)).h(px(18.)).bg(p.border).mx_1p5())
                     .child(
-                        icon_button("win-min", "minus", cx).on_click(|_, window, _| {
+                        icon_button("win-min", "minus", cx).on_click(|_, window, cx| {
+                            pip::main_window_minimized(true, cx);
                             #[cfg(windows)]
                             if crate::tray::hide(window) {
                                 return;
@@ -1014,20 +1407,24 @@ fn nav_tab(
         .flex()
         .items_center()
         .gap_1p5()
-        .h_8()
+        .h(px(28.))
         .px_3()
-        .rounded_lg()
+        .rounded_md()
         .cursor_pointer()
-        .text_sm()
-        .font_weight(FontWeight::MEDIUM)
-        .when(active, |d| d.bg(p.hover).text_color(p.text))
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .when(active, |d| d.bg(p.surface2).text_color(p.text))
         .when(!active, |d| {
             d.text_color(p.text2)
-                .hover(move |st| st.bg(p.surface2).text_color(p.text))
+                .hover(move |st| st.bg(p.surface).text_color(p.text))
         })
         .child(
             icon(icon_name)
-                .size_4()
+                .size_3p5()
                 .text_color(if active { p.accent } else { p.text2 }),
         )
         .child(label.to_string())

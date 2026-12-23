@@ -6,11 +6,14 @@ use crate::iptv::epg::{self, NowNext};
 use crate::store;
 use crate::ui::*;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub struct PlayerView {
     pub player: Entity<Player>,
     pub pip: bool,
+    pub mini_flag: Rc<Cell<bool>>,
     hovering: bool,
     last_channel_id: Option<String>,
     now_next: NowNext,
@@ -41,6 +44,7 @@ impl PlayerView {
         Self {
             player,
             pip: false,
+            mini_flag: Rc::new(Cell::new(false)),
             hovering: false,
             last_channel_id: None,
             now_next: NowNext::default(),
@@ -157,6 +161,7 @@ impl Render for PlayerView {
         let aspect_mode = aspect::Mode::parse(&settings.aspect_mode);
         let scale = window.scale_factor();
         let pip = self.pip;
+        let mini = !pip && self.mini_flag.get();
         let ui = *cx.global::<crate::ui::app::UiState>();
         let p = pal(cx);
 
@@ -279,6 +284,10 @@ impl Render for PlayerView {
                         } else {
                             crate::ui::pip::begin_window_move(window);
                         }
+                        return;
+                    }
+                    if mini {
+                        crate::ui::app::go_to(crate::ui::app::Route::Tv, window, cx);
                         return;
                     }
                     if ev.click_count == 2 && double_click_fullscreen {
@@ -544,6 +553,7 @@ impl Render for PlayerView {
         // Bottom IPTV OSD controls
         if show_controls
             && !pip
+            && !mini
             && let Some(cur) = current
         {
             let now_next = self.now_next.clone();

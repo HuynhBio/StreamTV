@@ -235,6 +235,7 @@ pub struct Player {
     pub recording_path: Option<String>,
     pub recording_started_at: Option<Instant>,
     in_pip: bool,
+    standalone: bool,
     load_serial: u64,
     watchdog: Option<Task<()>>,
     ace_task: Option<Task<()>>,
@@ -259,6 +260,16 @@ pub fn init(cx: &mut App) {
 
 impl Player {
     fn new(_cx: &mut Context<Self>) -> Self {
+        Self::new_inner(false)
+    }
+
+    /// Creates a standalone `Player` with its own independent `libmpv` instance (used for preview
+    /// windows so volume, playback state, and idle inhibition never interfere with the main player).
+    pub fn new_standalone(_cx: &mut Context<Self>) -> Self {
+        Self::new_inner(true)
+    }
+
+    fn new_inner(standalone: bool) -> Self {
         let s = store::settings_snapshot();
         Self {
             mpv: None,
@@ -289,6 +300,7 @@ impl Player {
             recording_path: None,
             recording_started_at: None,
             in_pip: false,
+            standalone,
             load_serial: 0,
             watchdog: None,
             ace_task: None,
@@ -1011,7 +1023,9 @@ impl Player {
         if let Some(mpv) = &self.mpv {
             mpv.set_f64("volume", clamped);
         }
-        store::update_settings(|s| s.volume = clamped);
+        if !self.standalone {
+            store::update_settings(|s| s.volume = clamped);
+        }
     }
 
     pub fn toggle_mute_with_feedback(&mut self, cx: &mut Context<Self>) {
@@ -1231,6 +1245,9 @@ impl Player {
     }
 
     pub fn refresh_idle_guard(&self, cx: &mut App) {
+        if self.standalone {
+            return;
+        }
         let active = self.current.is_some() && !self.paused && !self.eof && self.error.is_none();
         if self.in_pip {
             crate::idle_inhibit::set_playing(cx, Some(false), Some(active));

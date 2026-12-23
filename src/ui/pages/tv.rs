@@ -23,6 +23,7 @@ pub struct TvSidebar {
     selected_fav_list: Option<i64>,
     fav_lists: Vec<FavoriteListRecord>,
     selected_group: Option<String>,
+    show_groups: bool,
     groups: Vec<(String, usize)>,
     channels: Arc<Vec<ChannelRecord>>,
     epg_now: Arc<HashMap<String, EpgProgramme>>,
@@ -55,6 +56,7 @@ impl TvSidebar {
             selected_fav_list: None,
             fav_lists: Vec::new(),
             selected_group: None,
+            show_groups: false,
             groups: Vec::new(),
             channels: Arc::new(Vec::new()),
             epg_now: Arc::new(HashMap::new()),
@@ -92,6 +94,7 @@ impl TvSidebar {
             recent_only: self.selected_fav_list.is_none() && self.filter == ChannelFilter::Recent,
             include_hidden_groups: false,
             hide_dead: settings.hide_dead_channels,
+            hide_slow: settings.hide_slow_channels,
         });
         self.channels = Arc::new(rows);
         self.epg_now = Arc::new(epg::current_programmes_map(settings.epg_offset_hours));
@@ -213,12 +216,17 @@ impl Render for TvSidebar {
             )
             // Quick search (supports Vietnamese accent-insensitive + channel number)
             .child(Input::new(&search_input))
-            // Quick filter bar: All / Favorites / Recent
+            // Quick filter segmented control: All / Favorites / Recent
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded_lg()
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.border)
                     .children(filter_tabs.into_iter().map(|(f, label)| {
                         let active = self.selected_fav_list.is_none() && self.filter == f;
                         div()
@@ -228,13 +236,16 @@ impl Render for TvSidebar {
                             .rounded_md()
                             .text_center()
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
                             .cursor_pointer()
                             .when(active, |d| d.bg(p.accent).text_color(white()))
                             .when(!active, |d| {
-                                d.bg(p.chip)
-                                    .text_color(p.text2)
-                                    .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                d.text_color(p.text2)
+                                    .hover(move |s| s.bg(p.surface).text_color(p.text))
                             })
                             .child(t(label).to_string())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -273,41 +284,145 @@ impl Render for TvSidebar {
                         })),
                 )
             })
-            // Group filter chips (wrapped compact strip, max height bounded)
+            // Compact collapsible group selector (keeps sidebar uncluttered by default)
             .when(!self.groups.is_empty(), |d| {
                 let selected = self.selected_group.clone();
+                let open = self.show_groups;
+                let group_label = match &selected {
+                    Some(g) => {
+                        let cnt = self
+                            .groups
+                            .iter()
+                            .find(|(name, _)| name == g)
+                            .map(|(_, n)| *n)
+                            .unwrap_or(0);
+                        format!("{g} ({cnt})")
+                    }
+                    None => format!("{} ({})", t("All groups"), self.groups.len()),
+                };
                 d.child(
                     div()
-                        .id("group-chips-strip")
-                        .max_h(px(86.))
-                        .overflow_y_scroll()
                         .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(group_chip(
-                            "grp-all",
-                            t("All groups").to_string(),
-                            selected.is_none(),
-                            cx,
-                            cx.listener(|this, _, _, cx| {
-                                this.selected_group = None;
-                                this.reload(cx);
-                            }),
-                        ))
-                        .children(self.groups.iter().enumerate().map(|(i, (g, n))| {
-                            let is_sel = selected.as_deref() == Some(g.as_str());
-                            let g_name = g.clone();
-                            group_chip(
-                                SharedString::from(format!("grp-{i}")),
-                                format!("{g} ({n})"),
-                                is_sel,
-                                cx,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.selected_group = Some(g_name.clone());
-                                    this.reload(cx);
-                                }),
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id("sb-group-toggle")
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(p.bg)
+                                .border_1()
+                                .border_color(if selected.is_some() || open {
+                                    p.accent
+                                } else {
+                                    p.border
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .hover(move |s| s.bg(p.surface2))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text3)
+                                                .flex_none()
+                                                .child(t("Group:").to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .truncate()
+                                                .child(group_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_none()
+                                        .when(selected.is_some(), |r| {
+                                            r.child(
+                                                div()
+                                                    .id("sb-group-clear")
+                                                    .size_5()
+                                                    .rounded_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(move |s| s.bg(p.hover))
+                                                    .child(icon("x").size_3().text_color(p.text2))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.selected_group = None;
+                                                        this.reload(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            icon(if open { "chevron-up" } else { "chevron-down" })
+                                                .size_3p5()
+                                                .text_color(p.text2),
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_groups = !this.show_groups;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(open, |box_d| {
+                            box_d.child(
+                                div()
+                                    .id("group-chips-strip")
+                                    .max_h(px(140.))
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(group_chip(
+                                        "grp-all",
+                                        t("All groups").to_string(),
+                                        selected.is_none(),
+                                        cx,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.selected_group = None;
+                                            this.show_groups = false;
+                                            this.reload(cx);
+                                        }),
+                                    ))
+                                    .children(self.groups.iter().enumerate().map(|(i, (g, n))| {
+                                        let is_sel = selected.as_deref() == Some(g.as_str());
+                                        let g_name = g.clone();
+                                        group_chip(
+                                            SharedString::from(format!("grp-{i}")),
+                                            format!("{g} ({n})"),
+                                            is_sel,
+                                            cx,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.selected_group = Some(g_name.clone());
+                                                this.show_groups = false;
+                                                this.reload(cx);
+                                            }),
+                                        )
+                                    })),
                             )
-                        })),
+                        }),
                 )
             })
             // Virtualized channel list or empty state

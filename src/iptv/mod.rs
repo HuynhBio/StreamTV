@@ -4,6 +4,7 @@ pub mod backup;
 pub mod catchup;
 pub mod epg;
 pub mod health;
+pub mod iptvorg;
 pub mod loader;
 pub mod m3u;
 pub mod merge;

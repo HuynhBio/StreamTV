@@ -50,6 +50,8 @@ pub struct Settings {
     pub double_click_fullscreen: bool,
     pub video_wheel_volume: bool,
     pub pip_always_on_top: bool,
+    /// Automatically open PiP when the main window is minimized while a channel is playing.
+    pub auto_pip: bool,
     pub controls_hide_ms: u64,
     pub external_player: String,
     pub ffmpeg_path: String,
@@ -84,6 +86,8 @@ pub struct Settings {
     pub show_epg_panel: bool,
     /// Hide channels marked as dead by Stream Health Check.
     pub hide_dead_channels: bool,
+    /// Hide channels marked as slow by Stream Health Check.
+    pub hide_slow_channels: bool,
 
     // Shortcuts: action id -> canonical binding ("" = unassigned)
     pub shortcuts: HashMap<String, String>,
@@ -110,6 +114,7 @@ impl Default for Settings {
             double_click_fullscreen: true,
             video_wheel_volume: true,
             pip_always_on_top: true,
+            auto_pip: true,
             controls_hide_ms: 2500,
             external_player: String::new(),
             ffmpeg_path: String::new(),
@@ -129,6 +134,7 @@ impl Default for Settings {
             epg_offset_hours: 0,
             show_epg_panel: true,
             hide_dead_channels: false,
+            hide_slow_channels: false,
             shortcuts: HashMap::new(),
         }
     }

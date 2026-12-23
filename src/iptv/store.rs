@@ -80,12 +80,21 @@ CREATE TABLE IF NOT EXISTS channel_state (
     hidden INTEGER NOT NULL DEFAULT 0,
     custom_name TEXT,
     custom_number INTEGER,
+    custom_group TEXT,
     health_status TEXT,
     health_checked_at INTEGER NOT NULL DEFAULT 0,
     health_latency_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS hidden_groups (
     group_name TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS custom_groups (
+    name TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS group_renames (
+    old_name TEXT PRIMARY KEY,
+    new_name TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS favorite_lists (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,11 +119,14 @@ pub fn migrate_schema(conn: &Connection) {
     for stmt in [
         "ALTER TABLE channel_state ADD COLUMN custom_name TEXT",
         "ALTER TABLE channel_state ADD COLUMN custom_number INTEGER",
+        "ALTER TABLE channel_state ADD COLUMN custom_group TEXT",
         "ALTER TABLE channel_state ADD COLUMN health_status TEXT",
         "ALTER TABLE channel_state ADD COLUMN health_checked_at INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE channel_state ADD COLUMN health_latency_ms INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE sources ADD COLUMN stored_path TEXT",
         "ALTER TABLE epg_sources ADD COLUMN stored_path TEXT",
+        "CREATE TABLE IF NOT EXISTS custom_groups (name TEXT PRIMARY KEY, sort_order INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS group_renames (old_name TEXT PRIMARY KEY, new_name TEXT NOT NULL)",
     ] {
         let _ = conn.execute(stmt, []);
     }
@@ -194,6 +206,7 @@ pub struct ChannelQuery<'a> {
     pub recent_only: bool,
     pub include_hidden_groups: bool,
     pub hide_dead: bool,
+    pub hide_slow: bool,
 }
 
 fn now_unix() -> i64 {
@@ -441,6 +454,22 @@ fn rebuild_channels_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
 
     let aggregated = aggregate(&batches, true);
 
+    let group_renames: std::collections::HashMap<String, String> = {
+        let mut st = tx.prepare("SELECT old_name, new_name FROM group_renames")?;
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    let custom_channel_groups: std::collections::HashMap<String, String> = {
+        let mut st = tx.prepare(
+            "SELECT channel_key, custom_group FROM channel_state
+             WHERE custom_group IS NOT NULL AND TRIM(custom_group) != ''",
+        )?;
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+
     tx.execute("DELETE FROM channel_streams", [])?;
     tx.execute("DELETE FROM channels", [])?;
 
@@ -460,12 +489,17 @@ fn rebuild_channels_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
     )?;
 
     for ch in &aggregated {
+        let eff_group = custom_channel_groups
+            .get(&ch.channel_key)
+            .or_else(|| group_renames.get(&ch.group_name))
+            .map(String::as_str)
+            .unwrap_or(&ch.group_name);
         ins_ch.execute(params![
             ch.channel_key,
             ch.number as i64,
             ch.name,
             ch.search_name,
-            ch.group_name,
+            eff_group,
             ch.logo,
             ch.tvg_id,
             ch.tvg_name,
@@ -518,12 +552,25 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
     let folded_search = fold_vietnamese(q.search);
     let num_search = q.search.trim().parse::<u32>().ok();
 
-    let stream_count_expr = if q.hide_dead {
-        "(SELECT COUNT(*) FROM channel_streams s
-          LEFT JOIN stream_health sh ON sh.stream_key = s.stream_key
-          WHERE s.channel_id = c.id AND COALESCE(sh.health_status, '') != 'dead') AS stream_count"
-    } else {
-        "(SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count"
+    let stream_count_expr = match (q.hide_dead, q.hide_slow) {
+        (true, true) => {
+            "(SELECT COUNT(*) FROM channel_streams s
+              LEFT JOIN stream_health sh ON sh.stream_key = s.stream_key
+              WHERE s.channel_id = c.id AND COALESCE(sh.health_status, '') NOT IN ('dead', 'slow')) AS stream_count"
+        }
+        (true, false) => {
+            "(SELECT COUNT(*) FROM channel_streams s
+              LEFT JOIN stream_health sh ON sh.stream_key = s.stream_key
+              WHERE s.channel_id = c.id AND COALESCE(sh.health_status, '') != 'dead') AS stream_count"
+        }
+        (false, true) => {
+            "(SELECT COUNT(*) FROM channel_streams s
+              LEFT JOIN stream_health sh ON sh.stream_key = s.stream_key
+              WHERE s.channel_id = c.id AND COALESCE(sh.health_status, '') != 'slow') AS stream_count"
+        }
+        (false, false) => {
+            "(SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count"
+        }
     };
 
     let mut sql = format!(
@@ -562,6 +609,9 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
     }
     if q.hide_dead {
         sql.push_str(" AND COALESCE(st.health_status, '') != 'dead'");
+    }
+    if q.hide_slow {
+        sql.push_str(" AND COALESCE(st.health_status, '') != 'slow'");
     }
     if let Some(group) = q.group {
         params_vec.push(group.to_string().into());
@@ -614,26 +664,31 @@ pub fn channel_streams(channel_id: i64) -> Vec<ChannelStreamRecord> {
     channel_streams_in(&conn, channel_id)
 }
 
-/// Returns playable failover streams for `channel_id`, hiding dead sources when `hide_dead_channels`
-/// is enabled (falling back to all streams only if every single stream was marked dead).
+/// Returns playable failover streams for `channel_id`, hiding dead and/or slow sources
+/// according to Settings (falling back to all streams only if every stream was filtered out).
 pub fn playable_channel_streams(channel_id: i64) -> Vec<ChannelStreamRecord> {
-    let hide_dead = crate::store::settings_snapshot().hide_dead_channels;
+    let s = crate::store::settings_snapshot();
     let conn = db().lock();
-    playable_channel_streams_in(&conn, channel_id, hide_dead)
+    playable_channel_streams_in(&conn, channel_id, s.hide_dead_channels, s.hide_slow_channels)
 }
 
 pub(crate) fn playable_channel_streams_in(
     conn: &Connection,
     channel_id: i64,
     hide_dead: bool,
+    hide_slow: bool,
 ) -> Vec<ChannelStreamRecord> {
     let all = channel_streams_in(conn, channel_id);
-    if !hide_dead {
+    if !hide_dead && !hide_slow {
         return all;
     }
     let alive: Vec<ChannelStreamRecord> = all
         .iter()
-        .filter(|s| s.health_status != Some(HealthStatus::Dead))
+        .filter(|s| {
+            let dead_ok = !hide_dead || s.health_status != Some(HealthStatus::Dead);
+            let slow_ok = !hide_slow || s.health_status != Some(HealthStatus::Slow);
+            dead_ok && slow_ok
+        })
         .cloned()
         .collect();
     if alive.is_empty() { all } else { alive }
@@ -691,15 +746,17 @@ pub(crate) fn channel_streams_in(conn: &Connection, channel_id: i64) -> Vec<Chan
     .unwrap_or_default()
 }
 
-/// Lists all visible channel groups and their channel counts.
+/// Lists all visible channel groups and their visible channel counts.
 pub fn list_groups() -> Vec<(String, usize)> {
     let conn = db().lock();
     let Ok(mut stmt) = conn.prepare(
-        "SELECT group_name, COUNT(*)
-         FROM channels
-         WHERE group_name NOT IN (SELECT group_name FROM hidden_groups)
-         GROUP BY group_name
-         ORDER BY MIN(number) ASC",
+        "SELECT c.group_name, COUNT(*)
+         FROM channels c
+         LEFT JOIN channel_state st ON st.channel_key = c.channel_key
+         WHERE COALESCE(st.hidden, 0) = 0
+           AND c.group_name NOT IN (SELECT group_name FROM hidden_groups)
+         GROUP BY c.group_name
+         ORDER BY MIN(c.number) ASC",
     ) else {
         return Vec::new();
     };
@@ -738,6 +795,85 @@ pub fn find_channel_by_number(number: u32) -> Option<ChannelRecord> {
         .optional()
         .ok()
         .flatten()
+}
+
+/// Returns the channel to auto-play on app startup:
+/// 1. The last opened/played channel (from `last_channel_key` or `last_played_at DESC`),
+/// 2. Otherwise channel #1,
+/// 3. Otherwise the first available visible channel.
+pub fn startup_channel() -> Option<ChannelRecord> {
+    let s = crate::store::settings_snapshot();
+    let last_key = crate::store::kv_get("last_channel_key");
+    let conn = db().lock();
+    startup_channel_in(
+        &conn,
+        last_key.as_deref(),
+        s.hide_dead_channels,
+        s.hide_slow_channels,
+    )
+}
+
+pub(crate) fn startup_channel_in(
+    conn: &Connection,
+    last_channel_key: Option<&str>,
+    hide_dead: bool,
+    hide_slow: bool,
+) -> Option<ChannelRecord> {
+    let is_usable = |c: &ChannelRecord| {
+        (!hide_dead || c.health_status != Some(HealthStatus::Dead))
+            && (!hide_slow || c.health_status != Some(HealthStatus::Slow))
+    };
+
+    // 1. Explicit last opened channel key (if still present and visible/alive)
+    if let Some(key) = last_channel_key.filter(|k| !k.is_empty()) {
+        let found = query_channels_in(
+            conn,
+            &ChannelQuery {
+                include_hidden_groups: false,
+                hide_dead,
+                hide_slow,
+                ..Default::default()
+            },
+        )
+        .into_iter()
+        .find(|c| c.channel_key == key);
+        if let Some(ch) = found {
+            return Some(ch);
+        }
+    }
+
+    // 2. Most recently played channel from SQLite playback history
+    if let Some(recent) = query_channels_in(
+        conn,
+        &ChannelQuery {
+            recent_only: true,
+            include_hidden_groups: false,
+            hide_dead,
+            hide_slow,
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .find(is_usable)
+    {
+        return Some(recent);
+    }
+
+    // 3. No history: open channel #1 (or first visible channel if #1 is hidden/missing)
+    let all_visible = query_channels_in(
+        conn,
+        &ChannelQuery {
+            include_hidden_groups: false,
+            hide_dead,
+            hide_slow,
+            ..Default::default()
+        },
+    );
+    all_visible
+        .iter()
+        .find(|c| c.number == 1)
+        .cloned()
+        .or_else(|| all_visible.into_iter().next())
 }
 
 /// Finds a channel by its stable `channel_key`.
@@ -808,16 +944,43 @@ fn row_to_channel(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRecord> {
     })
 }
 
-/// Lists all groups (both visible and hidden) with channel counts and hidden flag.
+/// Lists all groups (both visible and hidden, including empty custom groups) with visible
+/// channel counts and hidden flag.
 pub fn list_all_groups_with_visibility() -> Vec<(String, usize, bool)> {
     let conn = db().lock();
+    list_all_groups_with_visibility_in(&conn)
+}
+
+pub(crate) fn list_all_groups_with_visibility_in(conn: &Connection) -> Vec<(String, usize, bool)> {
     let Ok(mut stmt) = conn.prepare(
-        "SELECT c.group_name, COUNT(*),
+        "SELECT g.name,
+                COALESCE(cnt.c, 0) AS ch_count,
                 CASE WHEN hg.group_name IS NOT NULL THEN 1 ELSE 0 END AS is_hidden
-         FROM channels c
-         LEFT JOIN hidden_groups hg ON hg.group_name = c.group_name
-         GROUP BY c.group_name
-         ORDER BY MIN(c.number) ASC",
+         FROM (
+             SELECT group_name AS name, MIN(number) AS ord
+             FROM channels c
+             LEFT JOIN channel_state st ON st.channel_key = c.channel_key
+             WHERE COALESCE(st.hidden, 0) = 0
+             GROUP BY group_name
+             UNION
+             SELECT name, 1000000 + sort_order AS ord
+             FROM custom_groups
+             WHERE name NOT IN (
+                 SELECT DISTINCT c.group_name
+                 FROM channels c
+                 LEFT JOIN channel_state st ON st.channel_key = c.channel_key
+                 WHERE COALESCE(st.hidden, 0) = 0
+             )
+         ) g
+         LEFT JOIN (
+             SELECT c.group_name, COUNT(*) AS c
+             FROM channels c
+             LEFT JOIN channel_state st ON st.channel_key = c.channel_key
+             WHERE COALESCE(st.hidden, 0) = 0
+             GROUP BY c.group_name
+         ) cnt ON cnt.group_name = g.name
+         LEFT JOIN hidden_groups hg ON hg.group_name = g.name
+         ORDER BY g.ord ASC, g.name COLLATE NOCASE ASC",
     ) else {
         return Vec::new();
     };
@@ -830,6 +993,299 @@ pub fn list_all_groups_with_visibility() -> Vec<(String, usize, bool)> {
     })
     .map(|rows| rows.filter_map(Result::ok).collect())
     .unwrap_or_default()
+}
+
+/// Creates a new custom channel group (visible immediately even with 0 channels).
+pub fn create_group(name: &str) -> Result<()> {
+    let conn = db().lock();
+    create_group_in(&conn, name)
+}
+
+pub(crate) fn create_group_in(conn: &Connection, name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("group name cannot be empty");
+    }
+    let next_order: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM custom_groups",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    conn.execute(
+        "INSERT OR IGNORE INTO custom_groups (name, sort_order) VALUES (?1, ?2)",
+        params![trimmed, next_order],
+    )?;
+    conn.execute("DELETE FROM hidden_groups WHERE group_name = ?1", [trimmed])?;
+    Ok(())
+}
+
+/// Renames an existing channel group, migrating all channels, overrides, visibility state,
+/// and recording the rename so future playlist refreshes preserve the new name.
+/// Returns how many channels were updated.
+pub fn rename_group(old_name: &str, new_name: &str) -> Result<usize> {
+    let mut conn = db().lock();
+    rename_group_in(&mut conn, old_name, new_name)
+}
+
+pub(crate) fn rename_group_in(
+    conn: &mut Connection,
+    old_name: &str,
+    new_name: &str,
+) -> Result<usize> {
+    let old_t = old_name.trim();
+    let new_t = new_name.trim();
+    if old_t.is_empty() || new_t.is_empty() {
+        anyhow::bail!("group name cannot be empty");
+    }
+    if old_t == new_t {
+        return Ok(0);
+    }
+
+    let tx = conn.transaction()?;
+    let updated = tx.execute(
+        "UPDATE channels SET group_name = ?2 WHERE group_name = ?1",
+        params![old_t, new_t],
+    )?;
+    tx.execute(
+        "UPDATE channel_state SET custom_group = ?2 WHERE custom_group = ?1",
+        params![old_t, new_t],
+    )?;
+
+    // Migrate custom_groups membership if present
+    let was_custom: bool = tx
+        .query_row("SELECT 1 FROM custom_groups WHERE name = ?1", [old_t], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if was_custom {
+        let ord: i64 = tx
+            .query_row(
+                "SELECT sort_order FROM custom_groups WHERE name = ?1",
+                [old_t],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        tx.execute("DELETE FROM custom_groups WHERE name = ?1", [old_t])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO custom_groups (name, sort_order) VALUES (?1, ?2)",
+            params![new_t, ord],
+        )?;
+    }
+
+    // Migrate hidden_groups flag if the renamed group was hidden
+    let was_hidden: bool = tx
+        .query_row(
+            "SELECT 1 FROM hidden_groups WHERE group_name = ?1",
+            [old_t],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if was_hidden {
+        tx.execute("DELETE FROM hidden_groups WHERE group_name = ?1", [old_t])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO hidden_groups (group_name) VALUES (?1)",
+            [new_t],
+        )?;
+    }
+
+    // Update rename chain and persist old -> new mapping for playlist refreshes
+    tx.execute(
+        "UPDATE group_renames SET new_name = ?2 WHERE new_name = ?1",
+        params![old_t, new_t],
+    )?;
+    tx.execute(
+        "DELETE FROM group_renames WHERE old_name = new_name",
+        [],
+    )?;
+    if !was_custom || updated > 0 {
+        tx.execute(
+            "INSERT OR REPLACE INTO group_renames (old_name, new_name) VALUES (?1, ?2)",
+            params![old_t, new_t],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(updated)
+}
+
+/// Deletes a channel group.
+/// - Empty custom groups are simply removed from `custom_groups`.
+/// - Groups with channels have their channels marked deleted (`hidden = 1`, restorable via
+///   `restore_deleted_channels`) and removed from `channels`, and the group metadata is cleaned up.
+/// Returns how many channels were removed.
+pub fn delete_group(group_name: &str) -> Result<usize> {
+    let mut conn = db().lock();
+    delete_group_in(&mut conn, group_name)
+}
+
+pub(crate) fn delete_group_in(conn: &mut Connection, group_name: &str) -> Result<usize> {
+    let trimmed = group_name.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction()?;
+
+    let target_keys: Vec<String> = {
+        let mut st = tx.prepare(
+            "SELECT c.channel_key
+             FROM channels c
+             LEFT JOIN channel_state st ON st.channel_key = c.channel_key
+             WHERE c.group_name = ?1 AND COALESCE(st.hidden, 0) = 0",
+        )?;
+        st.query_map([trimmed], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+
+    let mut removed = 0usize;
+    for key in &target_keys {
+        tx.execute(
+            "INSERT INTO channel_state (channel_key, hidden, favorite, custom_group)
+             VALUES (?1, 1, 0, NULL)
+             ON CONFLICT(channel_key) DO UPDATE SET
+                hidden = 1,
+                favorite = 0,
+                custom_group = CASE WHEN custom_group = ?2 THEN NULL ELSE custom_group END",
+            params![key, trimmed],
+        )?;
+        tx.execute("DELETE FROM favorite_list_items WHERE channel_key = ?1", [key])?;
+        removed += tx.execute("DELETE FROM channels WHERE channel_key = ?1", [key])?;
+    }
+
+    tx.execute("DELETE FROM custom_groups WHERE name = ?1", [trimmed])?;
+    tx.execute("DELETE FROM hidden_groups WHERE group_name = ?1", [trimmed])?;
+    tx.execute(
+        "DELETE FROM group_renames WHERE old_name = ?1 OR new_name = ?1",
+        [trimmed],
+    )?;
+
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Moves a channel to a different group locally (preserved across playlist refreshes).
+/// Pass `None` to clear any custom group override.
+pub fn set_channel_group(channel_key: &str, group_name: Option<&str>) -> Result<()> {
+    let mut conn = db().lock();
+    set_channel_group_in(&mut conn, channel_key, group_name)
+}
+
+pub(crate) fn set_channel_group_in(
+    conn: &mut Connection,
+    channel_key: &str,
+    group_name: Option<&str>,
+) -> Result<()> {
+    let grp = group_name.map(str::trim).filter(|s| !s.is_empty());
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO channel_state (channel_key, custom_group)
+         VALUES (?1, ?2)
+         ON CONFLICT(channel_key) DO UPDATE SET custom_group = excluded.custom_group",
+        params![channel_key, grp],
+    )?;
+    if let Some(g) = grp {
+        tx.execute(
+            "UPDATE channels SET group_name = ?2 WHERE channel_key = ?1",
+            params![channel_key, g],
+        )?;
+    } else {
+        let _ = rebuild_channels_tx(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Outcome of removing a single channel from a specific group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoveFromGroupOutcome {
+    /// Channel had a custom group override and was restored to its original playlist group.
+    ReturnedToOriginal(String),
+    /// Channel natively belonged to the group and was moved to `Uncategorized`.
+    MovedToUncategorized,
+    /// Channel was already in `Uncategorized` and was marked hidden (restorable via `restore_deleted_channels`).
+    Hidden,
+}
+
+/// Removes a channel from `group_name`:
+/// - If the channel was moved into `group_name` via a custom override, restores its original playlist group.
+/// - If the channel natively belongs to `group_name`, moves it into `"Uncategorized"`.
+/// - If already in `"Uncategorized"`, marks it deleted (`hidden = 1`, restorable).
+pub fn remove_channel_from_group(
+    channel_key: &str,
+    group_name: &str,
+) -> Result<RemoveFromGroupOutcome> {
+    let mut conn = db().lock();
+    remove_channel_from_group_in(&mut conn, channel_key, group_name)
+}
+
+pub(crate) fn remove_channel_from_group_in(
+    conn: &mut Connection,
+    channel_key: &str,
+    group_name: &str,
+) -> Result<RemoveFromGroupOutcome> {
+    let trimmed = group_name.trim();
+    let tx = conn.transaction()?;
+
+    let cur_custom: Option<String> = tx
+        .query_row(
+            "SELECT custom_group FROM channel_state WHERE channel_key = ?1",
+            [channel_key],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    if cur_custom.as_deref() == Some(trimmed) {
+        tx.execute(
+            "UPDATE channel_state SET custom_group = NULL WHERE channel_key = ?1",
+            [channel_key],
+        )?;
+        let _ = rebuild_channels_tx(&tx)?;
+        let after: Option<String> = tx
+            .query_row(
+                "SELECT group_name FROM channels WHERE channel_key = ?1",
+                [channel_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(orig) = after
+            && orig != trimmed
+        {
+            tx.commit()?;
+            return Ok(RemoveFromGroupOutcome::ReturnedToOriginal(orig));
+        }
+    }
+
+    if !trimmed.eq_ignore_ascii_case("Uncategorized") {
+        tx.execute(
+            "INSERT INTO channel_state (channel_key, custom_group)
+             VALUES (?1, 'Uncategorized')
+             ON CONFLICT(channel_key) DO UPDATE SET custom_group = 'Uncategorized'",
+            [channel_key],
+        )?;
+        tx.execute(
+            "UPDATE channels SET group_name = 'Uncategorized' WHERE channel_key = ?1",
+            [channel_key],
+        )?;
+        tx.commit()?;
+        return Ok(RemoveFromGroupOutcome::MovedToUncategorized);
+    }
+
+    tx.execute(
+        "INSERT INTO channel_state (channel_key, hidden, favorite, custom_group)
+         VALUES (?1, 1, 0, NULL)
+         ON CONFLICT(channel_key) DO UPDATE SET hidden = 1, favorite = 0, custom_group = NULL",
+        [channel_key],
+    )?;
+    tx.execute(
+        "DELETE FROM favorite_list_items WHERE channel_key = ?1",
+        [channel_key],
+    )?;
+    tx.execute("DELETE FROM channels WHERE channel_key = ?1", [channel_key])?;
+    tx.commit()?;
+    Ok(RemoveFromGroupOutcome::Hidden)
 }
 
 /// Shows or hides an entire channel group (`hidden_groups`).
@@ -887,6 +1343,7 @@ pub(crate) fn set_channel_override_in(
 }
 
 /// Stores the latest health probe status for a channel.
+#[allow(dead_code)]
 pub fn set_channel_health(
     channel_key: &str,
     status: HealthStatus,
@@ -906,6 +1363,7 @@ pub fn set_channel_health(
 }
 
 /// Stores the latest health probe status for an individual failover stream source.
+#[allow(dead_code)]
 pub fn set_stream_health(
     stream_key: &str,
     status: HealthStatus,
@@ -913,6 +1371,133 @@ pub fn set_stream_health(
 ) -> Result<()> {
     let conn = db().lock();
     set_stream_health_in(&conn, stream_key, status, latency_ms)
+}
+
+/// Persists a batch of channel and per-stream health statuses inside a single SQLite transaction
+/// to minimize lock contention and fsync overhead during large scans.
+pub fn set_health_batch(
+    channels: &[(String, HealthStatus, u32)],
+    streams: &[(String, HealthStatus, u32)],
+) -> Result<()> {
+    if channels.is_empty() && streams.is_empty() {
+        return Ok(());
+    }
+    let mut conn = db().lock();
+    let ts = now_unix();
+    let tx = conn.transaction()?;
+    if !streams.is_empty() {
+        let mut st = tx.prepare(
+            "INSERT INTO stream_health (stream_key, health_status, health_checked_at, health_latency_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(stream_key) DO UPDATE SET
+                health_status = excluded.health_status,
+                health_checked_at = excluded.health_checked_at,
+                health_latency_ms = excluded.health_latency_ms",
+        )?;
+        for (skey, status, ms) in streams {
+            st.execute(params![skey, status.as_str(), ts, i64::from(*ms)])?;
+        }
+    }
+    if !channels.is_empty() {
+        let mut st = tx.prepare(
+            "INSERT INTO channel_state (channel_key, health_status, health_checked_at, health_latency_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(channel_key) DO UPDATE SET
+                health_status = excluded.health_status,
+                health_checked_at = excluded.health_checked_at,
+                health_latency_ms = excluded.health_latency_ms",
+        )?;
+        for (ckey, status, ms) in channels {
+            st.execute(params![ckey, status.as_str(), ts, i64::from(*ms)])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Writes probed stream health from a quality-filtered import and propagates the best status
+/// onto each matching channel's `channel_state` in a single transaction so Green/Yellow health
+/// indicators appear immediately after import.
+pub fn sync_probed_import_health(probed_streams: &[(String, HealthStatus, u32)]) -> Result<()> {
+    if probed_streams.is_empty() {
+        return Ok(());
+    }
+    let mut conn = db().lock();
+    let ts = now_unix();
+    let tx = conn.transaction()?;
+
+    // 1. Batch upsert stream_health
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO stream_health (stream_key, health_status, health_checked_at, health_latency_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(stream_key) DO UPDATE SET
+                health_status = excluded.health_status,
+                health_checked_at = excluded.health_checked_at,
+                health_latency_ms = excluded.health_latency_ms",
+        )?;
+        for (skey, status, ms) in probed_streams {
+            st.execute(params![skey, status.as_str(), ts, i64::from(*ms)])?;
+        }
+    }
+
+    // 2. Map probed stream_keys -> channels and compute best status per channel
+    let stream_map: std::collections::HashMap<&str, (HealthStatus, u32)> = probed_streams
+        .iter()
+        .map(|(k, s, ms)| (k.as_str(), (*s, *ms)))
+        .collect();
+
+    let pairs: Vec<(String, String)> = {
+        let mut st = tx.prepare(
+            "SELECT c.channel_key, cs.stream_key
+             FROM channel_streams cs
+             JOIN channels c ON c.id = cs.channel_id",
+        )?;
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+
+    let mut ch_best: std::collections::HashMap<String, (HealthStatus, u32)> =
+        std::collections::HashMap::new();
+    for (ckey, skey) in pairs {
+        let Some(&(status, ms)) = stream_map.get(skey.as_str()) else {
+            continue;
+        };
+        ch_best
+            .entry(ckey)
+            .and_modify(|cur| {
+                *cur = match (*cur, status) {
+                    ((HealthStatus::Ok, b), HealthStatus::Ok) => (HealthStatus::Ok, b.min(ms)),
+                    ((HealthStatus::Ok, b), _) => (HealthStatus::Ok, b),
+                    (_, HealthStatus::Ok) => (HealthStatus::Ok, ms),
+                    ((HealthStatus::Slow, b), HealthStatus::Slow) => {
+                        (HealthStatus::Slow, b.min(ms))
+                    }
+                    ((HealthStatus::Slow, b), _) => (HealthStatus::Slow, b),
+                    (_, HealthStatus::Slow) => (HealthStatus::Slow, ms),
+                    ((HealthStatus::Dead, b), HealthStatus::Dead) => (HealthStatus::Dead, b),
+                };
+            })
+            .or_insert((status, ms));
+    }
+
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO channel_state (channel_key, health_status, health_checked_at, health_latency_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(channel_key) DO UPDATE SET
+                health_status = excluded.health_status,
+                health_checked_at = excluded.health_checked_at,
+                health_latency_ms = excluded.health_latency_ms",
+        )?;
+        for (ckey, (status, ms)) in ch_best {
+            st.execute(params![ckey, status.as_str(), ts, i64::from(ms)])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) fn set_stream_health_in(
@@ -941,6 +1526,85 @@ pub fn clear_health_statuses() -> Result<()> {
     )?;
     conn.execute("DELETE FROM stream_health", [])?;
     Ok(())
+}
+
+/// Permanently removes all channels (and individual mirror streams) matching `status` (`Dead` or `Slow`),
+/// marking removed channel keys as `hidden = 1` so they stay deleted across playlist refreshes.
+/// Returns `(deleted_channels, deleted_streams)`.
+pub fn delete_channels_by_health(status: HealthStatus) -> Result<(usize, usize)> {
+    let mut conn = db().lock();
+    delete_channels_by_health_in(&mut conn, status)
+}
+
+pub(crate) fn delete_channels_by_health_in(
+    conn: &mut Connection,
+    status: HealthStatus,
+) -> Result<(usize, usize)> {
+    let tag = status.as_str();
+    let tx = conn.transaction()?;
+
+    // 1. Collect channels currently matching `status`
+    let target_keys: Vec<String> = {
+        let mut st = tx.prepare(
+            "SELECT c.channel_key
+             FROM channels c
+             JOIN channel_state cs ON cs.channel_key = c.channel_key
+             WHERE cs.health_status = ?1 AND COALESCE(cs.hidden, 0) = 0",
+        )?;
+        st.query_map([tag], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+
+    let mut del_channels = 0usize;
+    for key in &target_keys {
+        tx.execute(
+            "UPDATE channel_state
+             SET hidden = 1, favorite = 0, health_status = NULL, health_checked_at = 0, health_latency_ms = 0
+             WHERE channel_key = ?1",
+            [key],
+        )?;
+        tx.execute("DELETE FROM favorite_list_items WHERE channel_key = ?1", [key])?;
+        del_channels += tx.execute("DELETE FROM channels WHERE channel_key = ?1", [key])?;
+    }
+
+    // 2. Also remove any individual mirror streams matching `status` on remaining alive channels
+    let del_streams = tx.execute(
+        "DELETE FROM channel_streams
+         WHERE stream_key IN (SELECT stream_key FROM stream_health WHERE health_status = ?1)",
+        [tag],
+    )?;
+    tx.execute("DELETE FROM stream_health WHERE health_status = ?1", [tag])?;
+
+    tx.commit()?;
+    Ok((del_channels, del_streams))
+}
+
+/// Returns how many channels are currently marked deleted (`hidden = 1`).
+pub fn hidden_channel_count() -> usize {
+    let conn = db().lock();
+    conn.query_row(
+        "SELECT COUNT(*) FROM channel_state WHERE hidden = 1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n.max(0) as usize)
+    .unwrap_or(0)
+}
+
+/// Restores all previously deleted (`hidden = 1`) channels and rebuilds the channel catalog
+/// from saved playlist entries.
+pub fn restore_deleted_channels() -> Result<usize> {
+    let mut conn = db().lock();
+    restore_deleted_channels_in(&mut conn)
+}
+
+pub(crate) fn restore_deleted_channels_in(conn: &mut Connection) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let restored = tx.execute("UPDATE channel_state SET hidden = 0 WHERE hidden = 1", [])?;
+    let _ = rebuild_channels_tx(&tx)?;
+    tx.commit()?;
+    Ok(restored)
 }
 
 // ───────────────────────── custom favorite lists ─────────────────────────
@@ -1468,10 +2132,138 @@ mod tests {
             .unwrap();
         assert_eq!(vtv1_filtered.stream_count, 1);
 
-        let playable = playable_channel_streams_in(&conn, vtv1.id, true);
+        let playable = playable_channel_streams_in(&conn, vtv1.id, true, false);
         assert_eq!(playable.len(), 1);
         assert_eq!(playable[0].stream_key, streams[1].stream_key);
         assert_eq!(playable[0].health_status, Some(HealthStatus::Ok));
+
+        // 6. Hide slow + delete dead/slow channels + restore
+        conn.execute(
+            "INSERT INTO channel_state (channel_key, health_status) VALUES (?1, 'slow')
+             ON CONFLICT(channel_key) DO UPDATE SET health_status = 'slow'",
+            [&k1],
+        )
+        .unwrap();
+        let no_slow = query_channels_in(
+            &conn,
+            &ChannelQuery {
+                hide_dead: true,
+                hide_slow: true,
+                ..Default::default()
+            },
+        );
+        assert!(no_slow.is_empty());
+
+        let (del_dead, _) = delete_channels_by_health_in(&mut conn, HealthStatus::Dead).unwrap();
+        assert_eq!(del_dead, 1);
+        let (del_slow, _) = delete_channels_by_health_in(&mut conn, HealthStatus::Slow).unwrap();
+        assert_eq!(del_slow, 1);
+        assert!(query_channels_in(&conn, &ChannelQuery::default()).is_empty());
+
+        // Restore brings deleted channels back
+        let restored = restore_deleted_channels_in(&mut conn).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(query_channels_in(&conn, &ChannelQuery::default()).len(), 2);
+    }
+
+    #[test]
+    fn startup_channel_prefers_last_played_then_channel_one() {
+        let mut conn = memory_db();
+        let sid = upsert_source_in(&conn, "S1", "https://ex/p.m3u", false, SourceMode::Merge, 0)
+            .unwrap();
+        let parsed = parse(
+            "#EXTM3U\n\
+             #EXTINF:-1 tvg-chno=\"1\" group-title=\"VTV\",VTV1\nhttps://ex/1.m3u8\n\
+             #EXTINF:-1 tvg-chno=\"2\" group-title=\"VTV\",VTV2\nhttps://ex/2.m3u8\n\
+             #EXTINF:-1 tvg-chno=\"3\" group-title=\"VTV\",VTV3\nhttps://ex/3.m3u8\n",
+            ParseConfig::default(),
+        );
+        save_source_entries_in(&mut conn, sid, &parsed.entries, None).unwrap();
+
+        // No history -> picks channel #1
+        let ch_default = startup_channel_in(&conn, None, false, false).unwrap();
+        assert_eq!(ch_default.number, 1);
+        assert_eq!(ch_default.name, "VTV1");
+
+        // History present -> picks most recently played channel
+        let all = query_channels_in(&conn, &ChannelQuery::default());
+        let vtv2 = all.iter().find(|c| c.number == 2).unwrap();
+        let vtv3 = all.iter().find(|c| c.number == 3).unwrap();
+        record_last_play_in(&conn, &vtv2.channel_key, "k2").unwrap();
+        let ch_hist = startup_channel_in(&conn, None, false, false).unwrap();
+        assert_eq!(ch_hist.channel_key, vtv2.channel_key);
+
+        // Explicit last_channel_key takes priority
+        let ch_last = startup_channel_in(&conn, Some(&vtv3.channel_key), false, false).unwrap();
+        assert_eq!(ch_last.channel_key, vtv3.channel_key);
+
+        // When hide_dead is true and last channel is dead, falls back cleanly
+        conn.execute(
+            "INSERT INTO channel_state (channel_key, health_status) VALUES (?1, 'dead')
+             ON CONFLICT(channel_key) DO UPDATE SET health_status = 'dead'",
+            [&vtv3.channel_key],
+        )
+        .unwrap();
+        let ch_alive = startup_channel_in(&conn, Some(&vtv3.channel_key), true, false).unwrap();
+        assert_eq!(ch_alive.channel_key, vtv2.channel_key);
+    }
+
+    #[test]
+    fn group_crud_and_channel_reassignment_persist_across_refreshes() {
+        let mut conn = memory_db();
+        let sid = upsert_source_in(&conn, "S1", "https://ex/p.m3u", false, SourceMode::Merge, 0)
+            .unwrap();
+        let parsed = parse(
+            "#EXTM3U\n\
+             #EXTINF:-1 tvg-chno=\"1\" group-title=\"VTV\",VTV1\nhttps://ex/1.m3u8\n\
+             #EXTINF:-1 tvg-chno=\"2\" group-title=\"HTV\",HTV7\nhttps://ex/2.m3u8\n",
+            ParseConfig::default(),
+        );
+        save_source_entries_in(&mut conn, sid, &parsed.entries, None).unwrap();
+
+        // 1. Create empty custom group
+        create_group_in(&conn, "Thể thao").unwrap();
+        let groups = list_all_groups_with_visibility_in(&conn);
+        assert!(groups.iter().any(|(g, cnt, _)| g == "Thể thao" && *cnt == 0));
+
+        // 2. Rename existing group "VTV" -> "Truyền hình VTV"
+        let moved = rename_group_in(&mut conn, "VTV", "Truyền hình VTV").unwrap();
+        assert_eq!(moved, 1);
+
+        // 3. Move HTV7 into custom group "Thể thao"
+        let all = query_channels_in(&conn, &ChannelQuery::default());
+        let htv7 = all.iter().find(|c| c.name == "HTV7").unwrap();
+        set_channel_group_in(&mut conn, &htv7.channel_key, Some("Thể thao")).unwrap();
+
+        // 4. Refresh playlist — rename & custom group assignment must persist!
+        save_source_entries_in(&mut conn, sid, &parsed.entries, None).unwrap();
+        let after_refresh = query_channels_in(&conn, &ChannelQuery::default());
+        assert_eq!(
+            after_refresh.iter().find(|c| c.name == "VTV1").unwrap().group_name,
+            "Truyền hình VTV"
+        );
+        assert_eq!(
+            after_refresh.iter().find(|c| c.name == "HTV7").unwrap().group_name,
+            "Thể thao"
+        );
+
+        // 4b. Remove HTV7 from custom group "Thể thao" -> returns to original group "HTV"
+        let out_ret = remove_channel_from_group_in(&mut conn, &htv7.channel_key, "Thể thao").unwrap();
+        assert_eq!(out_ret, RemoveFromGroupOutcome::ReturnedToOriginal("HTV".into()));
+        // Re-add HTV7 to "Thể thao" to test group deletion below
+        set_channel_group_in(&mut conn, &htv7.channel_key, Some("Thể thao")).unwrap();
+
+        // 5. Delete group "Thể thao" -> removes its channels & group entry
+        let del = delete_group_in(&mut conn, "Thể thao").unwrap();
+        assert_eq!(del, 1);
+        let groups_after_del = list_all_groups_with_visibility_in(&conn);
+        assert!(!groups_after_del.iter().any(|(g, _, _)| g == "Thể thao"));
+        assert_eq!(query_channels_in(&conn, &ChannelQuery::default()).len(), 1);
+
+        // 6. Restore brings deleted channel back cleanly
+        let restored = restore_deleted_channels_in(&mut conn).unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(query_channels_in(&conn, &ChannelQuery::default()).len(), 2);
     }
 }
 

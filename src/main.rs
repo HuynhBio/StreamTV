@@ -146,9 +146,15 @@ fn main() {
 
             cx.on_window_closed(|cx, id| {
                 ui::pip::window_closed(id, cx);
+                ui::preview::window_closed(id, cx);
                 ui::slot::remove_window(id, cx);
                 let pip = ui::pip::handle(cx);
-                if cx.windows().iter().all(|w| Some(*w) == pip) {
+                let preview = ui::preview::handle(cx);
+                if cx
+                    .windows()
+                    .iter()
+                    .all(|w| Some(*w) == pip || Some(*w) == preview)
+                {
                     idle_inhibit::release(cx);
                     cx.quit();
                 }

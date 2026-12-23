@@ -19,6 +19,7 @@ pub struct TvEpgPanel {
     refreshing: bool,
     scroll: ScrollHandle,
     _sub: Subscription,
+    _tick_task: Task<()>,
 }
 
 impl TvEpgPanel {
@@ -36,6 +37,17 @@ impl TvEpgPanel {
                 this.reload(cx);
             }
         });
+        // Periodically refresh the live indicator & progress bar every 60 seconds
+        let _tick_task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(60))
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                if !panel.schedule.is_empty() {
+                    cx.notify();
+                }
+            });
+        });
         let active = pl.read(cx).active_channel.clone();
         let mut panel = Self {
             channel: active,
@@ -43,9 +55,20 @@ impl TvEpgPanel {
             refreshing: false,
             scroll: ScrollHandle::new(),
             _sub: sub,
+            _tick_task,
         };
         panel.reload(cx);
         panel
+    }
+
+    /// Scrolls the currently airing (or next upcoming) programme to the top of the schedule list.
+    pub fn scroll_to_live(&self) {
+        let now_ts = Utc::now().timestamp();
+        if let Some(ix) = epg::live_or_next_index(&self.schedule, now_ts) {
+            self.scroll.scroll_to_top_of_item(ix);
+        } else {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -62,6 +85,7 @@ impl TvEpgPanel {
         } else {
             self.schedule.clear();
         }
+        self.scroll_to_live();
         cx.notify();
     }
 
@@ -69,20 +93,14 @@ impl TvEpgPanel {
         if self.refreshing {
             return;
         }
-        epg::seed_default_epg_sources();
-        epg::sync_epg_urls_from_playlists();
         let sources: Vec<EpgSourceRecord> = epg::list_epg_sources()
             .into_iter()
             .filter(|s| s.enabled)
             .collect();
-        if sources.is_empty() {
-            toast(cx, t("No EPG sources configured yet"));
-            return;
-        }
         self.refreshing = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (ok, failed, progs) = blocking(move || {
+            let (synced, ok, failed, progs) = blocking(move || {
                 let mut ok = 0usize;
                 let mut failed = 0usize;
                 let mut progs = 0usize;
@@ -95,20 +113,25 @@ impl TvEpgPanel {
                         Err(_) => failed += 1,
                     }
                 }
-                (ok, failed, progs)
+                let synced = epg::sync_epg_urls_from_playlists();
+                (synced, ok, failed, progs)
             })
             .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.refreshing = false;
-                toast(
-                    cx,
-                    tf!(
-                        "EPG refreshed: {0} ok, {1} failed ({2} programmes)",
-                        ok,
-                        failed,
-                        progs
-                    ),
-                );
+                if ok == 0 && failed == 0 && synced == 0 {
+                    toast(cx, t("No EPG sources configured yet"));
+                } else {
+                    toast(
+                        cx,
+                        tf!(
+                            "EPG refreshed: {0} ok, {1} failed ({2} programmes)",
+                            ok + synced,
+                            failed,
+                            progs
+                        ),
+                    );
+                }
                 panel.reload(cx);
                 crate::ui::app::notify_catalog_changed(cx);
             });
@@ -187,8 +210,9 @@ impl Render for TvEpgPanel {
                             )),
                     ),
             )
-            // Active channel banner
+            // Active channel banner + quick "Jump to Live" button
             .when_some(ch_opt.clone(), |d, ch| {
+                let has_live = epg::live_or_next_index(&self.schedule, now_ts).is_some();
                 d.child(
                     div()
                         .px_3()
@@ -197,23 +221,57 @@ impl Render for TvEpgPanel {
                         .border_b_1()
                         .border_color(p.border)
                         .flex()
-                        .flex_col()
-                        .gap_0p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .truncate()
-                                .child(format!("#{} {}", ch.number, ch.name)),
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .flex_1()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(format!("#{} {}", ch.number, ch.name)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text2)
+                                        .truncate()
+                                        .child(ch.group_name),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text2)
-                                .truncate()
-                                .child(ch.group_name),
-                        ),
+                        .when(has_live, |row| {
+                            row.child(
+                                div()
+                                    .id("epg-panel-jump-now")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(p.chip)
+                                    .hover(move |s| s.bg(p.hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_none()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(div().size(px(6.)).rounded_full().bg(rgb(0xef4444)))
+                                    .child(t("Now").to_string())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.scroll_to_live();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
             })
             // Refreshing notice
@@ -333,16 +391,14 @@ impl Render for TvEpgPanel {
                     .child(
                         page_scroll("tv-epg-panel-scroll", &self.scroll)
                             .flex_col()
-                            .child(
+                            .pad_bottom(px(10.))
+                            .children(self.schedule.iter().enumerate().map(|(i, prog)| {
                                 div()
-                                    .p_2p5()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .children(self.schedule.iter().enumerate().map(|(i, prog)| {
-                                        render_panel_slot(i, prog, now_ts, ch.as_ref(), cx)
-                                    })),
-                            ),
+                                    .w_full()
+                                    .px_2p5()
+                                    .pt_2()
+                                    .child(render_panel_slot(i, prog, now_ts, ch.as_ref(), cx))
+                            })),
                     )
                     .into_any_element()
             })
@@ -404,6 +460,8 @@ fn render_panel_slot(
         })
         .flatten();
 
+    let rem_mins = live.then(|| ((prog.stop_ts - now_ts).max(0) + 59) / 60);
+
     div()
         .id(SharedString::from(format!("epg-pnl-slot-{idx}")))
         .p_2p5()
@@ -411,7 +469,7 @@ fn render_panel_slot(
         .bg(if live { p.hover } else { p.surface2 })
         .border_1()
         .border_color(if live { p.accent } else { p.border })
-        .when(is_past, |d| d.opacity(0.72))
+        .when(is_past, |d| d.opacity(0.68))
         .flex()
         .flex_col()
         .gap_1()
@@ -444,6 +502,14 @@ fn render_panel_slot(
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(white())
                                     .child(t("LIVE").to_string()),
+                            )
+                        })
+                        .when_some(rem_mins, |d, mins| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text2)
+                                    .child(tf!("{0}m left", mins)),
                             )
                         }),
                 )

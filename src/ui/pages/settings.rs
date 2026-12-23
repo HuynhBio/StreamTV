@@ -579,6 +579,18 @@ impl SettingsPage {
         ));
 
         col = col.child(toggle_row(
+            "auto-pip",
+            t("Automatic picture-in-picture"),
+            Some(t("Automatically open PiP when minimizing the main window while watching TV")),
+            s.auto_pip,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.auto_pip = on);
+                cx.refresh_windows();
+            },
+        ));
+
+        col = col.child(toggle_row(
             "hide-dead-ch",
             t("Hide dead channels & sources"),
             Some(t("Hide dead channels, dead backup stream sources, and failed playlists")),
@@ -586,6 +598,19 @@ impl SettingsPage {
             cx,
             |on, _, cx| {
                 store::update_settings(|s| s.hide_dead_channels = on);
+                crate::ui::app::notify_catalog_changed(cx);
+                cx.refresh_windows();
+            },
+        ));
+
+        col = col.child(toggle_row(
+            "hide-slow-ch",
+            t("Hide slow channels & sources"),
+            Some(t("Hide channels and backup stream sources marked Slow by Stream Health Check")),
+            s.hide_slow_channels,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.hide_slow_channels = on);
                 crate::ui::app::notify_catalog_changed(cx);
                 cx.refresh_windows();
             },
@@ -663,7 +688,7 @@ impl SettingsPage {
                                 .to_string(),
                         ),
                 )
-                .child(div().w_full().max_w(px(460.)).child(Input::new(&ext_input)))
+                .child(div().w_full().child(Input::new(&ext_input)))
                 .when(!detected.is_empty(), |d| {
                     let ext_for_auto = ext_input.clone();
                     d.child(
@@ -749,7 +774,6 @@ impl SettingsPage {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(460.))
                         .child(Input::new(&self.ffmpeg_input)),
                 ),
         );
@@ -839,8 +863,8 @@ impl SettingsPage {
                         .gap_3()
                         .child(
                             div()
-                                .w_full()
-                                .max_w(px(360.))
+                                .flex_1()
+                                .min_w(px(200.))
                                 .child(Input::new(&self.rec_template_input)),
                         )
                         .child(div().flex().gap_1p5().children(rec_formats.into_iter().map(
@@ -1041,7 +1065,6 @@ impl SettingsPage {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(460.))
                         .child(Input::new(&self.proxy_input)),
                 ),
         );
@@ -1107,7 +1130,6 @@ impl SettingsPage {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(460.))
                         .child(Input::new(&self.udpxy_input)),
                 ),
         );
@@ -1160,13 +1182,11 @@ impl SettingsPage {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(460.))
                         .child(Input::new(&self.acestream_url_input)),
                 )
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(460.))
                         .child(Input::new(&self.acestream_path_input)),
                 ),
         );
@@ -1504,7 +1524,8 @@ impl Render for SettingsPage {
             .h_full()
             .border_r_1()
             .border_color(p.border)
-            .p_3()
+            .px_3()
+            .py_5()
             .flex()
             .flex_col()
             .gap_1()
@@ -1558,25 +1579,32 @@ impl Render for SettingsPage {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .flex()
             .bg(p.bg)
-            .child(nav)
+            .flex()
+            .justify_center()
             .child(
-                div().flex_1().h_full().min_w_0().child(
-                    page_scroll("settings-scroll", &self.scroll)
-                        .flex_col()
-                        .child(
-                            div()
-                                .w_full()
-                                .max_w(px(760.))
-                                .p_6()
-                                .flex()
+                div()
+                    .w_full()
+                    .max_w(px(1040.))
+                    .h_full()
+                    .flex()
+                    .child(nav)
+                    .child(
+                        div().flex_1().h_full().min_w_0().child(
+                            page_scroll("settings-scroll", &self.scroll)
                                 .flex_col()
-                                .gap_5()
-                                .child(section_title(heading.to_string(), cx))
-                                .child(body),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .p_6()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_5()
+                                        .child(section_title(heading.to_string(), cx))
+                                        .child(body),
+                                ),
                         ),
-                ),
+                    ),
             )
     }
 }

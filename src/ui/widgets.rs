@@ -27,6 +27,11 @@ impl PageScroll {
         self.inner = self.inner.flex().flex_col();
         self
     }
+
+    pub fn pad_bottom(mut self, pad: Pixels) -> Self {
+        self.inner = self.inner.pb(pad);
+        self
+    }
 }
 
 impl ParentElement for PageScroll {
