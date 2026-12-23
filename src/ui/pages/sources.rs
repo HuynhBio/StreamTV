@@ -113,10 +113,7 @@ impl SourcesPage {
             },
         ));
 
-        let cached_catalog = iptvorg::load_cached_catalog();
-        let saved_ids = iptvorg::saved_channel_ids();
-
-        let mut page = Self {
+        let page = Self {
             tab: SourcesTab::Playlists,
             add_kind: AddSourceKind::UrlFile,
             sources: iptv_store::list_sources(),
@@ -132,7 +129,7 @@ impl SourcesPage {
             import_progress: None,
             editing: None,
             scroll: ScrollHandle::new(),
-            iptvorg_catalog: cached_catalog,
+            iptvorg_catalog: None,
             iptvorg_loading: false,
             iptvorg_show_filters: false,
             iptvorg_search,
@@ -140,11 +137,23 @@ impl SourcesPage {
             iptvorg_category: None,
             iptvorg_nsfw: false,
             iptvorg_filtered: Arc::new(Vec::new()),
-            iptvorg_saved: Arc::new(saved_ids),
+            iptvorg_saved: Arc::new(HashSet::new()),
             iptvorg_scroll: UniformListScrollHandle::new(),
             _subs: subs,
         };
-        page.rebuild_iptvorg_filtered(cx);
+        // Load large IPTV-Org JSON cache off the UI thread so opening Sources stays instantaneous.
+        cx.spawn(async move |this, cx| {
+            let (cached, saved) =
+                blocking(|| (iptvorg::load_cached_catalog(), iptvorg::saved_channel_ids())).await;
+            let _ = this.update(cx, |page, cx| {
+                if page.iptvorg_catalog.is_none() {
+                    page.iptvorg_catalog = cached;
+                }
+                page.iptvorg_saved = Arc::new(saved);
+                page.rebuild_iptvorg_filtered(cx);
+            });
+        })
+        .detach();
         page
     }
 
@@ -342,6 +351,9 @@ impl SourcesPage {
         if self.busy_label.is_some() {
             return;
         }
+        // Mark busy immediately before opening OS file picker to prevent overlapping dialogs.
+        self.busy_label = Some(t("Importing local playlists…").to_string());
+        cx.notify();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -359,6 +371,10 @@ impl SourcesPage {
                 .flatten()
                 .unwrap_or_default();
             if paths.is_empty() {
+                let _ = this.update(cx, |page, cx| {
+                    page.busy_label = None;
+                    cx.notify();
+                });
                 return;
             }
             let mut progress: Option<HealthScanHandle> = None;
@@ -1982,7 +1998,7 @@ impl Render for SourcesPage {
                                 .truncate()
                                 .child(format!(
                                     "{} · {}",
-                                    src.location,
+                                    crate::http::redact_url(&src.location),
                                     format_timestamp(src.updated_at)
                                 )),
                         )

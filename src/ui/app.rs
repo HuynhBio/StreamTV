@@ -13,7 +13,14 @@ use crate::player::controller::{KeyboardFeedback, player};
 use crate::player::view::PlayerView;
 use crate::shortcuts::{self, Action};
 use crate::store;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static CATALOG_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub fn catalog_generation() -> u64 {
+    CATALOG_GEN.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -40,17 +47,19 @@ pub fn toggle_epg_panel(cx: &mut App) {
         ui.epg_panel_open
     };
     store::update_settings(|s| s.show_epg_panel = next);
-    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| {
-            if next {
-                if a.route != Route::Tv {
-                    a.route = Route::Tv;
+    cx.defer(move |cx| {
+        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+            app.update(cx, |a, cx| {
+                if next {
+                    if a.route != Route::Tv {
+                        a.route = Route::Tv;
+                    }
+                    a.epg_panel.read(cx).scroll_to_live();
                 }
-                a.epg_panel.read(cx).scroll_to_live();
-            }
-            cx.notify();
-        });
-    }
+                cx.notify();
+            });
+        }
+    });
 }
 
 pub struct AppHandle(pub WeakEntity<AppView>);
@@ -63,6 +72,7 @@ pub fn go_to(route: Route, window: &mut Window, cx: &mut App) {
 }
 
 pub fn notify_catalog_changed(cx: &mut App) {
+    CATALOG_GEN.fetch_add(1, Ordering::Relaxed);
     cx.defer(|cx| {
         let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) else {
             return;
@@ -120,7 +130,13 @@ pub fn step_channel(delta: isize, cx: &mut App) {
     if channels.is_empty() {
         return;
     }
-    let active_key = player(cx).read(cx).current.as_ref().map(|c| c.id.clone());
+    let active_key = {
+        let pl = player(cx).read(cx);
+        pl.active_channel
+            .as_ref()
+            .map(|c| c.channel_key.clone())
+            .or_else(|| pl.current.as_ref().map(|c| c.id.clone()))
+    };
     let cur_idx = active_key
         .as_deref()
         .and_then(|k| channels.iter().position(|c| c.channel_key == k));
@@ -149,9 +165,11 @@ pub fn toggle_fullscreen(window: &mut Window, cx: &mut App) {
     window.toggle_fullscreen();
     let fs = window.is_fullscreen();
     cx.default_global::<UiState>().fullscreen = fs;
-    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |_, cx| cx.notify());
-    }
+    cx.defer(|cx| {
+        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+            app.update(cx, |_, cx| cx.notify());
+        }
+    });
 }
 
 pub fn toggle_compact(cx: &mut App) {
@@ -168,17 +186,19 @@ pub fn toggle_compact(cx: &mut App) {
             "Compact mode disabled"
         }),
     );
-    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| {
-            if next {
-                if a.route != Route::Tv {
-                    a.route = Route::Tv;
+    cx.defer(move |cx| {
+        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+            app.update(cx, |a, cx| {
+                if next {
+                    if a.route != Route::Tv {
+                        a.route = Route::Tv;
+                    }
+                    a.epg_panel.read(cx).scroll_to_live();
                 }
-                a.epg_panel.read(cx).scroll_to_live();
-            }
-            cx.notify();
-        });
-    }
+                cx.notify();
+            });
+        }
+    });
 }
 
 pub fn toggle_always_on_top(window: &mut Window, cx: &mut App) {
@@ -204,9 +224,11 @@ pub fn toggle_always_on_top(window: &mut Window, cx: &mut App) {
             t("Always on top is managed by your window manager on this platform"),
         );
     }
-    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |_, cx| cx.notify());
-    }
+    cx.defer(|cx| {
+        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+            app.update(cx, |_, cx| cx.notify());
+        }
+    });
 }
 
 pub fn restore_window(window: &mut Window) {
@@ -346,6 +368,7 @@ impl Shell {
 
         let mini_width = store::kv_get(MINI_WIDTH_KEY)
             .and_then(|s| s.parse::<f32>().ok())
+            .filter(|w| w.is_finite())
             .unwrap_or(MINI_DEFAULT_WIDTH)
             .clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH);
 
@@ -824,7 +847,13 @@ impl AppView {
         if channels.is_empty() {
             return;
         }
-        let active_key = player(cx).read(cx).current.as_ref().map(|c| c.id.clone());
+        let active_key = {
+        let pl = player(cx).read(cx);
+        pl.active_channel
+            .as_ref()
+            .map(|c| c.channel_key.clone())
+            .or_else(|| pl.current.as_ref().map(|c| c.id.clone()))
+    };
         let cur_idx = active_key
             .as_deref()
             .and_then(|k| channels.iter().position(|c| c.channel_key == k));
@@ -885,6 +914,21 @@ impl AppView {
                 }
                 window.focus(&self.focus, cx);
                 cx.stop_propagation();
+                return;
+            }
+            if self.route != Route::Tv {
+                let settings = store::settings_snapshot();
+                if shortcuts::match_in(&settings.shortcuts, &[Action::OpenSettings], ev)
+                    == Some(Action::OpenSettings)
+                {
+                    let next = if self.route == Route::Settings {
+                        Route::Tv
+                    } else {
+                        Route::Settings
+                    };
+                    self.go(next, window, cx);
+                    cx.stop_propagation();
+                }
             }
             return;
         }
@@ -922,12 +966,14 @@ impl AppView {
 
         if ev.keystroke.key.eq_ignore_ascii_case("escape") {
             if window.is_fullscreen() {
-                toggle_fullscreen(window, cx);
+                window.toggle_fullscreen();
+                cx.default_global::<UiState>().fullscreen = window.is_fullscreen();
+                cx.notify();
                 cx.stop_propagation();
                 return;
             }
             if cx.global::<UiState>().compact {
-                toggle_compact(cx);
+                self.toggle_compact_self(cx);
                 cx.stop_propagation();
                 return;
             }
@@ -981,9 +1027,13 @@ impl AppView {
             Some(Action::Record) => {
                 player(cx).update(cx, |pl, cx| pl.toggle_recording(cx));
             }
-            Some(Action::Fullscreen) => toggle_fullscreen(window, cx),
-            Some(Action::CompactMode) => toggle_compact(cx),
-            Some(Action::AlwaysOnTop) => toggle_always_on_top(window, cx),
+            Some(Action::Fullscreen) => {
+                window.toggle_fullscreen();
+                cx.default_global::<UiState>().fullscreen = window.is_fullscreen();
+                cx.notify();
+            }
+            Some(Action::CompactMode) => self.toggle_compact_self(cx),
+            Some(Action::AlwaysOnTop) => self.toggle_always_on_top_self(window, cx),
             Some(Action::Pip) => pip::toggle(cx),
             Some(Action::ZoomIn) => {
                 store::update_settings(|s| s.ui_scale = store::ui_scale_step(s.ui_scale, 1));
@@ -1077,6 +1127,55 @@ impl AppView {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    fn toggle_compact_self(&mut self, cx: &mut Context<Self>) {
+        let next = {
+            let ui = cx.default_global::<UiState>();
+            ui.compact = !ui.compact;
+            ui.compact
+        };
+        toast(
+            cx,
+            t(if next {
+                "Compact mode enabled (press T or Esc to exit)"
+            } else {
+                "Compact mode disabled"
+            }),
+        );
+        if next {
+            if self.route != Route::Tv {
+                self.route = Route::Tv;
+            }
+            self.epg_panel.read(cx).scroll_to_live();
+        }
+        cx.notify();
+    }
+
+    fn toggle_always_on_top_self(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = {
+            let ui = cx.default_global::<UiState>();
+            ui.always_on_top = !ui.always_on_top;
+            ui.always_on_top
+        };
+        let applied = pip::set_window_always_on_top(window, next);
+        if applied {
+            toast(
+                cx,
+                t(if next {
+                    "Always on top: On"
+                } else {
+                    "Always on top: Off"
+                }),
+            );
+        } else {
+            cx.default_global::<UiState>().always_on_top = false;
+            toast(
+                cx,
+                t("Always on top is managed by your window manager on this platform"),
+            );
+        }
+        cx.notify();
     }
 
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -1272,6 +1371,7 @@ impl AppView {
                             pip::main_window_minimized(true, cx);
                             #[cfg(windows)]
                             if crate::tray::hide(window) {
+                                crate::idle_inhibit::set_main_visible(cx, false);
                                 return;
                             }
                             window.minimize_window();

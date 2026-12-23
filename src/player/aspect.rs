@@ -96,7 +96,15 @@ pub enum Fit {
 /// whose width is rounded up to a multiple of 16, so it can have thin side bars.
 pub fn picture_region(frame: (f32, f32), video: (f32, f32)) -> Region {
     let ((fw, fh), (vw, vh)) = (frame, video);
-    if fw <= 0.0 || fh <= 0.0 || vw <= 0.0 || vh <= 0.0 {
+    if !fw.is_finite()
+        || !fh.is_finite()
+        || !vw.is_finite()
+        || !vh.is_finite()
+        || fw <= 0.0
+        || fh <= 0.0
+        || vw <= 0.0
+        || vh <= 0.0
+    {
         return Region::FULL;
     }
     let k = (fw / vw).min(fh / vh);
@@ -130,8 +138,11 @@ pub fn resolve(mode: Mode, frame: (f32, f32), video: (f32, f32), auto_trim: (f32
 /// that `region` of it is fitted to the area and centered in it.
 pub fn layout(area: (f32, f32), frame: (f32, f32), region: Region, fit: Fit) -> (f32, f32, f32, f32) {
     let ((aw, ah), (fw, fh)) = (area, frame);
+    if !aw.is_finite() || !ah.is_finite() || !fw.is_finite() || !fh.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
     let (cw, ch) = (region.w * fw, region.h * fh);
-    if cw <= 0.0 || ch <= 0.0 {
+    if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
         return (0.0, 0.0, aw, ah);
     }
     let (sx, sy) = match fit {
@@ -199,6 +210,9 @@ impl AutoCrop {
     /// Takes one detection; true when the crop changed.
     pub fn feed(&mut self, detected: Option<(f32, f32)>) -> bool {
         let Some((dx, dy)) = detected else { return false };
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
         let snap = |v: f32| if v < 0.01 { 0.0 } else { (v * 400.0).floor() / 400.0 };
         let (dx, dy) = (snap(dx), snap(dy));
         let old = self.trim;

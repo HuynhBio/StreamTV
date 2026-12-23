@@ -18,6 +18,7 @@ enum WindowTarget {
 
 #[derive(Default)]
 struct IdleState {
+    released: bool,
     main_hidden: bool,
     main_playing: bool,
     pip_playing: bool,
@@ -61,6 +62,9 @@ pub fn set_main_window(cx: &mut App, window: &Window) {
     #[cfg(target_os = "linux")]
     {
         let s = state(cx);
+        if s.released {
+            return;
+        }
         s.main = window_target(window);
         apply(s);
     }
@@ -70,6 +74,9 @@ pub fn set_main_window(cx: &mut App, window: &Window) {
 
 pub fn set_pip_window(cx: &mut App, window: Option<&Window>) {
     let s = state(cx);
+    if s.released {
+        return;
+    }
     if window.is_none() {
         s.pip_playing = false;
     }
@@ -82,6 +89,9 @@ pub fn set_pip_window(cx: &mut App, window: Option<&Window>) {
 
 pub fn set_main_visible(cx: &mut App, visible: bool) {
     let s = state(cx);
+    if s.released {
+        return;
+    }
     let hidden = !visible;
     if s.main_hidden == hidden {
         return;
@@ -93,6 +103,9 @@ pub fn set_main_visible(cx: &mut App, visible: bool) {
 /// A player only updates the surfaces it owns.
 pub fn set_playing(cx: &mut App, main: Option<bool>, pip: Option<bool>) {
     let s = state(cx);
+    if s.released {
+        return;
+    }
     let main = main.unwrap_or(s.main_playing);
     let pip = pip.unwrap_or(s.pip_playing);
     if (s.main_playing, s.pip_playing) != (main, pip) {
@@ -105,8 +118,14 @@ pub fn set_playing(cx: &mut App, main: Option<bool>, pip: Option<bool>) {
 /// Explicit release, used when the app is about to quit.
 pub fn release(cx: &mut App) {
     let s = state(cx);
+    s.released = true;
     s.main_playing = false;
     s.pip_playing = false;
+    #[cfg(target_os = "linux")]
+    {
+        s.main = None;
+        s.pip = None;
+    }
     apply(s);
     #[cfg(target_os = "linux")]
     {
@@ -242,7 +261,7 @@ fn apply(s: &mut IdleState) {
             }
         }
     }
-    let Some(w) = s.wayland.as_ref() else { return };
+    let Some(w) = s.wayland.as_mut() else { return };
     match w.inhibit(active) {
         Ok(g) => s.guard = Some(g),
         Err(e) => {
@@ -327,7 +346,7 @@ mod linux {
     pub(super) struct Wayland {
         pub(super) display: usize,
         conn: Connection,
-        _queue: wayland_client::EventQueue<IdleEvents>,
+        queue: wayland_client::EventQueue<IdleEvents>,
         qh: QueueHandle<IdleEvents>,
         manager: ZwpIdleInhibitManagerV1,
     }
@@ -343,14 +362,15 @@ mod linux {
             Ok(Self {
                 display: raw.display,
                 conn,
-                _queue: queue,
+                queue,
                 qh,
                 manager,
             })
         }
 
-        pub(super) fn inhibit(&self, raw: RawSurface) -> Result<InhibitorGuard> {
+        pub(super) fn inhibit(&mut self, raw: RawSurface) -> Result<InhibitorGuard> {
             ensure!(raw.display == self.display, "Wayland display changed");
+            let _ = self.queue.dispatch_pending(&mut IdleEvents);
             let ptr = raw.surface as *mut c_void;
             // SAFETY: Surface pointer came from the live GPUI Wayland window.
             let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), ptr.cast()) }?;

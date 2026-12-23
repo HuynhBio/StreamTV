@@ -195,20 +195,40 @@ pub fn build_external_args(exe: &str, url: &str, title: &str) -> Vec<String> {
     args
 }
 
+fn is_valid_flatpak_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && !app_id.starts_with('-')
+        && app_id.contains('.')
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Launches the configured (or first detected) external media player on `url`.
 pub fn launch_external(url: &str, title: &str) -> anyhow::Result<String> {
-    let trimmed = url.trim();
-    let parsed = url::Url::parse(trimmed)?;
-    if !matches!(parsed.scheme(), "http" | "https" | "rtmp" | "rtsp" | "udp") {
+    let validated = crate::iptv::m3u::validate_stream_url(url)?;
+    let parsed = url::Url::parse(&validated)?;
+    if !matches!(
+        parsed.scheme(),
+        "http" | "https" | "rtmp" | "rtmps" | "rtsp" | "rtsps" | "udp" | "rtp"
+    ) {
         anyhow::bail!("unsupported stream scheme: {}", parsed.scheme());
     }
-    let custom = store::settings_snapshot().external_player.clone();
-    let (name, exe) = if custom.trim().is_empty() {
+    let clean_title: String = title
+        .chars()
+        .filter(|&c| !c.is_control())
+        .take(160)
+        .collect();
+    let custom = store::settings_snapshot().external_player.trim().to_string();
+    let (name, exe) = if custom.is_empty() {
         match detect_player() {
             Some((n, p)) => (n.to_string(), p),
             None => anyhow::bail!("no external media player found (install VLC or mpv)"),
         }
     } else if let Some(app_id) = custom.strip_prefix("flatpak:") {
+        if !is_valid_flatpak_app_id(app_id) {
+            anyhow::bail!("invalid Flatpak application ID");
+        }
         let n = app_id.rsplit('.').next().unwrap_or(app_id).to_string();
         (n, custom)
     } else {
@@ -219,10 +239,10 @@ pub fn launch_external(url: &str, title: &str) -> anyhow::Result<String> {
         (n, custom)
     };
 
-    let args = build_external_args(&exe, trimmed, title);
+    let args = build_external_args(&exe, &validated, &clean_title);
     let mut cmd = if let Some(app_id) = exe.strip_prefix("flatpak:") {
         let mut c = Command::new("flatpak");
-        c.arg("run").arg(app_id);
+        c.arg("run").arg("--").arg(app_id);
         c
     } else {
         Command::new(&exe)
@@ -239,14 +259,19 @@ fn ffmpeg_dir() -> std::path::PathBuf {
     store::data_dir().join("ffmpeg")
 }
 
-fn ffmpeg_on_system_path() -> bool {
-    static ON_PATH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON_PATH.get_or_init(|| {
-        let mut c = Command::new("ffmpeg");
-        c.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
-        hide_window(&mut c);
-        c.status().is_ok_and(|s| s.success())
-    })
+/// Resolves `ffmpeg` strictly via `PATH` directories (never from the current working directory
+/// on Windows, preventing CWD binary planting) and verifies it is executable.
+fn ffmpeg_on_system_path() -> Option<String> {
+    static ON_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ON_PATH
+        .get_or_init(|| {
+            let resolved = find_on_path("ffmpeg")?;
+            let mut c = Command::new(&resolved);
+            c.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
+            hide_window(&mut c);
+            c.status().is_ok_and(|s| s.success()).then_some(resolved)
+        })
+        .clone()
 }
 
 /// FFmpeg resolver:
@@ -281,10 +306,9 @@ pub fn ffmpeg_path() -> Option<String> {
     if store::is_portable() {
         find_in_exe_dir()
             .or_else(find_in_data_dir)
-            .or_else(|| ffmpeg_on_system_path().then(|| "ffmpeg".to_string()))
+            .or_else(ffmpeg_on_system_path)
     } else {
         ffmpeg_on_system_path()
-            .then(|| "ffmpeg".to_string())
             .or_else(find_in_data_dir)
             .or_else(find_in_exe_dir)
     }
@@ -309,6 +333,16 @@ mod tests {
             build_external_args("smplayer", url, "VTV1 HD"),
             vec!["-media-title", "VTV1 HD", url]
         );
+    }
+
+    #[test]
+    fn validates_flatpak_app_ids_against_flag_injection() {
+        assert!(super::is_valid_flatpak_app_id("org.videolan.VLC"));
+        assert!(super::is_valid_flatpak_app_id("io.mpv.Mpv"));
+        assert!(!super::is_valid_flatpak_app_id("--command=sh"));
+        assert!(!super::is_valid_flatpak_app_id("-evil.App"));
+        assert!(!super::is_valid_flatpak_app_id("nodot"));
+        assert!(!super::is_valid_flatpak_app_id("org.bad/id"));
     }
 }
 

@@ -240,6 +240,26 @@ impl SettingsPage {
         page
     }
 
+    fn sync_inputs_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = store::settings_snapshot();
+        self.proxy_input.update(cx, |i, cx| i.set_value(s.proxy.clone(), window, cx));
+        self.udpxy_input.update(cx, |i, cx| i.set_value(s.udpxy_url.clone(), window, cx));
+        self.acestream_url_input
+            .update(cx, |i, cx| i.set_value(s.acestream_url.clone(), window, cx));
+        self.acestream_path_input
+            .update(cx, |i, cx| i.set_value(s.acestream_path.clone(), window, cx));
+        self.timeout_input
+            .update(cx, |i, cx| i.set_value(s.stream_timeout_secs.to_string(), window, cx));
+        self.external_input
+            .update(cx, |i, cx| i.set_value(s.external_player.clone(), window, cx));
+        self.ffmpeg_input
+            .update(cx, |i, cx| i.set_value(s.ffmpeg_path.clone(), window, cx));
+        self.rec_template_input
+            .update(cx, |i, cx| i.set_value(s.recording_template.clone(), window, cx));
+        self.check_tools(cx);
+        cx.notify();
+    }
+
     fn check_tools(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let ff = blocking(|| crate::external::ffmpeg_path().is_some()).await;
@@ -334,7 +354,7 @@ impl SettingsPage {
                         .on_click(move |_, window, cx| {
                             store::update_settings(|s| s.accent = hex);
                             apply_theme(Some(window), cx);
-                            app_icon::apply(cx);
+                            app_icon::apply_with_window(Some(window), cx);
                             cx.refresh_windows();
                         })
                 })),
@@ -837,7 +857,7 @@ impl SettingsPage {
                                         {
                                             let s = dir.to_string_lossy().into_owned();
                                             store::update_settings(|st| st.recording_dir = s);
-                                            let _ = cx.update(|cx| {
+                                            cx.update(|cx| {
                                                 toast(cx, t("Saved"));
                                                 cx.refresh_windows();
                                             });
@@ -1399,7 +1419,7 @@ impl SettingsPage {
                                             crate::iptv::backup::export_json_file(&path)
                                         })
                                         .await;
-                                        let _ = cx.update(|cx| match res {
+                                        cx.update(|cx| match res {
                                             Ok(()) => toast(cx, tf!("Backup exported to {0}", p_str)),
                                             Err(e) => toast(cx, tf!("Backup failed: {0}", e)),
                                         });
@@ -1407,41 +1427,58 @@ impl SettingsPage {
                                 })
                                 .detach();
                             }))
-                            .child(small_btn("bk-import-json", t("Import Backup (JSON)"), cx, |_, cx| {
-                                let rx = cx.prompt_for_paths(PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: Some(t("Import StreamTV JSON backup").into()),
-                                });
-                                cx.spawn(async move |cx| {
-                                    if let Ok(Ok(Some(paths))) = rx.await
-                                        && let Some(path) = paths.into_iter().next()
-                                    {
-                                        let res = blocking(move || {
-                                            crate::iptv::backup::import_json_file(&path)
-                                        })
-                                        .await;
-                                        let _ = cx.update(|cx| match res {
-                                            Ok(sum) => {
-                                                toast(
-                                                    cx,
-                                                    tf!(
-                                                        "Restored {0} playlists, {1} EPG sources, {2} channel states, {3} lists",
-                                                        sum.sources,
-                                                        sum.epg_sources,
-                                                        sum.channel_states,
-                                                        sum.favorite_lists
-                                                    ),
-                                                );
-                                                crate::ui::app::notify_catalog_changed(cx);
-                                                cx.refresh_windows();
-                                            }
-                                            Err(e) => toast(cx, tf!("Restore failed: {0}", e)),
-                                        });
-                                    }
-                                })
-                                .detach();
+                            .child(small_btn("bk-import-json", t("Import Backup (JSON)"), cx, {
+                                let settings_entity = cx.entity().downgrade();
+                                move |window, cx| {
+                                    let win = window.window_handle();
+                                    let settings_entity = settings_entity.clone();
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: true,
+                                        directories: false,
+                                        multiple: false,
+                                        prompt: Some(t("Import StreamTV JSON backup").into()),
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        if let Ok(Ok(Some(paths))) = rx.await
+                                            && let Some(path) = paths.into_iter().next()
+                                        {
+                                            let res = blocking(move || {
+                                                crate::iptv::backup::import_json_file(&path)
+                                            })
+                                            .await;
+                                            cx.update(|cx| match res {
+                                                Ok(sum) => {
+                                                    crate::i18n::apply_component_locale();
+                                                    let _ = win.update(cx, |_, window, cx| {
+                                                        apply_theme(Some(window), cx);
+                                                        app_icon::apply_with_window(Some(window), cx);
+                                                        if let Some(sp) = settings_entity.upgrade() {
+                                                            sp.update(cx, |p, cx| {
+                                                                p.sync_inputs_from_settings(window, cx);
+                                                            });
+                                                        }
+                                                    });
+                                                    player_ctrl::player(cx)
+                                                        .update(cx, |pl, _| pl.apply_settings());
+                                                    toast(
+                                                        cx,
+                                                        tf!(
+                                                            "Restored {0} playlists, {1} EPG sources, {2} channel states, {3} lists",
+                                                            sum.sources,
+                                                            sum.epg_sources,
+                                                            sum.channel_states,
+                                                            sum.favorite_lists
+                                                        ),
+                                                    );
+                                                    crate::ui::app::notify_catalog_changed(cx);
+                                                    cx.refresh_windows();
+                                                }
+                                                Err(e) => toast(cx, tf!("Restore failed: {0}", e)),
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
                             }))
                             .child(small_btn("bk-export-m3u", t("Export M3U8"), cx, |_, cx| {
                                 let dir = store::data_dir();
@@ -1452,7 +1489,7 @@ impl SettingsPage {
                                             crate::iptv::backup::export_m3u8_file(&path, false)
                                         })
                                         .await;
-                                        let _ = cx.update(|cx| match res {
+                                        cx.update(|cx| match res {
                                             Ok(n) => toast(cx, tf!("Exported {0} channels to M3U8", n)),
                                             Err(e) => toast(cx, tf!("Export failed: {0}", e)),
                                         });
@@ -1469,7 +1506,7 @@ impl SettingsPage {
                                             crate::iptv::backup::export_m3u8_file(&path, true)
                                         })
                                         .await;
-                                        let _ = cx.update(|cx| match res {
+                                        cx.update(|cx| match res {
                                             Ok(n) => toast(cx, tf!("Exported {0} channels to M3U8", n)),
                                             Err(e) => toast(cx, tf!("Export failed: {0}", e)),
                                         });

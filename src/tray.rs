@@ -1,4 +1,5 @@
 //! Windows system tray integration (minimize to tray with Open / Quit menu).
+#![allow(clippy::missing_const_for_thread_local)]
 use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
@@ -47,7 +48,10 @@ fn add_icon(window: HWND) -> bool {
     // SAFETY: Both the shared icon resource and the main HWND belong to this process.
     unsafe {
         let module = GetModuleHandleW(None).ok().map(|module| HINSTANCE(module.0));
-        let Ok(app_icon) = LoadIconW(module, PCWSTR(std::ptr::dangling::<u16>())) else {
+        // Resource ID 1 matches `1 ICON "streamtv.ico"` in assets/streamtv.rc (MAKEINTRESOURCEW(1)).
+        let app_icon = LoadIconW(module, PCWSTR(std::ptr::without_provenance::<u16>(1)))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION));
+        let Ok(app_icon) = app_icon else {
             return false;
         };
         icon.hIcon = app_icon;
@@ -99,13 +103,18 @@ pub(crate) fn hide(window: &Window) -> bool {
     // SAFETY: The subclass is installed on the same UI thread that owns the HWND.
     unsafe {
         TASKBAR_CREATED.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
-        if !SetWindowSubclass(window, Some(window_message), 1, 0).as_bool() || !add_icon(window) {
+        if !SetWindowSubclass(window, Some(window_message), 1, 0).as_bool() {
+            return false;
+        }
+        if !add_icon(window) {
+            let _ = RemoveWindowSubclass(window, Some(window_message), 1);
             return false;
         }
         HIDDEN.set(Some(window));
         if !ShowWindowAsync(window, SW_HIDE).as_bool() {
             HIDDEN.set(None);
             remove_icon(window);
+            let _ = RemoveWindowSubclass(window, Some(window_message), 1);
             return false;
         }
     }
@@ -132,7 +141,7 @@ extern "system" fn window_message(
         let event = (lparam.0 as usize & 0xffff) as u32;
         match event {
             NIN_SELECT | KEY_SELECT | WM_LBUTTONUP => restore_native(window),
-            WM_CONTEXTMENU | WM_RBUTTONUP => match menu(window) {
+            WM_CONTEXTMENU => match menu(window) {
                 OPEN => restore_native(window),
                 QUIT => {
                     remove_icon(window);
@@ -149,7 +158,10 @@ extern "system" fn window_message(
         }
         return LRESULT(0);
     }
-    if TASKBAR_CREATED.get() == Some(&message) && HIDDEN.get() == Some(window) && !add_icon(window)
+    if message != 0
+        && TASKBAR_CREATED.get() == Some(&message)
+        && HIDDEN.get() == Some(window)
+        && !add_icon(window)
     {
         restore_native(window);
     }

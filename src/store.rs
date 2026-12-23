@@ -194,28 +194,86 @@ pub(crate) fn settings_from_value(raw: serde_json::Value) -> Settings {
             continue;
         }
         let prev = merged.insert(k.clone(), v);
-        if serde_json::from_value::<Settings>(serde_json::Value::Object(merged.clone())).is_err() {
-            if let Some(p) = prev {
-                merged.insert(k, p);
-            }
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(merged.clone())).is_err()
+            && let Some(p) = prev
+        {
+            merged.insert(k, p);
         }
     }
     serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default()
 }
 
+/// Atomically writes `bytes` to `dest` via a unique sibling temp file and OS-level replace
+/// (never deletes `dest` prior to rename, preventing data loss on crash or concurrent writes).
+pub fn atomic_write_file(dest: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = dest.with_file_name(format!(".{name}.{pid}.{id}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: Both paths are valid NUL-terminated UTF-16 strings for the duration of the call.
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+
 fn write_settings_file(s: &Settings) -> Result<()> {
     let path = settings_file();
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    atomic_write_file(&path, &serde_json::to_vec_pretty(s)?)
 }
 
 fn normalize_settings(s: &mut Settings) {
-    if s.ui_scale == 0.0 {
+    if !s.ui_scale.is_finite() || s.ui_scale == 0.0 {
         s.ui_scale = UI_SCALE_DEFAULT;
     }
     s.ui_scale = s.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+    if !s.volume.is_finite() {
+        s.volume = 80.0;
+    }
     s.volume = s.volume.clamp(0.0, 150.0);
     s.stream_timeout_secs = s.stream_timeout_secs.clamp(3, 60);
     s.epg_offset_hours = s.epg_offset_hours.clamp(-12, 12);
@@ -354,12 +412,7 @@ pub fn save_managed_file(
         format!("{short}_{hash:016x}.{clean_ext}")
     };
     let dest = dir.join(file_name);
-    let tmp = dir.join(format!(".{hash:016x}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    if dest.exists() {
-        let _ = std::fs::remove_file(&dest);
-    }
-    std::fs::rename(&tmp, &dest)?;
+    atomic_write_file(&dest, bytes)?;
     Ok(dest)
 }
 
@@ -381,6 +434,7 @@ fn system_data_dir() -> PathBuf {
     if let Some(root) = portable_root_dir() {
         let d = root.join("config");
         let _ = std::fs::create_dir_all(&d);
+        make_private(&d);
         return d;
     }
     let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -476,20 +530,34 @@ fn rebuild_into(old: &Connection, fresh: &std::path::Path) -> Result<()> {
     };
     new.execute_batch("BEGIN")?;
     for t in tables {
-        let Ok(st) = old.prepare(&format!("SELECT * FROM \"{t}\" LIMIT 0")) else {
+        let Ok(old_st) = old.prepare(&format!("SELECT * FROM \"{t}\" LIMIT 0")) else {
             continue;
         };
-        let n = st.column_count();
-        let cols: Vec<String> = st.column_names().map(|c| format!("\"{c}\"")).collect();
-        drop(st);
+        let old_cols: Vec<String> = old_st.column_names().map(str::to_string).collect();
+        drop(old_st);
+
+        let Ok(new_st) = new.prepare(&format!("SELECT * FROM \"{t}\" LIMIT 0")) else {
+            continue;
+        };
+        let new_col_set: std::collections::HashSet<String> =
+            new_st.column_names().map(str::to_string).collect();
+        drop(new_st);
+
+        // Intersect columns so older/newer schemas still salvage all compatible data cleanly.
+        let common: Vec<String> = old_cols
+            .into_iter()
+            .filter(|c| new_col_set.contains(c))
+            .collect();
+        if common.is_empty() {
+            continue;
+        }
+        let n = common.len();
+        let quoted: Vec<String> = common.iter().map(|c| format!("\"{c}\"")).collect();
+        let cols_sql = quoted.join(",");
         let marks = vec!["?"; n].join(",");
-        let insert = format!(
-            "INSERT OR IGNORE INTO \"{t}\"({}) VALUES ({marks})",
-            cols.join(",")
-        );
-        let select = format!(
-            "SELECT rowid, * FROM \"{t}\" NOT INDEXED WHERE rowid > ?1 ORDER BY rowid"
-        );
+        let insert = format!("INSERT OR IGNORE INTO \"{t}\"({cols_sql}) VALUES ({marks})");
+        let select =
+            format!("SELECT rowid, {cols_sql} FROM \"{t}\" NOT INDEXED WHERE rowid > ?1 ORDER BY rowid");
         let mut after = i64::MIN;
         let mut skip = 1i64;
         let mut tries = 0;
@@ -533,12 +601,18 @@ fn rebuild_into(old: &Connection, fresh: &std::path::Path) -> Result<()> {
 pub(crate) fn db() -> &'static Mutex<Connection> {
     static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
     DB.get_or_init(|| {
-        let conn = open_checked(&data_dir().join("streamtv.db"));
+        let db_path = data_dir().join("streamtv.db");
+        let conn = open_checked(&db_path);
         conn.execute_batch(&format!(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;\n{}",
+            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;\n{}",
             all_tables_sql()
         ))
         .expect("init db");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
         crate::iptv::store::migrate_schema(&conn);
         Mutex::new(conn)
     })

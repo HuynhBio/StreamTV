@@ -13,9 +13,13 @@ use std::time::{Duration, Instant};
 pub struct PlayerView {
     pub player: Entity<Player>,
     pub pip: bool,
+    pub preview: bool,
     pub mini_flag: Rc<Cell<bool>>,
     hovering: bool,
     last_channel_id: Option<String>,
+    fav_cache_key: Option<String>,
+    fav_cache_gen: u64,
+    active_fav: bool,
     now_next: NowNext,
     epg_refreshed_at: Instant,
     last_activity: Instant,
@@ -28,13 +32,13 @@ impl PlayerView {
         let sub = cx.observe(&player, |this: &mut Self, pl, cx| {
             let p_ref = pl.read(cx);
             // Skip main-window PlayerView repaints while video is rendered in the floating PiP window.
-            if !this.pip && p_ref.is_in_pip() {
+            if !this.pip && !this.preview && p_ref.is_in_pip() {
                 return;
             }
             let next_id = p_ref.current.as_ref().map(|c| c.id.clone());
             if next_id != this.last_channel_id {
                 this.last_channel_id = next_id;
-                if !this.pip {
+                if !this.pip && !this.preview {
                     this.refresh_epg(p_ref);
                 }
                 this.poke(cx);
@@ -44,11 +48,17 @@ impl PlayerView {
         Self {
             player,
             pip: false,
+            preview: false,
             mini_flag: Rc::new(Cell::new(false)),
             hovering: false,
             last_channel_id: None,
+            fav_cache_key: None,
+            fav_cache_gen: 0,
+            active_fav: false,
             now_next: NowNext::default(),
-            epg_refreshed_at: Instant::now() - Duration::from_secs(60),
+            epg_refreshed_at: Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now),
             last_activity: Instant::now(),
             hide_task: None,
             _sub: sub,
@@ -114,7 +124,8 @@ pub fn expand_button(player: Entity<Player>) -> impl IntoElement {
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::VIEW_RENDERS, 1);
-        if self.epg_refreshed_at.elapsed() >= Duration::from_secs(30) {
+        if !self.pip && !self.preview && self.epg_refreshed_at.elapsed() >= Duration::from_secs(30)
+        {
             let pl_ref = self.player.read(cx);
             if pl_ref.current.is_some() {
                 self.refresh_epg(pl_ref);
@@ -149,10 +160,16 @@ impl Render for PlayerView {
         let audio_track_count = pl.audio_tracks().len();
         let sub_track_count = pl.sub_tracks().len();
         let active_channel = pl.active_channel.clone();
-        let active_fav = active_channel
-            .as_ref()
-            .and_then(|c| crate::iptv::store::find_channel_by_key(&c.channel_key))
-            .is_some_and(|c| c.favorite);
+        let active_key = active_channel.as_ref().map(|c| c.channel_key.as_str());
+        let cat_gen = crate::ui::app::catalog_generation();
+        if self.fav_cache_key.as_deref() != active_key || self.fav_cache_gen != cat_gen {
+            self.fav_cache_key = active_key.map(str::to_string);
+            self.fav_cache_gen = cat_gen;
+            self.active_fav = active_key
+                .and_then(crate::iptv::store::find_channel_by_key)
+                .is_some_and(|c| c.favorite);
+        }
+        let active_fav = self.active_fav;
         let channel_number = active_channel.as_ref().map(|c| c.number).filter(|&n| n > 0);
         let show_controls = self.show_controls(pl);
 
@@ -161,7 +178,9 @@ impl Render for PlayerView {
         let aspect_mode = aspect::Mode::parse(&settings.aspect_mode);
         let scale = window.scale_factor();
         let pip = self.pip;
-        let mini = !pip && self.mini_flag.get();
+        let preview = self.preview;
+        let compact_chrome = pip || preview;
+        let mini = !compact_chrome && self.mini_flag.get();
         let ui = *cx.global::<crate::ui::app::UiState>();
         let p = pal(cx);
 
@@ -177,7 +196,7 @@ impl Render for PlayerView {
                             let ah = (f32::from(bounds.size.height) * scale).max(16.0);
                             let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
                             if vw > 0.0 && vh > 0.0 {
-                                let k = (aw / vw).min(ah / vh).min(1.0).max(0.25);
+                                let k = (aw / vw).min(ah / vh).clamp(0.25, 1.0);
                                 m.set_render_size((vw * k) as u32, (vh * k) as u32);
                             } else {
                                 m.set_render_size((aw as u32).min(1920), (ah as u32).min(1080));
@@ -243,7 +262,13 @@ impl Render for PlayerView {
             );
 
         let mut root = div()
-            .id(if pip { "player-pip" } else { "player-main" })
+            .id(if pip {
+                "player-pip"
+            } else if preview {
+                "player-preview"
+            } else {
+                "player-main"
+            })
             .relative()
             .size_full()
             .overflow_hidden()
@@ -259,7 +284,7 @@ impl Render for PlayerView {
                 this.poke(cx);
                 cx.notify();
             }))
-            .when(settings.video_wheel_volume || pip, |d| {
+            .when(settings.video_wheel_volume || compact_chrome, |d| {
                 d.on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                     let dy = match ev.delta {
                         ScrollDelta::Lines(pt) => pt.y,
@@ -283,6 +308,12 @@ impl Render for PlayerView {
                             crate::ui::pip::return_to_main(window, cx);
                         } else {
                             crate::ui::pip::begin_window_move(window);
+                        }
+                        return;
+                    }
+                    if preview {
+                        if ev.click_count == 2 {
+                            window.zoom_window();
                         }
                         return;
                     }
@@ -552,7 +583,7 @@ impl Render for PlayerView {
 
         // Bottom IPTV OSD controls
         if show_controls
-            && !pip
+            && !compact_chrome
             && !mini
             && let Some(cur) = current
         {
@@ -887,13 +918,20 @@ impl Render for PlayerView {
                                         )
                                     })
                                     .when_some(cur.logo.clone(), |d, logo_url| {
-                                        d.child(
+                                        let cache = cx
+                                            .try_global::<crate::ui::image_cache::Images>()
+                                            .map(|i| i.0.clone());
+                                        let logo_el = div().size(px(24.)).flex_none().child(
                                             img(SharedString::from(logo_url))
                                                 .size(px(24.))
-                                                .flex_none()
                                                 .rounded_sm()
                                                 .object_fit(ObjectFit::Contain),
-                                        )
+                                        );
+                                        if let Some(cache) = cache {
+                                            d.child(logo_el.image_cache(cache))
+                                        } else {
+                                            d.child(logo_el)
+                                        }
                                     })
                                     .when_some(channel_number, |d, num| {
                                         d.child(

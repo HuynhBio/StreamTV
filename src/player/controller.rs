@@ -546,7 +546,16 @@ impl Player {
                 self.refresh_idle_guard(cx);
                 cx.notify();
             }
-            MpvEvent::EndFile { eof, error } => {
+            MpvEvent::EndFile {
+                eof,
+                stopped,
+                error,
+            } => {
+                if stopped && self.loading {
+                    // Previous stream stopped because `loadfile ... replace` started a new one;
+                    // keep `loading` and `watchdog` armed for the incoming stream.
+                    return;
+                }
                 self.buffering = false;
                 if let Some(err) = error {
                     self.handle_stream_failure(err, cx);
@@ -654,27 +663,55 @@ impl Player {
         self.auto_crop = super::aspect::AutoCrop::default();
 
         // Reset per-stream headers & demuxer options cleanly before every channel switch.
+        // Re-sanitize all header values & names at the sink to prevent CRLF / option injection.
         let ua = target
             .headers
             .user_agent
             .as_deref()
-            .unwrap_or(crate::http::BROWSER_UA);
-        mpv.set("user-agent", ua);
-        mpv.set("referrer", target.headers.referrer.as_deref().unwrap_or(""));
+            .and_then(crate::iptv::m3u::sanitize_header_value)
+            .unwrap_or_else(|| crate::http::BROWSER_UA.to_string());
+        mpv.set("user-agent", &ua);
+        let referrer = target
+            .headers
+            .referrer
+            .as_deref()
+            .and_then(crate::iptv::m3u::sanitize_header_value)
+            .unwrap_or_default();
+        mpv.set("referrer", &referrer);
 
         let mut fields: Vec<String> = Vec::new();
-        if let Some(origin) = &target.headers.origin {
+        if let Some(origin) = target
+            .headers
+            .origin
+            .as_deref()
+            .and_then(crate::iptv::m3u::sanitize_header_value)
+        {
             fields.push(format!("Origin: {origin}"));
         }
-        if let Some(cookie) = &target.headers.cookie {
+        if let Some(cookie) = target
+            .headers
+            .cookie
+            .as_deref()
+            .and_then(crate::iptv::m3u::sanitize_header_value)
+        {
             fields.push(format!("Cookie: {cookie}"));
         }
         for (k, v) in &target.headers.extra {
-            fields.push(format!("{k}: {v}"));
+            if crate::iptv::m3u::is_valid_header_name(k)
+                && let Some(clean_v) = crate::iptv::m3u::sanitize_header_value(v)
+            {
+                fields.push(format!("{}: {clean_v}", k.trim()));
+            }
         }
-        mpv.set("http-header-fields", &fields.join(","));
+        // Use MPV_FORMAT_NODE_ARRAY so header values containing commas cannot inject extra headers.
+        mpv.set_string_list("http-header-fields", &fields);
 
-        if let Some(key) = &target.decryption_key {
+        if let Some(key) = target
+            .decryption_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| crate::iptv::m3u::is_valid_decryption_key(k))
+        {
             mpv.set("demuxer-lavf-o", &format!("decryption_key={key}"));
         } else {
             mpv.set("demuxer-lavf-o", "");
@@ -701,19 +738,39 @@ impl Player {
         };
         mpv.set("stream-lavf-o", reconnect_opts);
 
+        // Validate stream URL at the sink before resolving multicast/proxy or passing to `loadfile`.
+        let validated_url = match crate::iptv::m3u::validate_stream_url(&target.url) {
+            Ok(u) => u,
+            Err(e) => {
+                self.handle_stream_failure(e.to_string(), cx);
+                return;
+            }
+        };
+
         // Resolve multicast (with optional UDPxy) or SOCKS5 local HTTP proxy bridge.
         let udpxy = (!s.udpxy_url.trim().is_empty()).then_some(s.udpxy_url.as_str());
-        let mut play_url = resolve_multicast_url(&target.url, udpxy);
+        let mut play_url = resolve_multicast_url(&validated_url, udpxy);
 
         if let Some(proxy_str) = store::proxy_setting() {
-            let is_http_stream = play_url.starts_with("http://") || play_url.starts_with("https://");
-            if !target.is_acestream && is_http_stream && proxy::needs_socks_bridge(&proxy_str) {
-                mpv.set("http-proxy", "");
-                if let Some(bridged) = proxy::local_url(&play_url, &target.headers) {
-                    play_url = bridged;
+            let is_http_stream = url::Url::parse(&play_url)
+                .ok()
+                .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
+            if !target.is_acestream && is_http_stream {
+                if proxy::needs_socks_bridge(&proxy_str) {
+                    mpv.set("http-proxy", "");
+                    if let Some(bridged) = proxy::local_url(&play_url, &target.headers) {
+                        play_url = bridged;
+                    } else {
+                        // Fail-closed: never leak real IP when a SOCKS proxy is explicitly configured.
+                        self.handle_stream_failure("SOCKS proxy bridge unavailable".into(), cx);
+                        return;
+                    }
+                } else if store::mpv_http_proxy(&proxy_str) {
+                    mpv.set("http-proxy", &proxy_str);
+                } else {
+                    self.handle_stream_failure("Invalid proxy configuration".into(), cx);
+                    return;
                 }
-            } else if !target.is_acestream && store::mpv_http_proxy(&proxy_str) {
-                mpv.set("http-proxy", &proxy_str);
             } else {
                 mpv.set("http-proxy", "");
             }
@@ -735,6 +792,18 @@ impl Player {
         cx.notify();
     }
 
+    /// Plays an external/ad-hoc stream target (e.g., promoted from Preview window),
+    /// cleanly clearing any prior channel / AceStream failover state first.
+    pub fn play_external_target(&mut self, target: StreamTarget, cx: &mut Context<Self>) {
+        self.stop_active_ace();
+        self.active_channel = None;
+        self.streams.clear();
+        self.active_stream_idx = 0;
+        self.tried_streams.clear();
+        self.failover_notice = None;
+        self.play_target(target, cx);
+    }
+
     /// Plays a direct IPTV URL (not backed by a SQLite channel record).
     pub fn play_url(&mut self, url: String, title: Option<String>, cx: &mut Context<Self>) {
         self.stop_active_ace();
@@ -744,21 +813,10 @@ impl Player {
         self.tried_streams.clear();
         self.failover_notice = None;
 
-        let trimmed = url.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        let parsed = match url::Url::parse(&trimmed) {
-            Ok(u) if matches!(u.scheme(), "http" | "https" | "rtmp" | "rtsp" | "udp" | "rtp") => u,
-            Ok(u) => {
-                let msg = format!("Unsupported stream scheme: {}", u.scheme());
-                self.error = Some(msg.clone());
-                toast(cx, msg);
-                cx.notify();
-                return;
-            }
+        let trimmed = match crate::iptv::m3u::validate_stream_url(&url) {
+            Ok(u) => u,
             Err(e) => {
-                let msg = format!("Invalid URL: {e}");
+                let msg = e.to_string();
                 self.error = Some(msg.clone());
                 toast(cx, msg);
                 cx.notify();
@@ -766,12 +824,17 @@ impl Player {
             }
         };
         let label = title.unwrap_or_else(|| {
-            parsed
-                .path_segments()
-                .and_then(|mut segs| segs.next_back())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| parsed.host_str().unwrap_or("IPTV Stream").to_string())
+            url::Url::parse(&trimmed)
+                .ok()
+                .and_then(|parsed| {
+                    parsed
+                        .path_segments()
+                        .and_then(|mut segs| segs.next_back())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| parsed.host_str().map(str::to_string))
+                })
+                .unwrap_or_else(|| "IPTV Stream".to_string())
         });
         self.play_target(
             StreamTarget {
@@ -1012,6 +1075,9 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, vol: f64) {
+        if !vol.is_finite() {
+            return;
+        }
         let clamped = vol.clamp(0.0, 150.0);
         self.volume = clamped;
         if clamped > 0.0 && self.muted {
@@ -1024,7 +1090,7 @@ impl Player {
             mpv.set_f64("volume", clamped);
         }
         if !self.standalone {
-            store::update_settings(|s| s.volume = clamped);
+            schedule_volume_save(clamped);
         }
     }
 
@@ -1052,9 +1118,24 @@ impl Player {
         }
     }
 
+    fn schedule_track_refresh(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |pl, cx| {
+                pl.refresh_tracks();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Cycles through HLS video variants (`vid`: Auto → variant 1 → variant 2 …).
     pub fn cycle_video_quality(&mut self, cx: &mut Context<Self>) {
-        self.refresh_tracks();
+        if self.tracks.is_empty() {
+            self.refresh_tracks();
+        }
         let vids: Vec<TrackInfo> = self.video_tracks().into_iter().cloned().collect();
         if vids.len() <= 1 {
             toast(cx, translate("Single video quality"));
@@ -1068,15 +1149,24 @@ impl Player {
         if let Some(t) = next
             && let Some(mpv) = &self.mpv
         {
-            mpv.set("vid", &t.id.to_string());
-            self.refresh_tracks();
-            toast(cx, tf!("Quality: {0}", t.display_label()));
+            let target_id = t.id;
+            let label = t.display_label();
+            mpv.set("vid", &target_id.to_string());
+            for tr in &mut self.tracks {
+                if tr.kind == TrackKind::Video {
+                    tr.selected = tr.id == target_id;
+                }
+            }
+            toast(cx, tf!("Quality: {0}", label));
+            self.schedule_track_refresh(cx);
             cx.notify();
         }
     }
 
     pub fn cycle_audio_track(&mut self, cx: &mut Context<Self>) {
-        self.refresh_tracks();
+        if self.tracks.is_empty() {
+            self.refresh_tracks();
+        }
         let auds: Vec<TrackInfo> = self.audio_tracks().into_iter().cloned().collect();
         if auds.is_empty() {
             toast(cx, translate("No audio tracks"));
@@ -1085,15 +1175,24 @@ impl Player {
         let cur_idx = auds.iter().position(|t| t.selected).unwrap_or(0);
         let next = &auds[(cur_idx + 1) % auds.len()];
         if let Some(mpv) = &self.mpv {
-            mpv.set("aid", &next.id.to_string());
-            self.refresh_tracks();
-            toast(cx, tf!("Audio: {0}", next.display_label()));
+            let target_id = next.id;
+            let label = next.display_label();
+            mpv.set("aid", &target_id.to_string());
+            for tr in &mut self.tracks {
+                if tr.kind == TrackKind::Audio {
+                    tr.selected = tr.id == target_id;
+                }
+            }
+            toast(cx, tf!("Audio: {0}", label));
+            self.schedule_track_refresh(cx);
             cx.notify();
         }
     }
 
     pub fn cycle_subtitles(&mut self, cx: &mut Context<Self>) {
-        self.refresh_tracks();
+        if self.tracks.is_empty() {
+            self.refresh_tracks();
+        }
         let subs: Vec<TrackInfo> = self.sub_tracks().into_iter().cloned().collect();
         if subs.is_empty() {
             toast(cx, translate("No subtitles available"));
@@ -1101,37 +1200,51 @@ impl Player {
         }
         let cur_idx = subs.iter().position(|t| t.selected);
         let Some(mpv) = &self.mpv else { return };
-        match cur_idx {
+        let selected_id: Option<i64> = match cur_idx {
             None => {
                 mpv.set("sid", &subs[0].id.to_string());
                 toast(cx, tf!("Subtitles: {0}", subs[0].display_label()));
+                Some(subs[0].id)
             }
             Some(i) if i + 1 < subs.len() => {
                 mpv.set("sid", &subs[i + 1].id.to_string());
                 toast(cx, tf!("Subtitles: {0}", subs[i + 1].display_label()));
+                Some(subs[i + 1].id)
             }
             Some(_) => {
                 mpv.set("sid", "no");
                 toast(cx, translate("Subtitles: Off"));
+                None
+            }
+        };
+        for tr in &mut self.tracks {
+            if tr.kind == TrackKind::Sub {
+                tr.selected = Some(tr.id) == selected_id;
             }
         }
-        self.refresh_tracks();
+        self.schedule_track_refresh(cx);
         cx.notify();
     }
 
     pub fn screenshot(&mut self, cx: &mut Context<Self>) {
-        let Some(mpv) = &self.mpv else { return };
+        let Some(mpv) = self.mpv.clone() else { return };
         let dir = dirs::picture_dir()
             .unwrap_or_else(store::data_dir)
             .join("StreamTV");
         let _ = std::fs::create_dir_all(&dir);
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
         let path = dir.join(format!("streamtv-{stamp}.png"));
         let path_str = path.to_string_lossy().into_owned();
-        match mpv.command(&["screenshot-to-file", &path_str, "video"]) {
-            Ok(()) => toast(cx, tf!("Screenshot saved to {0}", path_str)),
-            Err(e) => toast(cx, tf!("Screenshot failed: {0}", e)),
-        }
+        cx.spawn(async move |_, cx| {
+            let p_run = path_str.clone();
+            let res = blocking(move || mpv.command_sync(&["screenshot-to-file", &p_run, "video"]))
+                .await;
+            cx.update(|cx| match res {
+                Ok(()) => toast(cx, tf!("Screenshot saved to {0}", path_str)),
+                Err(e) => toast(cx, tf!("Screenshot failed: {0}", e)),
+            });
+        })
+        .detach();
     }
 
     /// Toggles lossless stream recording (`libmpv` `stream-record`) for the active IPTV stream.
@@ -1255,6 +1368,57 @@ impl Player {
             crate::idle_inhibit::set_playing(cx, Some(active), None);
         }
     }
+}
+
+/// Coalesces rapid volume wheel/keyboard adjustments into a single disk write after 400 ms idle.
+fn schedule_volume_save(vol: f64) {
+    use parking_lot::{Condvar, Mutex};
+    use std::sync::OnceLock;
+
+    struct VolSaver {
+        pending: Mutex<Option<(f64, Instant)>>,
+        cv: Condvar,
+    }
+
+    static SAVER: OnceLock<VolSaver> = OnceLock::new();
+    let saver = SAVER.get_or_init(|| {
+        let s = VolSaver {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("streamtv-vol-save".into())
+            .spawn(|| {
+                let Some(saver) = SAVER.get() else { return };
+                loop {
+                    let target = {
+                        let mut guard = saver.pending.lock();
+                        while guard.is_none() {
+                            saver.cv.wait(&mut guard);
+                        }
+                        loop {
+                            let Some((v, deadline)) = *guard else {
+                                break None;
+                            };
+                            let now = Instant::now();
+                            if now >= deadline {
+                                *guard = None;
+                                break Some(v);
+                            }
+                            saver.cv.wait_until(&mut guard, deadline);
+                        }
+                    };
+                    if let Some(v) = target {
+                        store::update_settings(|s| s.volume = v);
+                    }
+                }
+            });
+        s
+    });
+
+    let mut guard = saver.pending.lock();
+    *guard = Some((vol, Instant::now() + Duration::from_millis(400)));
+    saver.cv.notify_one();
 }
 
 #[cfg(test)]

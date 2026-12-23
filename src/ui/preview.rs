@@ -149,7 +149,7 @@ impl PreviewView {
         let pl = cx.new(Player::new_standalone);
         let view = cx.new(|cx| {
             let mut v = PlayerView::new(pl.clone(), cx);
-            v.pip = true;
+            v.preview = true;
             v
         });
         let focus = cx.focus_handle();
@@ -237,10 +237,23 @@ impl PreviewView {
         .detach();
     }
 
+    fn close_self(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        let is_this = cx
+            .try_global::<PreviewWindow>()
+            .and_then(|p| p.0.as_ref())
+            .is_some_and(|(h, _)| h.window_id() == id);
+        if is_this {
+            cx.set_global(PreviewWindow(None));
+        }
+        self.player.update(cx, |p, cx| p.stop(cx));
+        window.remove_window();
+    }
+
     fn open_in_main_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(target) = stream_target_for(&self.channel, self.stream_idx) {
             main_player(cx).update(cx, |pl, cx| {
-                pl.play_target(target, cx);
+                pl.play_external_target(target, cx);
             });
             if let Some(main) = crate::ui::pip::main_window(cx) {
                 let _ = main.update(cx, |_, w, cx| {
@@ -249,14 +262,14 @@ impl PreviewView {
                     w.activate_window();
                 });
             }
-            close(window, cx);
+            self.close_self(window, cx);
         }
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         if key.eq_ignore_ascii_case("escape") {
-            close(window, cx);
+            self.close_self(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -315,7 +328,6 @@ impl Render for PreviewView {
             None
         };
         let saved = self.saved;
-        let pl_wheel = self.player.clone();
 
         let header_bar = div()
             .id("preview-titlebar")
@@ -591,16 +603,6 @@ impl Render for PreviewView {
                     .min_h_0()
                     .w_full()
                     .bg(black())
-                    .on_scroll(move |ev: &ScrollEvent, _, cx| {
-                        let dy = match ev.delta {
-                            ScrollDelta::Lines(l) => l.y,
-                            ScrollDelta::Pixels(px_d) => f32::from(px_d.y) / 40.0,
-                        };
-                        if dy.abs() > 0.01 {
-                            let step = if dy > 0.0 { 5.0 } else { -5.0 };
-                            pl_wheel.update(cx, |pl, _| pl.set_volume(pl.volume + step));
-                        }
-                    })
                     .child(self.view.clone()),
             )
             .child(bottom_bar)

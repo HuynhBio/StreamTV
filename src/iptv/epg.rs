@@ -3,7 +3,7 @@ use crate::iptv::merge::fold_vietnamese;
 use crate::store::db;
 use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, TimeZone, Utc};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -252,7 +252,7 @@ pub fn extract_xmltv_links(html: &str, base_url: &str) -> Vec<DiscoveredEpg> {
         pos = xml_end;
     }
 
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 
@@ -402,12 +402,29 @@ pub fn parse_xmltv_time(raw: &str) -> Option<i64> {
     let base_utc = Utc.from_utc_datetime(&naive).timestamp();
 
     let tz_part = trimmed[digits_part.len()..].trim();
-    let offset_secs: i64 = if tz_part.is_empty() || tz_part.eq_ignore_ascii_case("Z") || tz_part.eq_ignore_ascii_case("UTC") {
+    let offset_secs: i64 = if tz_part.is_empty()
+        || tz_part.eq_ignore_ascii_case("Z")
+        || tz_part.eq_ignore_ascii_case("UTC")
+    {
         0
-    } else if tz_part.len() >= 5 && (tz_part.starts_with('+') || tz_part.starts_with('-')) {
+    } else if tz_part.starts_with('+') || tz_part.starts_with('-') {
         let sign = if tz_part.starts_with('-') { -1i64 } else { 1i64 };
-        let oh: i64 = tz_part.get(1..3)?.parse().ok()?;
-        let om: i64 = tz_part.get(3..5)?.parse().ok()?;
+        let rest = &tz_part[1..];
+        let (oh, om) = if let Some((h_s, m_s)) = rest.split_once(':') {
+            (
+                h_s.get(..2).and_then(|s| s.parse::<i64>().ok())?,
+                m_s.get(..2).and_then(|s| s.parse::<i64>().ok())?,
+            )
+        } else if rest.len() >= 4 {
+            (rest.get(0..2)?.parse().ok()?, rest.get(2..4)?.parse().ok()?)
+        } else if rest.len() >= 2 {
+            (rest.get(0..2)?.parse().ok()?, 0)
+        } else {
+            return None;
+        };
+        if oh > 14 || om >= 60 {
+            return None;
+        }
         sign * (oh * 3600 + om * 60)
     } else {
         0
@@ -416,20 +433,49 @@ pub fn parse_xmltv_time(raw: &str) -> Option<i64> {
     Some(base_utc - offset_secs)
 }
 
-/// Decompresses gzip bytes when the gzip magic header (`1f 8b`) is present; otherwise returns raw bytes.
+const MAX_DECOMPRESSED_XMLTV_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Decompresses single- or multi-member gzip bytes when the gzip magic header (`1f 8b`) is present,
+/// failing explicitly if the uncompressed payload exceeds `MAX_DECOMPRESSED_XMLTV_BYTES`.
 pub fn maybe_gunzip(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = GzDecoder::new(bytes);
+        let mut decoder = MultiGzDecoder::new(bytes);
         let mut out = Vec::new();
+        let cap = MAX_DECOMPRESSED_XMLTV_BYTES + 1;
         decoder
             .by_ref()
-            .take(128 * 1024 * 1024)
+            .take(cap)
             .read_to_end(&mut out)
             .context("failed to decompress gzip XMLTV payload")?;
+        if out.len() as u64 > MAX_DECOMPRESSED_XMLTV_BYTES {
+            bail!(
+                "decompressed XMLTV payload exceeds {} MiB safety limit",
+                MAX_DECOMPRESSED_XMLTV_BYTES / (1024 * 1024)
+            );
+        }
         Ok(out)
     } else {
         Ok(bytes.to_vec())
     }
+}
+
+fn read_bounded_epg_file(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot stat {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("not a regular file: {}", path.display());
+    }
+    let mut out = Vec::new();
+    file.take(MAX_EPG_BYTES.saturating_add(1))
+        .read_to_end(&mut out)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if out.len() as u64 > MAX_EPG_BYTES {
+        bail!("EPG file exceeds maximum size limit");
+    }
+    Ok(out)
 }
 
 /// Parses XMLTV XML bytes (`.xml` or `.xml.gz`), skipping programmes that ended before `min_stop_ts`.
@@ -753,7 +799,11 @@ pub fn sync_epg_urls_from_playlists() -> usize {
         urls.into_iter()
             .filter(|(_, epg_url)| {
                 let u = epg_url.trim();
-                if u.is_empty() || !seen.insert(u.to_ascii_lowercase()) {
+                // Block automatic SSRF to loopback/metadata endpoints from untrusted playlists.
+                if u.is_empty()
+                    || !crate::http::is_non_loopback_http_url(u)
+                    || !seen.insert(u.to_ascii_lowercase())
+                {
                     return false;
                 }
                 let exists: bool = conn
@@ -906,15 +956,10 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
             .as_deref()
             .filter(|p| Path::new(p).is_file())
             .unwrap_or(&src.location);
-        let p = Path::new(local_path);
-        let meta = std::fs::metadata(p).with_context(|| format!("cannot read {}", p.display()))?;
-        if meta.len() > MAX_EPG_BYTES {
-            bail!("EPG file exceeds maximum size limit");
-        }
-        std::fs::read(p).with_context(|| format!("failed to read {}", p.display()))
+        read_bounded_epg_file(Path::new(local_path))
     } else {
         crate::http::get_bytes_limited(&src.location, &[], MAX_EPG_BYTES)
-            .with_context(|| format!("failed to fetch EPG {}", src.location))
+            .with_context(|| format!("failed to fetch EPG {}", crate::http::redact_url(&src.location)))
     };
 
     let bytes = match bytes_res {
@@ -926,7 +971,7 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
                     .stored_path
                     .as_deref()
                     .filter(|p| Path::new(p).is_file())
-                && let Ok(cached_bytes) = std::fs::read(cached)
+                && let Ok(cached_bytes) = read_bounded_epg_file(Path::new(cached))
             {
                 let min_stop = now_unix() - PAST_RETENTION_SECS;
                 if let Ok(parsed) = parse_xmltv_bytes(&cached_bytes, min_stop)
@@ -937,7 +982,7 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
             }
             let _ = db().lock().execute(
                 "UPDATE epg_sources SET last_error = ?2 WHERE id = ?1",
-                params![src.id, e.to_string()],
+                params![src.id, crate::http::redact_url(&e.to_string())],
             );
             return Err(e);
         }
@@ -1034,15 +1079,10 @@ pub fn import_epg_source(
 
     // 1. Fetch/read and parse BEFORE saving to managed storage or registering in SQLite.
     let bytes = if is_local {
-        let p = Path::new(trimmed);
-        let meta = std::fs::metadata(p).with_context(|| format!("cannot read {}", p.display()))?;
-        if meta.len() > MAX_EPG_BYTES {
-            bail!("EPG file exceeds maximum size limit");
-        }
-        std::fs::read(p).with_context(|| format!("failed to read {}", p.display()))?
+        read_bounded_epg_file(Path::new(trimmed))?
     } else {
         crate::http::get_bytes_limited(trimmed, &[], MAX_EPG_BYTES)
-            .with_context(|| format!("failed to fetch EPG {trimmed}"))?
+            .with_context(|| format!("failed to fetch EPG {}", crate::http::redact_url(trimmed)))?
     };
 
     let min_stop = now_unix() - PAST_RETENTION_SECS;
@@ -1153,45 +1193,57 @@ pub(crate) fn now_next_for_channel_in(
     }
     let g_off = i64::from(global_offset_hours) * 3600;
     for cid in ids {
-        let Ok(mut st) = conn.prepare(
-            "SELECT p.xml_channel_id, p.start_ts + (s.offset_hours * 3600) + ?2 AS adj_start,
-                    p.stop_ts + (s.offset_hours * 3600) + ?2 AS adj_stop,
-                    p.title, p.description, p.category
-             FROM epg_programmes p
-             JOIN epg_sources s ON s.id = p.source_id
-             WHERE s.enabled = 1
-               AND p.norm_channel_id = ?1
-               AND (p.stop_ts + (s.offset_hours * 3600) + ?2) > ?3
-             ORDER BY adj_start ASC
-             LIMIT 4",
-        ) else {
-            continue;
-        };
-        let progs: Vec<EpgProgramme> = st
-            .query_map(params![cid, g_off, now_ts], |r| {
-                Ok(EpgProgramme {
-                    channel_id: r.get(0)?,
-                    start_ts: r.get(1)?,
-                    stop_ts: r.get(2)?,
-                    title: r.get(3)?,
-                    description: r.get(4)?,
-                    category: r.get(5)?,
-                })
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EpgProgramme> {
+            Ok(EpgProgramme {
+                channel_id: r.get(0)?,
+                start_ts: r.get(1)?,
+                stop_ts: r.get(2)?,
+                title: r.get(3)?,
+                description: r.get(4)?,
+                category: r.get(5)?,
             })
-            .map(|rows| rows.filter_map(Result::ok).collect())
-            .unwrap_or_default();
-        if !progs.is_empty() {
-            let mut out = NowNext::default();
-            for p in progs {
-                if p.is_live_at(now_ts) && out.now.is_none() {
-                    out.now = Some(p);
-                } else if p.start_ts >= now_ts && out.next.is_none() {
-                    out.next = Some(p);
-                }
-            }
-            if out.now.is_some() || out.next.is_some() {
-                return out;
-            }
+        };
+
+        // Query `now` and `next` distinctly so overlapping multi-source `now` entries
+        // can never crowd out the upcoming `next` programme.
+        let now_prog = conn
+            .prepare(
+                "SELECT p.xml_channel_id, p.start_ts + (s.offset_hours * 3600) + ?2 AS adj_start,
+                        p.stop_ts + (s.offset_hours * 3600) + ?2 AS adj_stop,
+                        p.title, p.description, p.category
+                 FROM epg_programmes p
+                 JOIN epg_sources s ON s.id = p.source_id
+                 WHERE s.enabled = 1
+                   AND p.norm_channel_id = ?1
+                   AND (p.start_ts + (s.offset_hours * 3600) + ?2) <= ?3
+                   AND (p.stop_ts + (s.offset_hours * 3600) + ?2) > ?3
+                 ORDER BY adj_start DESC
+                 LIMIT 1",
+            )
+            .ok()
+            .and_then(|mut st| st.query_row(params![&cid, g_off, now_ts], map_row).optional().ok().flatten());
+
+        let next_prog = conn
+            .prepare(
+                "SELECT p.xml_channel_id, p.start_ts + (s.offset_hours * 3600) + ?2 AS adj_start,
+                        p.stop_ts + (s.offset_hours * 3600) + ?2 AS adj_stop,
+                        p.title, p.description, p.category
+                 FROM epg_programmes p
+                 JOIN epg_sources s ON s.id = p.source_id
+                 WHERE s.enabled = 1
+                   AND p.norm_channel_id = ?1
+                   AND (p.start_ts + (s.offset_hours * 3600) + ?2) > ?3
+                 ORDER BY adj_start ASC
+                 LIMIT 1",
+            )
+            .ok()
+            .and_then(|mut st| st.query_row(params![&cid, g_off, now_ts], map_row).optional().ok().flatten());
+
+        if now_prog.is_some() || next_prog.is_some() {
+            return NowNext {
+                now: now_prog,
+                next: next_prog,
+            };
         }
     }
     NowNext::default()
@@ -1579,6 +1631,63 @@ mod tests {
         assert_eq!(live_or_next_index(&deduped, 500), Some(0));
         // After all programmes -> None
         assert_eq!(live_or_next_index(&deduped, 5000), None);
+    }
+
+    #[test]
+    fn parses_colon_tz_multi_member_gzip_and_now_next_with_many_overlapping_sources() {
+        // Colon timezone offset (+07:00 == +0700)
+        assert_eq!(
+            parse_xmltv_time("20260101120000 +07:00"),
+            parse_xmltv_time("20260101120000 +0700")
+        );
+
+        // Multi-member gzip concatenation
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut gz = Vec::new();
+        for part in [b"<tv><channel ".as_slice(), b"id=\"v1\"/></tv>".as_slice()] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(part).unwrap();
+            gz.extend_from_slice(&enc.finish().unwrap());
+        }
+        assert_eq!(maybe_gunzip(&gz).unwrap(), b"<tv><channel id=\"v1\"/></tv>");
+
+        // 5 overlapping enabled EPG sources at `now` must still return `next`!
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(EPG_TABLES).unwrap();
+        let now_ts = 2_000_000i64;
+        for i in 1..=5 {
+            let sid = upsert_epg_source_in(&conn, &format!("S{i}"), &format!("https://s{i}/epg.xml"), false, 0).unwrap();
+            let parsed = ParsedXmltv {
+                channels: vec![EpgChannelEntry {
+                    xml_id: "vtv1".into(),
+                    display_name: "VTV1".into(),
+                }],
+                programmes: vec![
+                    EpgProgramme {
+                        channel_id: "vtv1".into(),
+                        start_ts: now_ts - 600,
+                        stop_ts: now_ts + 600,
+                        title: format!("Live {i}"),
+                        description: None,
+                        category: None,
+                    },
+                    EpgProgramme {
+                        channel_id: "vtv1".into(),
+                        start_ts: now_ts + 600,
+                        stop_ts: now_ts + 3600,
+                        title: "Upcoming Next".into(),
+                        description: None,
+                        category: None,
+                    },
+                ],
+            };
+            save_parsed_epg_in(&mut conn, sid, &parsed, now_ts).unwrap();
+        }
+        let nn = now_next_for_channel_in(&conn, Some("vtv1"), "VTV1", now_ts, 0);
+        assert!(nn.now.is_some());
+        assert_eq!(nn.next.as_ref().map(|p| p.title.as_str()), Some("Upcoming Next"));
     }
 }
 

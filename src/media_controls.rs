@@ -43,6 +43,7 @@ impl Published {
                 display.Update()?;
             } else {
                 display.ClearAll()?;
+                display.Update()?;
             }
             self.stream = stream.map(|(t, g)| (t.to_owned(), g.to_owned()));
         }

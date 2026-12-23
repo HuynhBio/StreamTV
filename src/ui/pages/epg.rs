@@ -37,6 +37,8 @@ pub struct EpgPage {
     epg_busy: Option<String>,
     channels: Vec<ChannelRecord>,
     epg_now_map: HashMap<String, EpgProgramme>,
+    catchup_live_urls: HashMap<i64, String>,
+    health_stats: (usize, usize, usize, usize, usize),
     selected_channel_key: Option<String>,
     selected_schedule: Vec<EpgProgramme>,
     search_results: Vec<EpgProgramme>,
@@ -195,6 +197,8 @@ impl EpgPage {
             epg_busy: None,
             channels: Vec::new(),
             epg_now_map: HashMap::new(),
+            catchup_live_urls: HashMap::new(),
+            health_stats: (0, 0, 0, 0, 0),
             selected_channel_key: None,
             selected_schedule: Vec::new(),
             search_results: Vec::new(),
@@ -239,6 +243,18 @@ impl EpgPage {
             include_hidden_groups: false,
             ..Default::default()
         });
+        self.catchup_live_urls.clear();
+        for ch in &self.channels {
+            if ch.catchup.is_some() {
+                let streams = iptv_store::playable_channel_streams(ch.id);
+                let idx =
+                    iptv_store::preferred_stream_index(&streams, ch.last_stream_key.as_deref());
+                if let Some(st) = streams.get(idx) {
+                    self.catchup_live_urls.insert(ch.id, st.url.clone());
+                }
+            }
+        }
+        self.refresh_health_stats();
         self.epg_now_map = epg::current_programmes_map(offset);
         self.all_groups = iptv_store::list_all_groups_with_visibility();
         if self
@@ -484,6 +500,9 @@ impl EpgPage {
         if self.epg_busy.is_some() {
             return;
         }
+        // Set busy immediately before opening native file dialog to prevent overlapping pickers.
+        self.epg_busy = Some(t("Loading EPG…").to_string());
+        cx.notify();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -491,16 +510,19 @@ impl EpgPage {
             prompt: Some(t("Import XMLTV EPG (.xml / .xml.gz)").into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
+            let path = rx
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+                .and_then(|v| v.into_iter().next());
+            let Some(path) = path else {
+                let _ = this.update(cx, |page, cx| {
+                    page.epg_busy = None;
+                    cx.notify();
+                });
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |page, cx| {
-                page.epg_busy = Some(t("Loading EPG…").to_string());
-                cx.notify();
-            });
             let path_str = path.to_string_lossy().into_owned();
             let res = blocking(move || epg::import_epg_source(&path_str, None, true, 0)).await;
             let _ = this.update(cx, |page, cx| {
@@ -641,6 +663,24 @@ impl EpgPage {
         .detach();
     }
 
+    fn refresh_health_stats(&mut self) {
+        let deleted_n = iptv_store::hidden_channel_count();
+        let all_ch = iptv_store::query_channels(&ChannelQuery {
+            include_hidden_groups: true,
+            ..Default::default()
+        });
+        let (mut ok_n, mut slow_n, mut dead_n, mut unchecked_n) = (0, 0, 0, 0);
+        for c in &all_ch {
+            match c.health_status {
+                Some(HealthStatus::Ok) => ok_n += 1,
+                Some(HealthStatus::Slow) => slow_n += 1,
+                Some(HealthStatus::Dead) => dead_n += 1,
+                None => unchecked_n += 1,
+            }
+        }
+        self.health_stats = (ok_n, slow_n, dead_n, unchecked_n, deleted_n);
+    }
+
     fn start_health_scan(&mut self, cx: &mut Context<Self>) {
         if self.scan_handle.is_some() {
             return;
@@ -662,28 +702,43 @@ impl EpgPage {
         let (tx, mut rx) = futures::channel::oneshot::channel();
         let h_worker = handle.clone();
         std::thread::spawn(move || {
-            let summary = health::run_health_scan(target_channels, h_worker);
-            let _ = tx.send(summary);
+            let summary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                health::run_health_scan(target_channels, h_worker)
+            }));
+            if let Ok(summary) = summary {
+                let _ = tx.send(summary);
+            }
         });
 
         cx.spawn(async move |this, cx| loop {
-            if let Ok(Some(summary)) = rx.try_recv() {
-                let _ = this.update(cx, |page, cx| {
-                    page.scan_handle = None;
-                    page.scan_summary = Some(summary);
-                    page.reload(cx);
-                    crate::ui::app::notify_catalog_changed(cx);
-                    toast(
-                        cx,
-                        tf!(
-                            "Health check finished: {0} OK, {1} slow, {2} dead",
-                            summary.ok,
-                            summary.slow,
-                            summary.dead
-                        ),
-                    );
-                });
-                break;
+            match rx.try_recv() {
+                Ok(Some(summary)) => {
+                    let _ = this.update(cx, |page, cx| {
+                        page.scan_handle = None;
+                        page.scan_summary = Some(summary);
+                        page.reload(cx);
+                        crate::ui::app::notify_catalog_changed(cx);
+                        toast(
+                            cx,
+                            tf!(
+                                "Health check finished: {0} OK, {1} slow, {2} dead",
+                                summary.ok,
+                                summary.slow,
+                                summary.dead
+                            ),
+                        );
+                    });
+                    break;
+                }
+                Err(_) => {
+                    // Worker thread terminated unexpectedly; clear scanning flag so UI never stalls.
+                    let _ = this.update(cx, |page, cx| {
+                        page.scan_handle = None;
+                        page.reload(cx);
+                    });
+                    break;
+                }
+                Ok(None) => {}
             }
             let _ = this.update(cx, |_, cx| cx.notify());
             cx.background_executor()
@@ -1453,11 +1508,15 @@ impl EpgPage {
                                                     id.eq_ignore_ascii_case(&prog.channel_id)
                                                 }) || c.name.eq_ignore_ascii_case(&prog.channel_id)
                                             });
+                                            let live_url = matched_ch.and_then(|c| {
+                                                self.catchup_live_urls.get(&c.id).map(String::as_str)
+                                            });
                                             render_programme_card(
                                                 SharedString::from(format!("epg-sr-{i}")),
                                                 prog,
                                                 now_ts,
                                                 matched_ch.cloned(),
+                                                live_url,
                                                 true,
                                                 cx,
                                             )
@@ -1696,11 +1755,15 @@ impl EpgPage {
                                 .pad_bottom(px(16.))
                                 .children(self.selected_schedule.iter().enumerate().map(
                                     |(i, prog)| {
+                                        let live_url = selected_channel.as_ref().and_then(|c| {
+                                            self.catchup_live_urls.get(&c.id).map(String::as_str)
+                                        });
                                         div().w_full().px_4().pt_2().child(render_programme_card(
                                             SharedString::from(format!("epg-slot-{i}")),
                                             prog,
                                             now_ts,
                                             selected_channel.clone(),
+                                            live_url,
                                             false,
                                             cx,
                                         ))
@@ -1963,26 +2026,8 @@ impl EpgPage {
         let settings = store::settings_snapshot();
         let hide_dead = settings.hide_dead_channels;
         let hide_slow = settings.hide_slow_channels;
-        let deleted_n = iptv_store::hidden_channel_count();
         let scanning = self.scan_handle.is_some();
-
-        // Aggregate current health stats across all channels
-        let all_ch = iptv_store::query_channels(&ChannelQuery {
-            include_hidden_groups: true,
-            ..Default::default()
-        });
-        let mut ok_n = 0usize;
-        let mut slow_n = 0usize;
-        let mut dead_n = 0usize;
-        let mut unchecked_n = 0usize;
-        for c in &all_ch {
-            match c.health_status {
-                Some(HealthStatus::Ok) => ok_n += 1,
-                Some(HealthStatus::Slow) => slow_n += 1,
-                Some(HealthStatus::Dead) => dead_n += 1,
-                None => unchecked_n += 1,
-            }
-        }
+        let (ok_n, slow_n, dead_n, unchecked_n, deleted_n) = self.health_stats;
 
         let health_card = div()
             .p_4()
@@ -3607,6 +3652,7 @@ fn render_programme_card(
     prog: &EpgProgramme,
     now_ts: i64,
     watch_channel: Option<ChannelRecord>,
+    live_url: Option<&str>,
     show_channel_tag: bool,
     cx: &App,
 ) -> Stateful<Div> {
@@ -3625,9 +3671,7 @@ fn render_programme_card(
     let catchup_target = if is_past {
         watch_channel.as_ref().and_then(|ch| {
             ch.catchup.as_deref()?;
-            let streams = iptv_store::playable_channel_streams(ch.id);
-            let idx = iptv_store::preferred_stream_index(&streams, ch.last_stream_key.as_deref());
-            let live_url = streams.get(idx)?.url.as_str();
+            let live_url = live_url?;
             let url = catchup::build_catchup_url(
                 live_url,
                 ch.catchup.as_deref(),

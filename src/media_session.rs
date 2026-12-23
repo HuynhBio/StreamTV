@@ -89,9 +89,11 @@ pub(crate) fn apply(command: Command, cx: &mut App) {
     }
     player(cx).update(cx, |p, cx| {
         match command {
-            Command::Play if p.eof || p.paused => p.toggle_pause(cx),
+            Command::Play if p.eof || p.error.is_some() => p.reload(cx),
+            Command::Play if p.paused => p.set_paused(false, cx),
             Command::Pause if !p.paused => p.set_paused(true, cx),
             Command::Stop => p.stop(cx),
+            Command::Toggle if p.error.is_some() => p.reload(cx),
             Command::Toggle => p.toggle_pause(cx),
             _ => return,
         }

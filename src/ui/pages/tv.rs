@@ -28,6 +28,7 @@ pub struct TvSidebar {
     channels: Arc<Vec<ChannelRecord>>,
     epg_now: Arc<HashMap<String, EpgProgramme>>,
     has_sources: bool,
+    last_active_key: Option<String>,
     search_input: Entity<InputState>,
     list_scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
@@ -49,7 +50,25 @@ impl TvSidebar {
             },
         ));
         let pl = player(cx);
-        subs.push(cx.observe(&pl, |_, _, cx| cx.notify()));
+        let init_active_key = {
+            let p = pl.read(cx);
+            p.active_channel
+                .as_ref()
+                .map(|c| c.channel_key.clone())
+                .or_else(|| p.current.as_ref().map(|c| c.id.clone()))
+        };
+        subs.push(cx.observe(&pl, |this: &mut Self, pl, cx| {
+            let p = pl.read(cx);
+            let next_key = p
+                .active_channel
+                .as_ref()
+                .map(|c| c.channel_key.clone())
+                .or_else(|| p.current.as_ref().map(|c| c.id.clone()));
+            if next_key != this.last_active_key {
+                this.last_active_key = next_key;
+                cx.notify();
+            }
+        }));
 
         let mut sidebar = Self {
             filter: ChannelFilter::All,
@@ -61,6 +80,7 @@ impl TvSidebar {
             channels: Arc::new(Vec::new()),
             epg_now: Arc::new(HashMap::new()),
             has_sources: false,
+            last_active_key: init_active_key,
             search_input,
             list_scroll: UniformListScrollHandle::new(),
             _subs: subs,

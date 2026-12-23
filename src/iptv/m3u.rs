@@ -178,6 +178,11 @@ pub fn parse(content: &str, config: ParseConfig) -> ParsedPlaylist {
         }
 
         if let Some(rest) = strip_prefix_ignore_ascii_case(line, "#EXTINF:") {
+            // Reset pending options when a new `#EXTINF` starts so options from an
+            // orphaned `#EXTINF` (without a following stream line) cannot bleed into the next channel.
+            if pending_meta.is_some() {
+                pending_opts = StreamOptions::default();
+            }
             pending_meta = Some(parse_extinf(rest));
             continue;
         }
@@ -248,8 +253,137 @@ pub fn parse(content: &str, config: ParseConfig) -> ParsedPlaylist {
     result
 }
 
+/// Returns `true` if `s` contains ASCII control characters (including `\r`, `\n`, `\0`).
+pub fn contains_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Sanitizes an HTTP header value, rejecting empty values or values with CRLF / NUL / control bytes.
+pub fn sanitize_header_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Validates an extra HTTP header name per RFC 7230 and blocks security-sensitive hop/framing headers.
+pub fn is_valid_header_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    let valid_token = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    });
+    if !valid_token {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "host"
+            | "transfer-encoding"
+            | "content-length"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
+}
+
+/// Validates a ClearKey / CENC hexadecimal decryption key (`1..=64` hex chars, even length).
+pub fn is_valid_decryption_key(s: &str) -> bool {
+    is_hex_key(s)
+}
+
+/// Validates that a multicast address is a strict `host:port` (IPv4/IPv6 socket address) with no
+/// path separators, query strings, fragments, or `..` traversal sequences.
+pub fn is_valid_multicast_addr(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty()
+        || contains_control_chars(addr)
+        || addr.contains(['/', '\\', '?', '#', '@'])
+        || addr.contains("..")
+    {
+        return false;
+    }
+    addr.parse::<std::net::SocketAddr>().is_ok()
+}
+
+/// Validates a stream URL against the strict protocol allowlist before handing it to
+/// `libmpv`, FFmpeg, or external players.
+pub fn validate_stream_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || contains_control_chars(trimmed) {
+        anyhow::bail!("empty or invalid stream URL");
+    }
+    if trimmed.starts_with("\\\\") {
+        anyhow::bail!("blocked UNC network path");
+    }
+    if is_acestream_hash(trimmed) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "acestream://") {
+        let id = rest.trim();
+        if is_acestream_hash(id) {
+            return Ok(format!("acestream://{}", id.to_ascii_lowercase()));
+        }
+        anyhow::bail!("invalid AceStream content ID");
+    }
+
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "udp://") {
+        let addr = rest.trim_start_matches('@');
+        if is_valid_multicast_addr(addr) {
+            return Ok(trimmed.to_string());
+        }
+        anyhow::bail!("invalid UDP multicast address");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "rtp://") {
+        let addr = rest.trim_start_matches('@');
+        if is_valid_multicast_addr(addr) {
+            return Ok(trimmed.to_string());
+        }
+        anyhow::bail!("invalid RTP multicast address");
+    }
+
+    let parsed = url::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid stream URL"))?;
+    match parsed.scheme() {
+        "http" | "https" | "rtsp" | "rtsps" | "rtmp" | "rtmps" | "mms" | "mmsh"
+            if parsed.has_host() =>
+        {
+            Ok(trimmed.to_string())
+        }
+        scheme => anyhow::bail!("disallowed stream scheme: {scheme}"),
+    }
+}
+
 /// Normalizes a multicast URL for `libmpv` / FFmpeg:
-/// - If `udpxy_base` is a valid HTTP(S) URL (e.g. `http://192.168.1.1:4022`), rewrites
+/// - If `udpxy_base` is a valid HTTP(S) URL (e.g. `http://192.168.1.1:4022`) AND the multicast
+///   address is a strict `IP:port` (blocking path traversal such as `udp://@../restart`), rewrites
 ///   `udp://@225.1.2.249:30120` -> `http://192.168.1.1:4022/udp/225.1.2.249:30120` and
 ///   `rtp://@239.12.251.207:5000` -> `http://192.168.1.1:4022/rtp/239.12.251.207:5000`.
 /// - Otherwise strips the VLC-style `@` prefix (`udp://@ip:port` -> `udp://ip:port`).
@@ -260,6 +394,9 @@ pub fn resolve_multicast_url(url: &str, udpxy_base: Option<&str>) -> String {
         .map(|b| b.trim_end_matches('/'));
     if let Some(rest) = strip_prefix_ignore_ascii_case(url, "udp://") {
         let addr = rest.trim_start_matches('@');
+        if !is_valid_multicast_addr(addr) {
+            return url.to_string();
+        }
         if let Some(base) = udpxy {
             return format!("{base}/udp/{addr}");
         }
@@ -267,6 +404,9 @@ pub fn resolve_multicast_url(url: &str, udpxy_base: Option<&str>) -> String {
     }
     if let Some(rest) = strip_prefix_ignore_ascii_case(url, "rtp://") {
         let addr = rest.trim_start_matches('@');
+        if !is_valid_multicast_addr(addr) {
+            return url.to_string();
+        }
         if let Some(base) = udpxy {
             return format!("{base}/rtp/{addr}");
         }
@@ -328,6 +468,23 @@ fn parse_extinf(rest: &str) -> ExtInfMeta {
     };
 
     let logo = get("tvg-logo").and_then(|u| is_http_url(&u).then_some(u));
+    let catchup_source = get("catchup-source").filter(|src| {
+        if contains_control_chars(src) || src.starts_with("\\\\") {
+            return false;
+        }
+        // Allow relative query/path suffixes (`?utc=...`, `/archive-...`) or explicit http(s) templates.
+        // Reject any other explicit scheme (`file://`, `edl://`, `lavfi://`, `avdevice://`, etc.).
+        if let Some(scheme_end) = src.find(':') {
+            let prefix = &src[..scheme_end];
+            let looks_like_scheme = !prefix.is_empty()
+                && !prefix.contains(['/', '?', '&', '$', '{'])
+                && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+            if looks_like_scheme && !prefix.eq_ignore_ascii_case("http") && !prefix.eq_ignore_ascii_case("https") {
+                return false;
+            }
+        }
+        true
+    });
     let channel_number = get("tvg-chno")
         .or_else(|| get("chno"))
         .and_then(|v| v.parse::<u32>().ok())
@@ -343,7 +500,7 @@ fn parse_extinf(rest: &str) -> ExtInfMeta {
         channel_number,
         catchup: get("catchup"),
         catchup_days,
-        catchup_source: get("catchup-source"),
+        catchup_source,
         video_title: get("video-title"),
         video_desc: get("video-desc"),
     }
@@ -410,15 +567,14 @@ fn apply_vlc_opt(opt: &str, out: &mut StreamOptions) {
     let Some((k, v)) = opt.split_once('=') else {
         return;
     };
-    let v = v.trim();
-    if v.is_empty() {
+    let Some(v) = sanitize_header_value(v) else {
         return;
-    }
+    };
     match k.trim().to_ascii_lowercase().as_str() {
-        "http-user-agent" => out.headers.user_agent = Some(v.to_string()),
-        "http-referrer" | "http-referer" => out.headers.referrer = Some(v.to_string()),
-        "http-origin" => out.headers.origin = Some(v.to_string()),
-        "http-cookie" => out.headers.cookie = Some(v.to_string()),
+        "http-user-agent" => out.headers.user_agent = Some(v),
+        "http-referrer" | "http-referer" => out.headers.referrer = Some(v),
+        "http-origin" => out.headers.origin = Some(v),
+        "http-cookie" => out.headers.cookie = Some(v),
         "network-caching" => {
             if let Ok(ms) = v.parse::<u32>() {
                 out.network_caching_ms = Some(ms);
@@ -507,6 +663,9 @@ fn parse_stream_line(
     };
 
     // 4. Validate protocol and security rules.
+    if contains_control_chars(clean_url) || clean_url.starts_with("\\\\") {
+        return None;
+    }
     let lower = clean_url.to_ascii_lowercase();
     if lower.starts_with("file://") {
         // Always reject `file://` in remote playlists (and in general for IPTV streams).
@@ -521,21 +680,28 @@ fn parse_stream_line(
         }
         StreamKind::Http
     } else if lower.starts_with("rtmp://") || lower.starts_with("rtmps://") {
+        let parsed = url::Url::parse(clean_url).ok()?;
+        if !parsed.has_host() {
+            return None;
+        }
         StreamKind::Rtmp
     } else if lower.starts_with("rtsp://") || lower.starts_with("rtsps://") {
+        let parsed = url::Url::parse(clean_url).ok()?;
+        if !parsed.has_host() {
+            return None;
+        }
         StreamKind::Rtsp
-    } else if lower.starts_with("udp://") {
-        if !config.allow_multicast {
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(clean_url, "udp://") {
+        if !config.allow_multicast || !is_valid_multicast_addr(rest.trim_start_matches('@')) {
             return None;
         }
         StreamKind::Udp
-    } else if lower.starts_with("rtp://") {
-        if !config.allow_multicast {
+    } else {
+        let rest = strip_prefix_ignore_ascii_case(clean_url, "rtp://")?;
+        if !config.allow_multicast || !is_valid_multicast_addr(rest.trim_start_matches('@')) {
             return None;
         }
         StreamKind::Rtp
-    } else {
-        return None;
     };
 
     Some((clean_url.to_string(), kind))
@@ -552,17 +718,16 @@ fn apply_simpletv_opt(seg: &str, opts: &mut StreamOptions) {
         return;
     };
     let key = k.trim().to_ascii_lowercase();
-    let val = v.trim();
-    if val.is_empty() {
+    let Some(val) = sanitize_header_value(v) else {
         return;
-    }
+    };
     match key.as_str() {
-        "http-user-agent" | "user-agent" => opts.headers.user_agent = Some(val.to_string()),
+        "http-user-agent" | "user-agent" => opts.headers.user_agent = Some(val),
         "http-referrer" | "http-referer" | "referer" | "referrer" => {
-            opts.headers.referrer = Some(val.to_string());
+            opts.headers.referrer = Some(val);
         }
-        "http-origin" | "origin" => opts.headers.origin = Some(val.to_string()),
-        "http-cookie" | "cookie" => opts.headers.cookie = Some(val.to_string()),
+        "http-origin" | "origin" => opts.headers.origin = Some(val),
+        "http-cookie" | "cookie" => opts.headers.cookie = Some(val),
         "network-caching" => {
             if let Ok(ms) = val.parse::<u32>() {
                 opts.network_caching_ms = Some(ms);
@@ -572,12 +737,12 @@ fn apply_simpletv_opt(seg: &str, opts: &mut StreamOptions) {
             // Format: `{decryption_key=b35e12a75a42a6f9184723a90ff42d9c}` (or comma-separated).
             let inner = val.trim_start_matches('{').trim_end_matches('}');
             for pair in inner.split(',') {
-                if let Some((ok, ov)) = pair.split_once('=') {
-                    if ok.trim().eq_ignore_ascii_case("decryption_key") {
-                        let hex = ov.trim();
-                        if is_hex_key(hex) {
-                            opts.decryption_key = Some(hex.to_ascii_lowercase());
-                        }
+                if let Some((ok, ov)) = pair.split_once('=')
+                    && ok.trim().eq_ignore_ascii_case("decryption_key")
+                {
+                    let hex = ov.trim();
+                    if is_hex_key(hex) {
+                        opts.decryption_key = Some(hex.to_ascii_lowercase());
                     }
                 }
             }
@@ -592,22 +757,22 @@ fn apply_pipe_params(params: &str, opts: &mut StreamOptions) {
             continue;
         };
         let key = k.trim();
-        let val = urldecode(v.trim());
-        if val.is_empty() {
+        let Some(val) = sanitize_header_value(&urldecode(v.trim())) else {
             continue;
-        }
+        };
         match key.to_ascii_lowercase().as_str() {
             "user-agent" => opts.headers.user_agent = Some(val),
             "referer" | "referrer" => opts.headers.referrer = Some(val),
             "origin" => opts.headers.origin = Some(val),
             "cookie" => opts.headers.cookie = Some(val),
-            _ => opts.headers.extra.push((key.to_string(), val)),
+            _ if is_valid_header_name(key) => opts.headers.extra.push((key.to_string(), val)),
+            _ => {}
         }
     }
 }
 
 fn is_hex_key(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    !s.is_empty() && s.len() <= 64 && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_http_url(s: &str) -> bool {
@@ -814,6 +979,42 @@ error\n";
         assert_eq!(
             pl.entries[4].url,
             "ec5eabe0144ccfffc337e1d6708e2afb81d0638e"
+        );
+    }
+
+    #[test]
+    fn blocks_crlf_headers_forbidden_headers_scheme_bypass_and_udpxy_traversal() {
+        let m3u = "#EXTM3U\n\
+#EXTINF:-1 catchup=\"default\" catchup-source=\"file:///etc/passwd\",Bad Catchup\n\
+https://cdn.example/live.m3u8|User-Agent=Ok%0d%0aX-Injected:%201&Host=evil.com&X-Safe=hello\n\
+#EXTINF:-1,Orphan\n\
+#EXTVLCOPT:http-cookie=secret=1\n\
+#EXTINF:-1,NextClean\n\
+https://cdn.example/clean.m3u8\n\
+#EXTINF:-1,BadMulticast\n\
+udp://@../restart\n";
+
+        let pl = parse(m3u, ParseConfig::default());
+        assert_eq!(pl.entries.len(), 2);
+        assert_eq!(pl.entries[0].catchup_source, None);
+        assert_eq!(pl.entries[0].options.headers.user_agent, None);
+        assert_eq!(
+            pl.entries[0].options.headers.extra,
+            vec![("X-Safe".to_string(), "hello".to_string())]
+        );
+        // Orphaned #EXTINF must not leak cookie into NextClean
+        assert_eq!(pl.entries[1].name, "NextClean");
+        assert_eq!(pl.entries[1].options.headers.cookie, None);
+
+        // validate_stream_url and udpxy traversal protection
+        assert!(validate_stream_url("file:///etc/passwd").is_err());
+        assert!(validate_stream_url("lavfi://testsrc").is_err());
+        assert!(validate_stream_url("edl://foo").is_err());
+        assert!(validate_stream_url("\\\\attacker\\share\\x").is_err());
+        assert!(validate_stream_url("udp://@../restart").is_err());
+        assert_eq!(
+            resolve_multicast_url("udp://@../restart", Some("http://192.168.1.1:4022")),
+            "udp://@../restart"
         );
     }
 }

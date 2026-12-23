@@ -101,18 +101,29 @@ pub fn logo_svg(accent: u32) -> String {
 }
 
 pub fn apply(cx: &mut App) {
+    apply_with_window(None, cx);
+}
+
+pub fn apply_with_window(current: Option<&Window>, cx: &mut App) {
     #[cfg(not(windows))]
-    let _ = cx;
+    let _ = (current, cx);
     #[cfg(any(windows, target_os = "linux"))]
     let accent = icon_accent(crate::store::settings_snapshot().accent);
     #[cfg(windows)]
     {
-        for w in cx.windows() {
-            let _ = w.update(cx, |_, window, _| set_window_icon(window, accent));
+        if let Some(w) = current {
+            set_window_icon(w, accent);
         }
+        // Defer updating all windows so calling from inside an active window handler
+        // never hits a re-entrant window borrow failure.
+        cx.defer(move |cx| {
+            for w in cx.windows() {
+                let _ = w.update(cx, |_, window, _| set_window_icon(window, accent));
+            }
+        });
     }
     #[cfg(target_os = "linux")]
-    update_menu_icon(accent);
+    std::thread::spawn(move || update_menu_icon(accent));
 }
 
 #[cfg(windows)]
@@ -145,6 +156,7 @@ pub fn set_window_icon(window: &Window, accent: u32) {
         fn GetModuleHandleW(name: *const u16) -> isize;
     }
     const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x0000_8000;
     const WM_SETICON: u32 = 0x0080;
     const SM_CXICON: i32 = 11;
     const SM_CXSMICON: i32 = 49;
@@ -156,12 +168,13 @@ pub fn set_window_icon(window: &Window, accent: u32) {
     };
     let id = resource_id(accent) as usize as *const u16;
     // SAFETY: Standard Win32 icon loading for our own HWND and embedded resource IDs.
+    // `LR_SHARED` reuses the system-cached resource handle without leaking GDI handles.
     unsafe {
         let inst = GetModuleHandleW(std::ptr::null());
         let big_size = GetSystemMetrics(SM_CXICON).max(32);
         let small_size = GetSystemMetrics(SM_CXSMICON).max(16);
-        let big = LoadImageW(inst, id, IMAGE_ICON, big_size, big_size, 0);
-        let small = LoadImageW(inst, id, IMAGE_ICON, small_size, small_size, 0);
+        let big = LoadImageW(inst, id, IMAGE_ICON, big_size, big_size, LR_SHARED);
+        let small = LoadImageW(inst, id, IMAGE_ICON, small_size, small_size, LR_SHARED);
         if big != 0 {
             SendMessageW(w.hwnd.get(), WM_SETICON, 1, big);
         }

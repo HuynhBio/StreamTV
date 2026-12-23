@@ -77,6 +77,11 @@ pub fn fold_vietnamese(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_space = true;
     for ch in input.chars() {
+        // Ignore NFD combining diacritical marks (e.g. decomposed Vietnamese tone/accent marks)
+        // so `"Việt"` (NFC) and `"Vie\u{0302}\u{0323}t"` (NFD) both fold identically to `"viet"`.
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
         let mapped = match ch {
             'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
             | 'ặ' | 'ẳ' | 'ẵ' | 'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ'
@@ -153,6 +158,10 @@ pub fn normalize_channel_key(name: &str, strip_quality_suffix: bool) -> String {
 pub fn stream_key(url: &str, options: &StreamOptions) -> String {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
+    if let Some(drm) = options.drm_scheme {
+        h.update(b"|drm=");
+        h.update(drm.as_str().as_bytes());
+    }
     if let Some(k) = &options.decryption_key {
         h.update(b"|key=");
         h.update(k.as_bytes());
@@ -164,6 +173,20 @@ pub fn stream_key(url: &str, options: &StreamOptions) -> String {
     if let Some(ua) = &options.headers.user_agent {
         h.update(b"|ua=");
         h.update(ua.as_bytes());
+    }
+    if let Some(o) = &options.headers.origin {
+        h.update(b"|orig=");
+        h.update(o.as_bytes());
+    }
+    if let Some(c) = &options.headers.cookie {
+        h.update(b"|cookie=");
+        h.update(c.as_bytes());
+    }
+    for (k, v) in &options.headers.extra {
+        h.update(b"|hdr=");
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
     }
     let digest = h.finalize();
     let mut hex = String::with_capacity(16);
@@ -387,6 +410,30 @@ mod tests {
         assert_eq!(viettel.group_name, "Viettel · VTV");
         assert_eq!(viettel.streams.len(), 1);
         assert_eq!(viettel.number, 2);
+    }
+
+    #[test]
+    fn folds_nfd_vietnamese_and_differentiates_stream_keys_by_headers_and_drm() {
+        // NFD decomposed "Việt" (`e` + combining circumflex + combining dot below)
+        assert_eq!(fold_vietnamese("Vie\u{0302}\u{0323}t Nam"), "viet nam");
+
+        let mut opt1 = StreamOptions::default();
+        opt1.headers.cookie = Some("a=1".into());
+        let mut opt2 = StreamOptions::default();
+        opt2.headers.cookie = Some("a=2".into());
+        let opt3 = StreamOptions {
+            drm_scheme: Some(DrmScheme::ClearKey),
+            ..Default::default()
+        };
+
+        assert_ne!(
+            stream_key("https://ex/live.m3u8", &opt1),
+            stream_key("https://ex/live.m3u8", &opt2)
+        );
+        assert_ne!(
+            stream_key("https://ex/live.m3u8", &StreamOptions::default()),
+            stream_key("https://ex/live.m3u8", &opt3)
+        );
     }
 }
 

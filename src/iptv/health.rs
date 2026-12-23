@@ -25,7 +25,7 @@ const MAX_WORKERS: usize = 16;
 const MAX_CONCURRENT_PER_HOST: usize = 2;
 const DEAD_HOST_THRESHOLD: usize = 3;
 const DB_FLUSH_BATCH_SIZE: usize = 24;
-const PREFIX_READ_LIMIT: usize = 4096;
+const PREFIX_READ_LIMIT: usize = 16 * 1024;
 const BINARY_MIN_BYTES: usize = 188;
 
 /// Quality filter applied when importing a playlist source.
@@ -158,7 +158,7 @@ impl Drop for HostSlotGuard<'_> {
                     *cnt -= 1;
                 }
             }
-            cvar.notify_one();
+            cvar.notify_all();
         }
     }
 }
@@ -282,6 +282,7 @@ fn interleave_by_host<T>(items: Vec<T>, host_of: impl Fn(&T) -> String) -> Vec<T
 }
 
 /// Probes a stream using `ProbeCoordinator` (cache + dead-host circuit breaker + per-host cap).
+#[allow(clippy::too_many_arguments)]
 fn probe_coordinated(
     stream_key: &str,
     raw_url: &str,
@@ -401,6 +402,16 @@ pub fn probe_channel_streams(
 }
 
 fn probe_tcp_endpoint(raw_url: &str, default_port: u16) -> ProbeOutcome {
+    let settings = store::settings_snapshot();
+    // Direct TCP probing cannot traverse an HTTP/SOCKS proxy without leaking the client IP;
+    // when a proxy is active, mark RTSP/RTMP as Slow (unverified) rather than bypassing proxy.
+    if !settings.proxy.trim().is_empty() {
+        return ProbeOutcome {
+            status: HealthStatus::Slow,
+            latency_ms: 0,
+            transport_failure: false,
+        };
+    }
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return ProbeOutcome {
             status: HealthStatus::Dead,
@@ -418,7 +429,9 @@ fn probe_tcp_endpoint(raw_url: &str, default_port: u16) -> ProbeOutcome {
     let port = parsed.port().unwrap_or(default_port);
     let t0 = Instant::now();
     let addrs: Vec<_> = match (host, port).to_socket_addrs() {
-        Ok(it) => it.collect(),
+        Ok(it) => it
+            .filter(|a| !settings.ipv4_only || a.is_ipv4())
+            .collect(),
         Err(_) => {
             return ProbeOutcome {
                 status: HealthStatus::Dead,
@@ -552,28 +565,58 @@ fn probe_url_with_options(
         .headers
         .user_agent
         .as_deref()
-        .unwrap_or(crate::http::BROWSER_UA);
-    req = req.header("User-Agent", ua);
-    if let Some(r) = &options.headers.referrer {
-        req = req.header("Referer", r);
+        .and_then(crate::iptv::m3u::sanitize_header_value)
+        .unwrap_or_else(|| crate::http::BROWSER_UA.to_string());
+    req = req.header("User-Agent", &ua);
+    if let Some(r) = options
+        .headers
+        .referrer
+        .as_deref()
+        .and_then(crate::iptv::m3u::sanitize_header_value)
+    {
+        req = req.header("Referer", &r);
     }
-    if let Some(o) = &options.headers.origin {
-        req = req.header("Origin", o);
+    if let Some(o) = options
+        .headers
+        .origin
+        .as_deref()
+        .and_then(crate::iptv::m3u::sanitize_header_value)
+    {
+        req = req.header("Origin", &o);
     }
-    if let Some(c) = &options.headers.cookie {
-        req = req.header("Cookie", c);
+    if let Some(c) = options
+        .headers
+        .cookie
+        .as_deref()
+        .and_then(crate::iptv::m3u::sanitize_header_value)
+    {
+        req = req.header("Cookie", &c);
     }
     for (k, v) in &options.headers.extra {
-        req = req.header(k.as_str(), v.as_str());
+        if crate::iptv::m3u::is_valid_header_name(k)
+            && let Some(clean_v) = crate::iptv::m3u::sanitize_header_value(v)
+        {
+            req = req.header(k.trim(), &clean_v);
+        }
     }
 
     let resp = match req.call() {
         Ok(r) => r,
-        Err(_) => {
+        Err(err) => {
+            // Only trip the dead-host circuit breaker on genuine network/transport failures,
+            // never on per-stream malformed URLs or HTTP protocol/header errors.
+            let is_transport = matches!(
+                err,
+                ureq::Error::Timeout(_)
+                    | ureq::Error::HostNotFound
+                    | ureq::Error::ConnectionFailed
+                    | ureq::Error::Io(_)
+                    | ureq::Error::Tls(_)
+            );
             return ProbeOutcome {
                 status: HealthStatus::Dead,
                 latency_ms: t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
-                transport_failure: true,
+                transport_failure: is_transport,
             };
         }
     };
@@ -756,7 +799,7 @@ fn filter_entries_with_agent(
     let mut probed_health = Vec::with_capacity(total);
     let mut filtered_out = 0usize;
 
-    for (entry, cell) in entries.into_iter().zip(results.into_iter()) {
+    for (entry, cell) in entries.into_iter().zip(results) {
         let (status, ms) = cell
             .into_inner()
             .ok()

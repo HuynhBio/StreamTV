@@ -20,7 +20,13 @@ struct Shared {
 type SharedRef = Arc<Mutex<Shared>>;
 
 fn track_id(channel_id: &str) -> OwnedObjectPath {
-    let hex: String = channel_id.bytes().take(32).map(|b| format!("{b:02x}")).collect();
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(channel_id.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
     OwnedObjectPath::try_from(format!("/org/streamtv/channel/c{hex}"))
         .expect("hex is a valid object path element")
 }
@@ -243,11 +249,8 @@ pub(crate) fn init(cx: &mut App) {
     let bus_shared = shared.clone();
     let bus = move || {
         futures::executor::block_on(async move {
-            let player = match serve(bus_shared, send, NAME).await {
-                Ok((conn, player)) => {
-                    std::mem::forget(conn);
-                    player
-                }
+            let (_conn, player) = match serve(bus_shared, send, NAME).await {
+                Ok(res) => res,
                 Err(e) => {
                     eprintln!("[mpris] not on the session bus: {e}");
                     return;

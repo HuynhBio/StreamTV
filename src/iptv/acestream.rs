@@ -69,7 +69,7 @@ pub fn is_engine_running(base_url: &str) -> bool {
     agent
         .get(&url)
         .call()
-        .is_ok_and(|resp| resp.status().as_u16() < 500)
+        .is_ok_and(|resp| (200..300).contains(&resp.status().as_u16()))
 }
 
 /// Detects a locally installed AceStream Engine binary (custom path, Portable folder, or standard OS paths).
@@ -163,32 +163,33 @@ pub fn prepare_session(content_id: &str) -> Result<AceSession> {
 
     let s = store::settings_snapshot();
     let is_local_host = base.contains("127.0.0.1") || base.contains("localhost");
-    if s.acestream_autostart && is_local_host {
-        if let Some(bin) = detect_engine_binary() {
-            let mut guard = MANAGED_CHILD.lock();
-            let already_alive = guard
-                .as_mut()
-                .is_some_and(|c| c.try_wait().ok().flatten().is_none());
-            if !already_alive {
-                let mut cmd = Command::new(&bin);
-                cmd.arg("--client-console")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                hide_window(&mut cmd);
-                if let Ok(child) = cmd.spawn() {
-                    *guard = Some(child);
-                }
+    if s.acestream_autostart
+        && is_local_host
+        && let Some(bin) = detect_engine_binary()
+    {
+        let mut guard = MANAGED_CHILD.lock();
+        let already_alive = guard
+            .as_mut()
+            .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+        if !already_alive {
+            let mut cmd = Command::new(&bin);
+            cmd.arg("--client-console")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_window(&mut cmd);
+            if let Ok(child) = cmd.spawn() {
+                *guard = Some(child);
             }
-            drop(guard);
+        }
+        drop(guard);
 
-            let deadline = Instant::now() + Duration::from_secs(9);
-            while Instant::now() < deadline {
-                if is_engine_running(&base) {
-                    return Ok(session);
-                }
-                std::thread::sleep(Duration::from_millis(350));
+        let deadline = Instant::now() + Duration::from_secs(9);
+        while Instant::now() < deadline {
+            if is_engine_running(&base) {
+                return Ok(session);
             }
+            std::thread::sleep(Duration::from_millis(350));
         }
     }
 
@@ -215,7 +216,8 @@ pub fn stop_session_async(session: AceSession) {
 
 /// Terminates the managed local AceStream Engine process (if StreamTV spawned it).
 pub fn shutdown_managed_engine() {
-    if let Some(mut child) = MANAGED_CHILD.lock().take() {
+    let child = MANAGED_CHILD.lock().take();
+    if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }

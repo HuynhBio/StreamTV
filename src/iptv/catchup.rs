@@ -14,7 +14,7 @@ pub fn build_catchup_url(
     stop_ts: i64,
 ) -> Option<String> {
     let url = live_url.trim();
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    if !is_valid_http_url(url) {
         return None;
     }
     let mode = catchup_mode?.trim().to_ascii_lowercase();
@@ -25,15 +25,15 @@ pub fn build_catchup_url(
     let now_ts = Utc::now().timestamp();
     let offset = (now_ts - start_ts).max(0);
 
-    match mode.as_str() {
+    let candidate = match mode.as_str() {
         "default" => {
             let src = catchup_source.map(str::trim).filter(|s| !s.is_empty())?;
-            Some(expand_placeholders(src, start_ts, stop_ts, duration, offset))
+            expand_placeholders(src, start_ts, stop_ts, duration, offset)
         }
         "append" => {
             let suffix = catchup_source.map(str::trim).filter(|s| !s.is_empty())?;
             let expanded = expand_placeholders(suffix, start_ts, stop_ts, duration, offset);
-            Some(join_url_suffix(url, &expanded))
+            join_url_suffix(url, &expanded)
         }
         "shift" => {
             let suffix = if let Some(src) = catchup_source.map(str::trim).filter(|s| !s.is_empty()) {
@@ -41,24 +41,40 @@ pub fn build_catchup_url(
             } else {
                 format!("utc={start_ts}&lutc={now_ts}")
             };
-            Some(join_url_suffix(url, &suffix))
+            join_url_suffix(url, &suffix)
         }
         "flussonic" | "flussonic-hls" | "flussonic-ts" | "fs" => {
             if let Some(src) = catchup_source.map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(expand_placeholders(src, start_ts, stop_ts, duration, offset));
+                expand_placeholders(src, start_ts, stop_ts, duration, offset)
+            } else {
+                build_flussonic_url(url, start_ts, duration)
             }
-            Some(build_flussonic_url(url, start_ts, duration))
         }
         _ => {
             // Unknown mode but explicit catchup-source template provided: expand it cleanly.
             let src = catchup_source.map(str::trim).filter(|s| !s.is_empty())?;
-            Some(expand_placeholders(src, start_ts, stop_ts, duration, offset))
+            expand_placeholders(src, start_ts, stop_ts, duration, offset)
         }
+    };
+
+    is_valid_http_url(&candidate).then_some(candidate)
+}
+
+fn is_valid_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || crate::iptv::m3u::contains_control_chars(trimmed)
+        || trimmed.starts_with("\\\\")
+    {
+        return false;
     }
+    url::Url::parse(trimmed)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
 }
 
 fn join_url_suffix(base: &str, suffix: &str) -> String {
-    if suffix.starts_with("http://") || suffix.starts_with("https://") {
+    if is_valid_http_url(suffix) {
         return suffix.to_string();
     }
     if suffix.starts_with('?') || suffix.starts_with('&') || suffix.starts_with('/') {
@@ -208,6 +224,42 @@ mod tests {
             u_fl,
             "https://tv.ex/vtv1/archive-1700000000-3600.m3u8?token=xyz"
         );
+    }
+
+    #[test]
+    fn rejects_non_http_and_control_char_catchup_sources() {
+        assert!(build_catchup_url(
+            "https://tv.ex/live/1.m3u8",
+            Some("default"),
+            Some("file:///etc/passwd"),
+            1_700_000_000,
+            1_700_003_600,
+        )
+        .is_none());
+        assert!(build_catchup_url(
+            "https://tv.ex/live/1.m3u8",
+            Some("default"),
+            Some("lavfi://testsrc"),
+            1_700_000_000,
+            1_700_003_600,
+        )
+        .is_none());
+        assert!(build_catchup_url(
+            "https://tv.ex/live/1.m3u8",
+            Some("default"),
+            Some("\\\\attacker\\share\\video.ts"),
+            1_700_000_000,
+            1_700_003_600,
+        )
+        .is_none());
+        assert!(build_catchup_url(
+            "https://tv.ex/live/1.m3u8",
+            Some("default"),
+            Some("https://tv.ex/a.m3u8\r\nX-Evil: 1"),
+            1_700_000_000,
+            1_700_003_600,
+        )
+        .is_none());
     }
 }
 

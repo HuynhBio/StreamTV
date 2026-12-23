@@ -499,13 +499,15 @@ pub fn set_binding(
     action: Action,
     canonical: &str,
 ) -> Option<Action> {
-    let normalized = KeyBind::parse(canonical)
-        .map(|b| b.to_canonical())
-        .unwrap_or_default();
+    let parsed = KeyBind::parse(canonical);
+    let normalized = parsed.as_ref().map(KeyBind::to_canonical).unwrap_or_default();
     let mut cleared = None;
-    if !normalized.is_empty() {
+    if let Some(ref bind) = parsed {
         for &other in ALL {
-            if other != action && binding_for(overrides, other) == normalized {
+            if other != action
+                && (binding_for(overrides, other) == normalized
+                    || matches_bind(overrides, other, bind))
+            {
                 clear_binding(overrides, other);
                 cleared = Some(other);
             }
@@ -589,6 +591,18 @@ mod tests {
         assert!(matches_bind(&map, Action::ToggleSidebar, &KeyBind::parse("tab").unwrap()));
         assert!(matches_bind(&map, Action::ZoomIn, &KeyBind::parse("ctrl++").unwrap()));
         assert!(matches_bind(&map, Action::ZoomOut, &KeyBind::parse("ctrl+shift+-").unwrap()));
+    }
+
+    #[test]
+    fn resolves_conflicts_with_default_aliases_like_tab_and_f5() {
+        let mut map = HashMap::new();
+        let cleared = set_binding(&mut map, Action::Fullscreen, "tab");
+        assert_eq!(cleared, Some(Action::ToggleSidebar));
+        assert_eq!(binding_for(&map, Action::ToggleSidebar), "");
+
+        let cleared2 = set_binding(&mut map, Action::Mute, "f5");
+        assert_eq!(cleared2, Some(Action::RefreshSources));
+        assert_eq!(binding_for(&map, Action::RefreshSources), "");
     }
 }
 

@@ -15,6 +15,7 @@ use chrono::{Local, TimeZone, Utc};
 
 pub struct TvEpgPanel {
     channel: Option<ChannelRecord>,
+    preferred_live_url: Option<String>,
     schedule: Vec<EpgProgramme>,
     refreshing: bool,
     scroll: ScrollHandle,
@@ -51,6 +52,7 @@ impl TvEpgPanel {
         let active = pl.read(cx).active_channel.clone();
         let mut panel = Self {
             channel: active,
+            preferred_live_url: None,
             schedule: Vec::new(),
             refreshing: false,
             scroll: ScrollHandle::new(),
@@ -73,6 +75,7 @@ impl TvEpgPanel {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let offset = store::settings_snapshot().epg_offset_hours;
+        self.preferred_live_url = None;
         if let Some(ch) = &self.channel {
             // Re-fetch channel metadata in case custom name/number or catchup changed
             if let Some(fresh) = iptv_store::find_channel_by_key(&ch.channel_key) {
@@ -81,6 +84,12 @@ impl TvEpgPanel {
             if let Some(ch) = &self.channel {
                 self.schedule =
                     epg::schedule_for_channel(ch.tvg_id.as_deref(), &ch.name, offset);
+                if ch.catchup.is_some() {
+                    let streams = iptv_store::playable_channel_streams(ch.id);
+                    let s_idx =
+                        iptv_store::preferred_stream_index(&streams, ch.last_stream_key.as_deref());
+                    self.preferred_live_url = streams.get(s_idx).map(|s| s.url.clone());
+                }
             }
         } else {
             self.schedule.clear();
@@ -384,6 +393,7 @@ impl Render for TvEpgPanel {
                     .into_any_element()
             } else {
                 let ch = ch_opt.clone();
+                let live_url = self.preferred_live_url.as_deref();
                 div()
                     .flex_1()
                     .min_h_0()
@@ -397,7 +407,14 @@ impl Render for TvEpgPanel {
                                     .w_full()
                                     .px_2p5()
                                     .pt_2()
-                                    .child(render_panel_slot(i, prog, now_ts, ch.as_ref(), cx))
+                                    .child(render_panel_slot(
+                                        i,
+                                        prog,
+                                        now_ts,
+                                        ch.as_ref(),
+                                        live_url,
+                                        cx,
+                                    ))
                             })),
                     )
                     .into_any_element()
@@ -410,6 +427,7 @@ fn render_panel_slot(
     prog: &EpgProgramme,
     now_ts: i64,
     ch: Option<&ChannelRecord>,
+    live_url: Option<&str>,
     cx: &App,
 ) -> Stateful<Div> {
     let p = pal(cx);
@@ -430,9 +448,7 @@ fn render_panel_slot(
     let catchup_target = if is_past {
         ch.and_then(|c| {
             c.catchup.as_deref()?;
-            let streams = iptv_store::playable_channel_streams(c.id);
-            let s_idx = iptv_store::preferred_stream_index(&streams, c.last_stream_key.as_deref());
-            let live_url = streams.get(s_idx)?.url.as_str();
+            let live_url = live_url?;
             let url = catchup::build_catchup_url(
                 live_url,
                 c.catchup.as_deref(),

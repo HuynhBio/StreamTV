@@ -30,9 +30,10 @@ fn saved_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
         store::kv_get("window").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
     {
         let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-        let (w, h) = (f("w"), f("h"));
-        if w >= 640.0 && h >= 400.0 {
-            let b = Bounds::new(point(px(f("x")), px(f("y"))), size(px(w), px(h)));
+        let (x, y, w, h) = (f("x"), f("y"), f("w"), f("h"));
+        if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w >= 640.0 && h >= 400.0
+        {
+            let b = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
             let saved_display = v.get("display").and_then(|d| d.as_str());
             let display = cx
                 .displays()
@@ -74,7 +75,14 @@ pub fn save_window_bounds(window: &Window, cx: &App) {
         WindowBounds::Maximized(b) => (b, true),
         WindowBounds::Fullscreen(b) => (b, false),
     };
-    if b.size.width <= px(0.) || b.size.height <= px(0.) {
+    let (x, y, w, h) = (
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    );
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
         return;
     }
     let display = window
@@ -82,8 +90,8 @@ pub fn save_window_bounds(window: &Window, cx: &App) {
         .and_then(|d| d.uuid().ok())
         .map(|id| id.to_string());
     let v = serde_json::json!({
-        "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
-        "w": f32::from(b.size.width), "h": f32::from(b.size.height),
+        "x": x, "y": y,
+        "w": w, "h": h,
         "maximized": maximized,
         "display": display,
     });
@@ -98,11 +106,10 @@ fn main() {
         std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
     }
-    perf::init();
     store::init();
-    perf::mark("store");
     display::choose();
-    perf::mark("display");
+    perf::init();
+    perf::mark("store+display");
 
     gpui_kit::application()
         .with_assets(assets::Assets)
@@ -161,6 +168,10 @@ fn main() {
             })
             .detach();
             cx.on_app_quit(|cx| {
+                if let Some(h) = ui::preview::handle(cx) {
+                    ui::preview::window_closed(h.window_id(), cx);
+                }
+                player::controller::player(cx).update(cx, |p, cx| p.stop(cx));
                 idle_inhibit::release(cx);
                 iptv::record::shutdown_all_jobs();
                 iptv::acestream::shutdown_managed_engine();

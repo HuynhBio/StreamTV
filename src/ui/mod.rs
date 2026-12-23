@@ -140,17 +140,98 @@ pub fn icon(name: &str) -> Svg {
 
 // ───────────────────────── background work ─────────────────────────
 
+pub fn try_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl std::future::Future<Output = Result<T, ()>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("streamtv-worker".into())
+        .spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            if let Ok(val) = res {
+                let _ = tx.send(val);
+            }
+        });
+    async move { rx.await.map_err(|_| ()) }
+}
+
 pub fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> impl std::future::Future<Output = T> {
-    let (tx, rx) = futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    async move { rx.await.expect("worker thread panicked") }
+    let fut = try_blocking(f);
+    async move {
+        match fut.await {
+            Ok(v) => v,
+            Err(()) => futures::future::pending::<T>().await,
+        }
+    }
 }
 
 // ───────────────────────── HTTP client for gpui img() ─────────────────────────
+
+type HttpJob = (
+    String,
+    futures::channel::oneshot::Sender<anyhow::Result<Vec<u8>>>,
+);
+
+const UREQ_HTTP_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const UREQ_HTTP_WORKERS: usize = 4;
+const UREQ_HTTP_MAX_QUEUE: usize = 128;
+
+fn enqueue_http_fetch(
+    uri: String,
+    tx: futures::channel::oneshot::Sender<anyhow::Result<Vec<u8>>>,
+) {
+    use parking_lot::{Condvar, Mutex};
+    use std::collections::VecDeque;
+    use std::sync::OnceLock;
+
+    struct Pool {
+        queue: Mutex<VecDeque<HttpJob>>,
+        cv: Condvar,
+    }
+
+    static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let p = Arc::new(Pool {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        });
+        for i in 0..UREQ_HTTP_WORKERS {
+            let p = p.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("streamtv-http-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut q = p.queue.lock();
+                        while q.is_empty() {
+                            p.cv.wait(&mut q);
+                        }
+                        q.pop_front()
+                    };
+                    let Some((url, reply)) = job else { continue };
+                    if reply.is_canceled() {
+                        continue;
+                    }
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::http::get_image_bytes(&url, UREQ_HTTP_MAX_BYTES)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("image fetch worker panicked")));
+                    let _ = reply.send(res);
+                });
+        }
+        p
+    });
+
+    let mut q = pool.queue.lock();
+    q.retain(|(_, s)| !s.is_canceled());
+    if q.len() >= UREQ_HTTP_MAX_QUEUE {
+        let _ = tx.send(Err(anyhow::anyhow!("HTTP image queue full")));
+        return;
+    }
+    q.push_back((uri, tx));
+    pool.cv.notify_one();
+}
 
 pub struct UreqHttp {
     ua: http_client::http::HeaderValue,
@@ -182,7 +263,11 @@ impl http_client::HttpClient for UreqHttp {
     > {
         let uri = req.uri().to_string();
         Box::pin(async move {
-            let bytes = blocking(move || crate::http::get_bytes(&uri, &[])).await?;
+            let (tx, rx) = futures::channel::oneshot::channel();
+            enqueue_http_fetch(uri, tx);
+            let bytes = rx
+                .await
+                .map_err(|_| anyhow::anyhow!("HTTP image worker unavailable"))??;
             Ok(http_client::Response::builder()
                 .status(200)
                 .body(http_client::AsyncBody::from(bytes))?)

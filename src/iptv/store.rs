@@ -382,12 +382,27 @@ pub fn update_source_meta(
     location: &str,
     mode: SourceMode,
 ) -> Result<usize> {
+    let loc = location.trim();
+    let is_remote = url::Url::parse(loc)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
     let mut conn = db().lock();
     let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE sources SET name = ?2, location = ?3, mode = ?4 WHERE id = ?1",
-        params![source_id, name.trim(), location.trim(), mode.as_str()],
-    )?;
+    let prev_loc: Option<String> = tx
+        .query_row("SELECT location FROM sources WHERE id = ?1", [source_id], |r| r.get(0))
+        .optional()?;
+    let loc_changed = prev_loc.as_deref() != Some(loc);
+    if loc_changed {
+        tx.execute(
+            "UPDATE sources SET name = ?2, location = ?3, mode = ?4, is_local = ?5, stored_path = NULL WHERE id = ?1",
+            params![source_id, name.trim(), loc, mode.as_str(), (!is_remote) as i32],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE sources SET name = ?2, mode = ?3 WHERE id = ?1",
+            params![source_id, name.trim(), mode.as_str()],
+        )?;
+    }
     let total = rebuild_channels_tx(&tx)?;
     tx.commit()?;
     Ok(total)
@@ -630,12 +645,13 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
         if let Some(n) = num_search {
             params_vec.push(i64::from(n).into());
             let p_num = params_vec.len();
+            // Include rows with `custom_name` so Vietnamese accent-insensitive matching runs below.
             sql.push_str(&format!(
-                " AND (c.search_name LIKE ?{p_like} OR LOWER(COALESCE(st.custom_name, '')) LIKE ?{p_like} OR COALESCE(NULLIF(st.custom_number, 0), c.number) = ?{p_num})"
+                " AND (c.search_name LIKE ?{p_like} OR COALESCE(st.custom_name, '') != '' OR COALESCE(NULLIF(st.custom_number, 0), c.number) = ?{p_num})"
             ));
         } else {
             sql.push_str(&format!(
-                " AND (c.search_name LIKE ?{p_like} OR LOWER(COALESCE(st.custom_name, '')) LIKE ?{p_like})"
+                " AND (c.search_name LIKE ?{p_like} OR COALESCE(st.custom_name, '') != '')"
             ));
         }
     }
@@ -653,9 +669,25 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
     };
-    stmt.query_map(rusqlite::params_from_iter(params_vec), row_to_channel)
+    let rows: Vec<ChannelRecord> = stmt
+        .query_map(rusqlite::params_from_iter(params_vec), row_to_channel)
         .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if folded_search.is_empty() {
+        return rows;
+    }
+    rows.into_iter()
+        .filter(|ch| {
+            if num_search.is_some_and(|n| ch.number == n) {
+                return true;
+            }
+            fold_vietnamese(&ch.name).contains(&folded_search)
+                || ch
+                    .custom_name
+                    .as_deref()
+                    .is_some_and(|cn| fold_vietnamese(cn).contains(&folded_search))
+        })
+        .collect()
 }
 
 /// Returns all ordered failover streams for `channel_id` (including any marked dead).
@@ -1090,16 +1122,18 @@ pub(crate) fn rename_group_in(
         )?;
     }
 
-    // Update rename chain and persist old -> new mapping for playlist refreshes
+    // Update rename chain and persist old -> new mapping for playlist refreshes.
+    // If reverting an earlier rename (`A -> B` then `B -> A`), collapsing `old_name = new_name`
+    // deletes the cycle cleanly without creating a spurious reverse mapping `B -> A`.
     tx.execute(
         "UPDATE group_renames SET new_name = ?2 WHERE new_name = ?1",
         params![old_t, new_t],
     )?;
-    tx.execute(
+    let reverted = tx.execute(
         "DELETE FROM group_renames WHERE old_name = new_name",
         [],
     )?;
-    if !was_custom || updated > 0 {
+    if reverted == 0 && (!was_custom || updated > 0) {
         tx.execute(
             "INSERT OR REPLACE INTO group_renames (old_name, new_name) VALUES (?1, ?2)",
             params![old_t, new_t],
@@ -1114,6 +1148,7 @@ pub(crate) fn rename_group_in(
 /// - Empty custom groups are simply removed from `custom_groups`.
 /// - Groups with channels have their channels marked deleted (`hidden = 1`, restorable via
 ///   `restore_deleted_channels`) and removed from `channels`, and the group metadata is cleaned up.
+///
 /// Returns how many channels were removed.
 pub fn delete_group(group_name: &str) -> Result<usize> {
     let mut conn = db().lock();
@@ -1441,27 +1476,43 @@ pub fn sync_probed_import_health(probed_streams: &[(String, HealthStatus, u32)])
         }
     }
 
-    // 2. Map probed stream_keys -> channels and compute best status per channel
-    let stream_map: std::collections::HashMap<&str, (HealthStatus, u32)> = probed_streams
-        .iter()
-        .map(|(k, s, ms)| (k.as_str(), (*s, *ms)))
-        .collect();
+    // 2. Recompute best health across ALL streams of every affected channel (preserving any
+    //    existing `Ok` mirror from another source so a slower mirror never demotes an `Ok` channel).
+    let touched_keys: std::collections::HashSet<&str> =
+        probed_streams.iter().map(|(k, _, _)| k.as_str()).collect();
 
-    let pairs: Vec<(String, String)> = {
+    let all_rows: Vec<(String, String, Option<String>, u32)> = {
         let mut st = tx.prepare(
-            "SELECT c.channel_key, cs.stream_key
+            "SELECT c.channel_key, cs.stream_key, sh.health_status, COALESCE(sh.health_latency_ms, 0)
              FROM channel_streams cs
-             JOIN channels c ON c.id = cs.channel_id",
+             JOIN channels c ON c.id = cs.channel_id
+             LEFT JOIN stream_health sh ON sh.stream_key = cs.stream_key",
         )?;
-        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .filter_map(Result::ok)
-            .collect()
+        st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?.max(0) as u32,
+            ))
+        })?
+        .filter_map(Result::ok)
+        .collect()
     };
+
+    let touched_channels: std::collections::HashSet<String> = all_rows
+        .iter()
+        .filter(|(_, skey, _, _)| touched_keys.contains(skey.as_str()))
+        .map(|(ckey, _, _, _)| ckey.clone())
+        .collect();
 
     let mut ch_best: std::collections::HashMap<String, (HealthStatus, u32)> =
         std::collections::HashMap::new();
-    for (ckey, skey) in pairs {
-        let Some(&(status, ms)) = stream_map.get(skey.as_str()) else {
+    for (ckey, _, status_opt, ms) in all_rows {
+        if !touched_channels.contains(&ckey) {
+            continue;
+        }
+        let Some(status) = status_opt.as_deref().and_then(HealthStatus::from_str) else {
             continue;
         };
         ch_best
@@ -1575,6 +1626,28 @@ pub(crate) fn delete_channels_by_health_in(
         [tag],
     )?;
     tx.execute("DELETE FROM stream_health WHERE health_status = ?1", [tag])?;
+
+    // 3. Clean up any channels left with zero playable streams after mirror pruning
+    let orphaned_keys: Vec<String> = {
+        let mut st = tx.prepare(
+            "SELECT c.channel_key FROM channels c
+             WHERE NOT EXISTS (SELECT 1 FROM channel_streams cs WHERE cs.channel_id = c.id)",
+        )?;
+        st.query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    for key in &orphaned_keys {
+        tx.execute(
+            "INSERT INTO channel_state (channel_key, hidden, favorite, health_status, health_checked_at, health_latency_ms)
+             VALUES (?1, 1, 0, NULL, 0, 0)
+             ON CONFLICT(channel_key) DO UPDATE SET
+                hidden = 1, favorite = 0, health_status = NULL, health_checked_at = 0, health_latency_ms = 0",
+            [key],
+        )?;
+        tx.execute("DELETE FROM favorite_list_items WHERE channel_key = ?1", [key])?;
+        del_channels += tx.execute("DELETE FROM channels WHERE channel_key = ?1", [key])?;
+    }
 
     tx.commit()?;
     Ok((del_channels, del_streams))
@@ -1738,14 +1811,23 @@ pub(crate) fn move_favorite_item_in(
     let tx = conn.transaction()?;
     let mut keys: Vec<String> = if let Some(lid) = list_id {
         let mut st = tx.prepare(
-            "SELECT channel_key FROM favorite_list_items WHERE list_id = ?1 ORDER BY position ASC, channel_key ASC",
+            "SELECT fli.channel_key
+             FROM favorite_list_items fli
+             JOIN channels c ON c.channel_key = fli.channel_key
+             LEFT JOIN channel_state st ON st.channel_key = fli.channel_key
+             WHERE fli.list_id = ?1 AND COALESCE(st.hidden, 0) = 0
+             ORDER BY fli.position ASC, fli.channel_key ASC",
         )?;
         st.query_map([lid], |r| r.get(0))?
             .filter_map(Result::ok)
             .collect()
     } else {
         let mut st = tx.prepare(
-            "SELECT channel_key FROM channel_state WHERE favorite = 1 ORDER BY favorite_order ASC, channel_key ASC",
+            "SELECT st.channel_key
+             FROM channel_state st
+             JOIN channels c ON c.channel_key = st.channel_key
+             WHERE st.favorite = 1 AND COALESCE(st.hidden, 0) = 0
+             ORDER BY st.favorite_order ASC, st.channel_key ASC",
         )?;
         st.query_map([], |r| r.get(0))?
             .filter_map(Result::ok)
@@ -2264,6 +2346,40 @@ mod tests {
         let restored = restore_deleted_channels_in(&mut conn).unwrap();
         assert_eq!(restored, 1);
         assert_eq!(query_channels_in(&conn, &ChannelQuery::default()).len(), 2);
+    }
+
+    #[test]
+    fn searches_vietnamese_custom_names_and_clears_roundtrip_group_rename_cycles() {
+        let mut conn = memory_db();
+        let sid = upsert_source_in(&conn, "S1", "https://ex/list.m3u", false, SourceMode::Merge, 0)
+            .unwrap();
+        let parsed = parse(
+            "#EXTM3U\n#EXTINF:-1 tvg-chno=\"1\" group-title=\"VTV\",VTV1\nhttps://ex/1.m3u8\n",
+            ParseConfig::default(),
+        );
+        save_source_entries_in(&mut conn, sid, &parsed.entries, None).unwrap();
+
+        let ch = &query_channels_in(&conn, &ChannelQuery::default())[0];
+        set_channel_override_in(&conn, &ch.channel_key, Some("Thời Sự Tổng Hợp"), None).unwrap();
+
+        // Accent-insensitive search must match Vietnamese `custom_name`
+        let found = query_channels_in(
+            &conn,
+            &ChannelQuery {
+                search: "thoi su",
+                ..Default::default()
+            },
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Thời Sự Tổng Hợp");
+
+        // Rename A -> B -> A must leave zero stale entries in `group_renames`
+        rename_group_in(&mut conn, "VTV", "Tin Tức").unwrap();
+        rename_group_in(&mut conn, "Tin Tức", "VTV").unwrap();
+        let rename_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM group_renames", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rename_count, 0);
     }
 }
 

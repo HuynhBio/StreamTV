@@ -2,13 +2,17 @@
 //! fetches and caches `channels.json`, `streams.json`, `logos.json`, `countries.json`, and
 //! `categories.json`, supports instant local search/filtering, live preview, and 1-click adding
 //! into StreamTV's managed local playlist storage.
+use crate::iptv::backup::{sanitize_m3u_attr, sanitize_m3u_line};
 use crate::iptv::loader;
+use crate::iptv::m3u;
 use crate::iptv::merge::{SourceMode, fold_vietnamese};
 use crate::store;
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 pub const CHANNELS_URL: &str = "https://iptv-org.github.io/api/channels.json";
 pub const STREAMS_URL: &str = "https://iptv-org.github.io/api/streams.json";
@@ -129,17 +133,25 @@ pub fn saved_playlist_path() -> PathBuf {
     store::playlists_store_dir().join(CUSTOM_PLAYLIST_FILE)
 }
 
+fn sanitize_slug(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
 pub fn country_m3u_url(country_code: &str) -> String {
     format!(
         "https://iptv-org.github.io/iptv/countries/{}.m3u",
-        country_code.trim().to_ascii_lowercase()
+        sanitize_slug(country_code)
     )
 }
 
 pub fn category_m3u_url(category_id: &str) -> String {
     format!(
         "https://iptv-org.github.io/iptv/categories/{}.m3u",
-        category_id.trim().to_ascii_lowercase()
+        sanitize_slug(category_id)
     )
 }
 
@@ -151,13 +163,8 @@ pub fn load_cached_catalog() -> Option<IptvOrgCatalog> {
 
 fn save_cached_catalog(catalog: &IptvOrgCatalog) -> Result<()> {
     let path = cache_path();
-    let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec(catalog)?;
-    std::fs::write(&tmp, data)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-    std::fs::rename(&tmp, &path)?;
+    store::atomic_write_file(&path, &data)?;
     Ok(())
 }
 
@@ -187,7 +194,11 @@ pub fn build_catalog_from_json(
             continue;
         };
         let url = s.url.trim();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
+        let valid_http = !m3u::contains_control_chars(url)
+            && url::Url::parse(url)
+                .ok()
+                .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
+        if !valid_http {
             continue;
         }
         let seen = seen_urls.entry(ch_id.to_string()).or_default();
@@ -197,15 +208,15 @@ pub fn build_catalog_from_json(
         let referrer = s
             .referrer
             .or(s.http_referrer)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+            .as_deref()
+            .and_then(m3u::sanitize_header_value);
         let user_agent = s
             .user_agent
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+            .as_deref()
+            .and_then(m3u::sanitize_header_value);
         let quality = s
             .quality
-            .map(|v| v.trim().to_string())
+            .map(|v| sanitize_m3u_line(v.trim()))
             .filter(|v| !v.is_empty());
         streams_by_ch
             .entry(ch_id.to_string())
@@ -222,7 +233,11 @@ pub fn build_catalog_from_json(
     let mut logos_by_ch: HashMap<String, (u8, String)> = HashMap::new();
     for l in raw_logos {
         let u = l.url.trim();
-        if !u.starts_with("http://") && !u.starts_with("https://") {
+        let valid_http = !m3u::contains_control_chars(u)
+            && url::Url::parse(u)
+                .ok()
+                .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host());
+        if !valid_http {
             continue;
         }
         let rank: u8 = match l
@@ -437,10 +452,7 @@ pub fn filter_channels<'a>(
             {
                 return false;
             }
-            if !tokens.is_empty() && !tokens.iter().all(|tok| ch.search_name.contains(tok)) {
-                return false;
-            }
-            true
+            tokens.is_empty() || tokens.iter().all(|tok| ch.search_name.contains(tok))
         })
         .collect()
 }
@@ -470,6 +482,9 @@ pub fn add_channel_to_library(ch: &IptvOrgChannel, mode: SourceMode) -> Result<b
     if ch.streams.is_empty() {
         bail!("channel has no playable streams");
     }
+    static PLAYLIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = PLAYLIST_LOCK.get_or_init(|| Mutex::new(())).lock();
+
     let path = saved_playlist_path();
     let existing = std::fs::read_to_string(&path).unwrap_or_else(|_| "#EXTM3U\n".to_string());
 
@@ -477,7 +492,10 @@ pub fn add_channel_to_library(ch: &IptvOrgChannel, mode: SourceMode) -> Result<b
     let existing_urls: HashSet<&str> = existing
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .filter(|l| {
+            l.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                || l.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        })
         .collect();
     let new_streams: Vec<&IptvOrgStream> = ch
         .streams
@@ -497,7 +515,6 @@ pub fn add_channel_to_library(ch: &IptvOrgChannel, mode: SourceMode) -> Result<b
         content.push('\n');
     }
 
-    let esc = |s: &str| s.replace('"', "'");
     let group = ch
         .categories
         .first()
@@ -517,33 +534,40 @@ pub fn add_channel_to_library(ch: &IptvOrgChannel, mode: SourceMode) -> Result<b
         });
 
     for st in new_streams {
-        let mut extinf = format!("#EXTINF:-1 tvg-id=\"{}\"", esc(&ch.id));
+        let clean_url = sanitize_m3u_line(st.url.trim());
+        if clean_url.is_empty() {
+            continue;
+        }
+        let mut extinf = format!("#EXTINF:-1 tvg-id=\"{}\"", sanitize_m3u_attr(&ch.id));
         if let Some(logo) = &ch.logo {
-            extinf.push_str(&format!(" tvg-logo=\"{}\"", esc(logo)));
+            extinf.push_str(&format!(" tvg-logo=\"{}\"", sanitize_m3u_attr(logo)));
         }
         extinf.push_str(&format!(
             " group-title=\"{}\",{}",
-            esc(&group),
-            ch.name.replace('\n', " ")
+            sanitize_m3u_attr(&group),
+            sanitize_m3u_line(&ch.name)
         ));
         content.push_str(&extinf);
         content.push('\n');
-        if let Some(ua) = &st.user_agent {
+        if let Some(ua) = st
+            .user_agent
+            .as_deref()
+            .and_then(m3u::sanitize_header_value)
+        {
             content.push_str(&format!("#EXTVLCOPT:http-user-agent={ua}\n"));
         }
-        if let Some(rf) = &st.referrer {
+        if let Some(rf) = st
+            .referrer
+            .as_deref()
+            .and_then(m3u::sanitize_header_value)
+        {
             content.push_str(&format!("#EXTVLCOPT:http-referrer={rf}\n"));
         }
-        content.push_str(&st.url);
+        content.push_str(&clean_url);
         content.push('\n');
     }
 
-    let tmp = path.with_extension("m3u8.tmp");
-    std::fs::write(&tmp, content.as_bytes())?;
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-    std::fs::rename(&tmp, &path)?;
+    store::atomic_write_file(&path, content.as_bytes())?;
 
     loader::import_local_file(&path, Some(CUSTOM_PLAYLIST_NAME), mode)?;
     Ok(true)

@@ -1,6 +1,7 @@
 //! Phase 5: Instant recording filename formatting, SQLite Recording Scheduler, and background FFmpeg recorder.
 use crate::external::{ffmpeg_path, hide_window};
-use crate::iptv::m3u::resolve_multicast_url;
+use crate::iptv::acestream;
+use crate::iptv::m3u::{self, StreamKind, resolve_multicast_url};
 use crate::iptv::store::{self as iptv_store, ChannelStreamRecord};
 use crate::store;
 use anyhow::{Context, Result, bail};
@@ -8,9 +9,11 @@ use chrono::{Local, Utc};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// SQLite DDL for scheduled recordings.
 pub const RECORDING_TABLES: &str = "\
@@ -93,6 +96,35 @@ pub fn recordings_dir() -> PathBuf {
     dir
 }
 
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Sanitizes a channel or programme name into a safe cross-platform filename component.
 pub fn sanitize_filename(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -109,10 +141,46 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
     let trimmed = out.trim().trim_matches('.');
     if trimmed.is_empty() {
-        "recording".into()
-    } else {
-        trimmed.chars().take(80).collect()
+        return "recording".into();
     }
+    let mut safe: String = trimmed.chars().take(80).collect();
+    if is_windows_reserved_name(&safe) || safe.starts_with('-') {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+fn expand_template_single_pass(
+    tpl: &str,
+    channel: &str,
+    title: &str,
+    date: &str,
+    time: &str,
+) -> String {
+    let mut out = String::with_capacity(tpl.len() + channel.len() + title.len());
+    let mut rest = tpl;
+    while let Some(idx) = rest.find('{') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if let Some(tail) = after.strip_prefix("{channel}") {
+            out.push_str(channel);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{title}") {
+            out.push_str(title);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{date}") {
+            out.push_str(date);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{time}") {
+            out.push_str(time);
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Builds a recording output path using the configured template (`{channel}_{date}_{time}`).
@@ -138,18 +206,24 @@ pub fn build_recording_path(
     } else {
         template.trim()
     };
-    let stem = tpl
-        .replace("{channel}", &safe_ch)
-        .replace("{title}", &safe_title)
-        .replace("{date}", &date)
-        .replace("{time}", &time);
+    let stem = expand_template_single_pass(tpl, &safe_ch, &safe_title, &date, &time);
     let clean_stem = sanitize_filename(&stem);
     let clean_ext = match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
         "mp4" => "mp4",
         "mkv" => "mkv",
         _ => "ts",
     };
-    dir.join(format!("{clean_stem}.{clean_ext}"))
+    let candidate = dir.join(format!("{clean_stem}.{clean_ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 1..=999u32 {
+        let numbered = dir.join(format!("{clean_stem}_{n}.{clean_ext}"));
+        if !numbered.exists() {
+            return numbered;
+        }
+    }
+    candidate
 }
 
 // ───────────────────────── SQLite CRUD for schedules ─────────────────────────
@@ -251,20 +325,41 @@ fn jobs() -> &'static Mutex<HashMap<i64, ActiveJob>> {
     JOBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Gracefully stops an FFmpeg child by sending `q` on stdin so MP4/MKV containers
+/// finalize their `moov` atom, falling back to `kill()` after 3 seconds.
+fn stop_ffmpeg_child(mut child: Child) {
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"q\n");
+        let _ = stdin.flush();
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn stop_background_job(id: i64) {
-    if let Some(mut job) = jobs().lock().remove(&id) {
-        let _ = job.child.kill();
-        let _ = job.child.wait();
+    let job = jobs().lock().remove(&id);
+    if let Some(job) = job {
+        stop_ffmpeg_child(job.child);
         update_schedule_state(id, ScheduleStatus::Cancelled, Some(&job.output_path), None);
     }
 }
 
 /// Gracefully terminates all background scheduled FFmpeg recordings on app quit.
 pub fn shutdown_all_jobs() {
-    let mut map = jobs().lock();
-    for (id, mut job) in map.drain() {
-        let _ = job.child.kill();
-        let _ = job.child.wait();
+    let drained: Vec<(i64, ActiveJob)> = {
+        let mut map = jobs().lock();
+        map.drain().collect()
+    };
+    for (id, job) in drained {
+        stop_ffmpeg_child(job.child);
         update_schedule_state(id, ScheduleStatus::Done, Some(&job.output_path), None);
     }
 }
@@ -282,33 +377,76 @@ fn spawn_ffmpeg_record(
     duration_secs: i64,
 ) -> Result<Child> {
     let s = store::settings_snapshot();
-    let udpxy = (!s.udpxy_url.trim().is_empty()).then_some(s.udpxy_url.as_str());
-    let url = resolve_multicast_url(&stream.url, udpxy);
+    let raw_url = if stream.kind == StreamKind::AceStream || m3u::is_acestream_hash(&stream.url) {
+        let base = if s.acestream_url.trim().is_empty() {
+            "http://127.0.0.1:6878"
+        } else {
+            s.acestream_url.trim()
+        };
+        let sess = acestream::build_session(base, &stream.url)
+            .context("invalid AceStream content ID for recording")?;
+        sess.stream_url
+    } else {
+        let udpxy = (!s.udpxy_url.trim().is_empty()).then_some(s.udpxy_url.as_str());
+        resolve_multicast_url(&stream.url, udpxy)
+    };
+
+    let url = m3u::validate_stream_url(&raw_url)?;
+    let is_http = url::Url::parse(&url)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
 
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.arg("-hide_banner").arg("-loglevel").arg("error");
+    cmd.arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-protocol_whitelist")
+        .arg("file,http,https,tcp,tls,crypto,rtsp,rtmp,udp,rtp");
 
-    if url.starts_with("http://") || url.starts_with("https://") {
+    if is_http {
         let ua = stream
             .options
             .headers
             .user_agent
             .as_deref()
-            .unwrap_or(crate::http::BROWSER_UA);
-        cmd.arg("-user_agent").arg(ua);
+            .and_then(m3u::sanitize_header_value)
+            .unwrap_or_else(|| crate::http::BROWSER_UA.to_string());
+        cmd.arg("-user_agent").arg(&ua);
 
         let mut hdrs = String::new();
-        if let Some(r) = &stream.options.headers.referrer {
+        if let Some(r) = stream
+            .options
+            .headers
+            .referrer
+            .as_deref()
+            .and_then(m3u::sanitize_header_value)
+        {
             hdrs.push_str(&format!("Referer: {r}\r\n"));
         }
-        if let Some(o) = &stream.options.headers.origin {
+        if let Some(o) = stream
+            .options
+            .headers
+            .origin
+            .as_deref()
+            .and_then(m3u::sanitize_header_value)
+        {
             hdrs.push_str(&format!("Origin: {o}\r\n"));
         }
-        if let Some(c) = &stream.options.headers.cookie {
+        if let Some(c) = stream
+            .options
+            .headers
+            .cookie
+            .as_deref()
+            .and_then(m3u::sanitize_header_value)
+        {
             hdrs.push_str(&format!("Cookie: {c}\r\n"));
         }
         for (k, v) in &stream.options.headers.extra {
-            hdrs.push_str(&format!("{k}: {v}\r\n"));
+            if m3u::is_valid_header_name(k)
+                && let Some(clean_v) = m3u::sanitize_header_value(v)
+            {
+                hdrs.push_str(&format!("{}: {clean_v}\r\n", k.trim()));
+            }
         }
         if !hdrs.is_empty() {
             cmd.arg("-headers").arg(hdrs);
@@ -323,15 +461,34 @@ fn spawn_ffmpeg_record(
                 "5",
             ]);
         }
+        // Honor configured HTTP(S) proxy so FFmpeg never leaks real IP when proxy is enabled.
+        if let Some(proxy_str) = store::proxy_setting()
+            && stream.kind != StreamKind::AceStream
+        {
+            if store::mpv_http_proxy(&proxy_str) {
+                cmd.arg("-http_proxy").arg(&proxy_str);
+            } else {
+                cmd.env("http_proxy", &proxy_str)
+                    .env("https_proxy", &proxy_str);
+            }
+        }
     }
+
+    let safe_out = if out_path.is_relative() {
+        std::env::current_dir()
+            .map(|d| d.join(out_path))
+            .unwrap_or_else(|_| PathBuf::from(".").join(out_path))
+    } else {
+        out_path.to_path_buf()
+    };
 
     cmd.arg("-i").arg(&url);
     if duration_secs > 0 {
         cmd.arg("-t").arg(duration_secs.to_string());
     }
-    cmd.args(["-c", "copy", "-y"]);
-    cmd.arg(out_path);
-    cmd.stdin(Stdio::null())
+    cmd.args(["-c", "copy", "-n"]);
+    cmd.arg(&safe_out);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_window(&mut cmd);
@@ -346,25 +503,57 @@ pub fn tick_scheduler() -> Vec<String> {
     let now = Utc::now().timestamp();
     let mut notices = Vec::new();
 
-    // 1. Check running jobs for exit or end time
+    // 1. Check running jobs for exit or end time without holding `jobs()` across blocking waits
+    let mut expired_jobs: Vec<(i64, ActiveJob)> = Vec::new();
+    let mut exited_jobs: Vec<(i64, ActiveJob, Option<i32>)> = Vec::new();
     {
         let mut map = jobs().lock();
         let ids: Vec<i64> = map.keys().copied().collect();
         for id in ids {
-            let mut finished = false;
+            let mut action = 0u8; // 1 = expired, 2 = exited
+            let mut exit_code = None;
             if let Some(job) = map.get_mut(&id) {
                 if now >= job.stop_ts {
-                    let _ = job.child.kill();
-                    let _ = job.child.wait();
-                    finished = true;
-                } else if let Ok(Some(_)) = job.child.try_wait() {
-                    finished = true;
+                    action = 1;
+                } else if let Ok(Some(status)) = job.child.try_wait() {
+                    action = 2;
+                    exit_code = if status.success() {
+                        Some(0)
+                    } else {
+                        Some(status.code().unwrap_or(-1))
+                    };
                 }
             }
-            if finished && let Some(job) = map.remove(&id) {
-                update_schedule_state(id, ScheduleStatus::Done, Some(&job.output_path), None);
-                notices.push(format!("Saved recording: {}", job.output_path));
+            if action == 1
+                && let Some(job) = map.remove(&id)
+            {
+                expired_jobs.push((id, job));
+            } else if action == 2
+                && let Some(job) = map.remove(&id)
+            {
+                exited_jobs.push((id, job, exit_code));
             }
+        }
+    }
+
+    for (id, job) in expired_jobs {
+        stop_ffmpeg_child(job.child);
+        update_schedule_state(id, ScheduleStatus::Done, Some(&job.output_path), None);
+        notices.push(format!("Saved recording: {}", job.output_path));
+    }
+    for (id, job, code) in exited_jobs {
+        if code == Some(0) {
+            update_schedule_state(id, ScheduleStatus::Done, Some(&job.output_path), None);
+            notices.push(format!("Saved recording: {}", job.output_path));
+        } else {
+            let err = format!("FFmpeg exited with code {}", code.unwrap_or(-1));
+            update_schedule_state(
+                id,
+                ScheduleStatus::Failed,
+                Some(&job.output_path),
+                Some(&err),
+            );
+            notices.push(format!("Recording failed: {err}"));
         }
     }
 
@@ -476,6 +665,18 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, id);
         assert_eq!(list[0].status_enum(), ScheduleStatus::Pending);
+    }
+
+    #[test]
+    fn sanitizes_windows_reserved_names_and_avoids_template_reexpansion() {
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("-leading-dash"), "_-leading-dash");
+
+        let dir = PathBuf::from("recordings");
+        let p = build_recording_path(&dir, "{channel}_{title}", "{date}", Some("{time}"), "ts");
+        let name = p.file_name().unwrap().to_string_lossy();
+        assert_eq!(name, "{date}_{time}.ts");
     }
 }
 

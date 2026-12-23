@@ -7,6 +7,7 @@ use super::merge::SourceMode;
 use super::store as iptv_store;
 use crate::store;
 use anyhow::{Context, Result, bail};
+use std::io::Read;
 use std::path::Path;
 
 /// Maximum playlist size accepted from a remote URL or local file (32 MiB).
@@ -43,6 +44,28 @@ pub fn import_local_file(path: &Path, name: Option<&str>, mode: SourceMode) -> R
     import_local_file_filtered(path, name, mode, ImportQualityFilter::All, None)
 }
 
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("cannot read playlist file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot stat playlist file {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("not a regular file: {}", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "playlist file exceeds maximum allowed size ({} MB)",
+            max_bytes / (1024 * 1024)
+        );
+    }
+    Ok(bytes)
+}
+
 /// Imports a local playlist file, optionally probing streams and keeping only entries that match `quality`.
 pub fn import_local_file_filtered(
     path: &Path,
@@ -51,19 +74,7 @@ pub fn import_local_file_filtered(
     quality: ImportQualityFilter,
     progress: Option<HealthScanHandle>,
 ) -> Result<LoadSummary> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("cannot read playlist file {}", path.display()))?;
-    if !meta.is_file() {
-        bail!("not a regular file: {}", path.display());
-    }
-    if meta.len() > MAX_PLAYLIST_BYTES {
-        bail!(
-            "playlist file exceeds maximum allowed size ({} MB)",
-            MAX_PLAYLIST_BYTES / (1024 * 1024)
-        );
-    }
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let bytes = read_bounded_file(path, MAX_PLAYLIST_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
     let mut parsed = parse(
         &text,
@@ -131,7 +142,7 @@ pub fn import_remote_url_filtered(
         bail!("only http:// and https:// playlist URLs are supported");
     }
     let bytes = crate::http::get_bytes_limited(trimmed, &[], MAX_PLAYLIST_BYTES)
-        .with_context(|| format!("failed to fetch playlist {trimmed}"))?;
+        .with_context(|| format!("failed to fetch playlist {}", crate::http::redact_url(trimmed)))?;
     let text = String::from_utf8_lossy(&bytes);
     let mut parsed = parse(
         &text,
@@ -184,11 +195,13 @@ pub fn import_remote_url_filtered(
     )
 }
 
+type ProbedHealthList = Vec<(String, health::HealthStatus, u32)>;
+
 fn apply_quality_filter(
     parsed: &mut ParsedPlaylist,
     quality: ImportQualityFilter,
     progress: Option<HealthScanHandle>,
-) -> Result<(usize, Vec<(String, health::HealthStatus, u32)>)> {
+) -> Result<(usize, ProbedHealthList)> {
     if quality == ImportQualityFilter::All || parsed.entries.is_empty() {
         return Ok((0, Vec::new()));
     }
@@ -219,7 +232,47 @@ pub fn refresh_source(source: &iptv_store::SourceRecord) -> Result<LoadSummary> 
             .as_deref()
             .filter(|p| Path::new(p).is_file())
             .unwrap_or(&source.location);
-        import_local_file(Path::new(local_path), Some(&source.name), source.mode)
+        let p = Path::new(local_path);
+        match read_bounded_file(p, MAX_PLAYLIST_BYTES) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let parsed = parse(
+                    &text,
+                    ParseConfig {
+                        is_remote: false,
+                        allow_multicast: true,
+                    },
+                );
+                // Ensure a managed copy exists without creating a duplicate source row
+                let playlists_dir = store::playlists_store_dir();
+                let already_managed = std::fs::canonicalize(p)
+                    .ok()
+                    .zip(std::fs::canonicalize(&playlists_dir).ok())
+                    .is_some_and(|(cp, cd)| cp.starts_with(&cd));
+                let stored = if already_managed {
+                    Some(local_path.to_string())
+                } else {
+                    store::save_managed_file(
+                        &playlists_dir,
+                        &source.location,
+                        &source.name,
+                        playlist_ext(local_path),
+                        &bytes,
+                    )
+                    .ok()
+                    .map(|mp| mp.to_string_lossy().into_owned())
+                };
+                persist_into_existing_source(
+                    source.id,
+                    &source.name,
+                    stored.as_deref(),
+                    parsed,
+                    0,
+                    Vec::new(),
+                )
+            }
+            Err(e) => Err(e),
+        }
     } else {
         match import_remote_url(&source.location, Some(&source.name), source.mode) {
             Ok(summary) => Ok(summary),
@@ -229,7 +282,7 @@ pub fn refresh_source(source: &iptv_store::SourceRecord) -> Result<LoadSummary> 
                     .stored_path
                     .as_deref()
                     .filter(|p| Path::new(p).is_file())
-                    && let Ok(bytes) = std::fs::read(cached)
+                    && let Ok(bytes) = read_bounded_file(Path::new(cached), MAX_PLAYLIST_BYTES)
                 {
                     let text = String::from_utf8_lossy(&bytes);
                     let parsed = parse(
@@ -239,12 +292,10 @@ pub fn refresh_source(source: &iptv_store::SourceRecord) -> Result<LoadSummary> 
                             allow_multicast: true,
                         },
                     );
-                    let _ = persist_parsed(
+                    let _ = persist_into_existing_source(
+                        source.id,
                         &source.name,
-                        &source.location,
                         Some(cached),
-                        false,
-                        source.mode,
                         parsed,
                         0,
                         Vec::new(),
@@ -255,9 +306,40 @@ pub fn refresh_source(source: &iptv_store::SourceRecord) -> Result<LoadSummary> 
         }
     };
     if let Err(e) = &res {
-        let _ = iptv_store::set_source_error(source.id, &e.to_string());
+        let _ = iptv_store::set_source_error(source.id, &crate::http::redact_url(&e.to_string()));
     }
     res
+}
+
+fn persist_into_existing_source(
+    source_id: i64,
+    name: &str,
+    stored_path: Option<&str>,
+    parsed: ParsedPlaylist,
+    filtered_out: usize,
+    probed_health: Vec<(String, health::HealthStatus, u32)>,
+) -> Result<LoadSummary> {
+    if let Some(sp) = stored_path {
+        let _ = iptv_store::set_source_stored_path(source_id, sp);
+    }
+    let parsed_entries = parsed.entries.len();
+    let skipped_entries = parsed.skipped_entries;
+    let epg_url = parsed.epg_urls.first().map(String::as_str);
+    let total_channels = iptv_store::save_source_entries(source_id, &parsed.entries, epg_url)?;
+    if !probed_health.is_empty() {
+        let _ = iptv_store::sync_probed_import_health(&probed_health);
+    }
+    if epg_url.is_some() {
+        let _ = crate::iptv::epg::sync_epg_urls_from_playlists();
+    }
+    Ok(LoadSummary {
+        source_id,
+        source_name: name.to_string(),
+        parsed_entries,
+        skipped_entries,
+        filtered_out,
+        total_channels,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

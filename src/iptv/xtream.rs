@@ -77,6 +77,28 @@ fn val_to_string(v: &serde_json::Value) -> String {
     }
 }
 
+fn is_valid_stream_id(sid: &str) -> bool {
+    !sid.is_empty() && sid.len() <= 20 && sid.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn sanitize_container_ext(raw: Option<&str>) -> &str {
+    raw.map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .unwrap_or("mp4")
+}
+
+fn sanitize_icon_url(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || crate::iptv::m3u::contains_control_chars(s) {
+        return None;
+    }
+    url::Url::parse(s)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .map(|_| s.to_string())
+}
 fn val_to_u32(v: Option<&serde_json::Value>) -> Option<u32> {
     let v = v?;
     match v {
@@ -145,7 +167,7 @@ pub fn map_xtream_entries(
     let mut live_count = 0usize;
     for item in live_items {
         let sid = val_to_string(&item.stream_id);
-        if sid.is_empty() || item.name.trim().is_empty() {
+        if !is_valid_stream_id(&sid) || item.name.trim().is_empty() {
             continue;
         }
         let group = item
@@ -155,12 +177,7 @@ pub fn map_xtream_entries(
             .and_then(|cid| live_cats.get(&cid).cloned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Live TV".into());
-        let logo = item
-            .stream_icon
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-            .map(str::to_string);
+        let logo = sanitize_icon_url(item.stream_icon.as_deref());
         let tvg_id = item
             .epg_channel_id
             .as_deref()
@@ -198,15 +215,10 @@ pub fn map_xtream_entries(
         let vod_items: Vec<VodStreamItem> = serde_json::from_str(vs_raw).unwrap_or_default();
         for item in vod_items {
             let sid = val_to_string(&item.stream_id);
-            if sid.is_empty() || item.name.trim().is_empty() {
+            if !is_valid_stream_id(&sid) || item.name.trim().is_empty() {
                 continue;
             }
-            let ext = item
-                .container_extension
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("mp4");
+            let ext = sanitize_container_ext(item.container_extension.as_deref());
             let group = item
                 .category_id
                 .as_ref()
@@ -215,12 +227,7 @@ pub fn map_xtream_entries(
                 .filter(|s| !s.is_empty())
                 .map(|g| format!("VOD · {g}"))
                 .unwrap_or_else(|| "VOD".into());
-            let logo = item
-                .stream_icon
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-                .map(str::to_string);
+            let logo = sanitize_icon_url(item.stream_icon.as_deref());
             let url = format!("{base}/movie/{u}/{p}/{sid}.{ext}");
             entries.push(ParsedEntry {
                 name: item.name.trim().to_string(),
@@ -443,5 +450,30 @@ mod tests {
         assert!(entries[0].catchup_source.as_deref().unwrap().contains("/timeshift/alice/secret/"));
         assert_eq!(entries[1].group, "VOD · Action");
         assert_eq!(entries[1].url, "http://iptv.example:8080/movie/alice/secret/5005.mkv");
+    }
+
+    #[test]
+    fn rejects_malicious_xtream_stream_ids_extensions_and_icons() {
+        let live_streams = r#"[
+            {"name":"Inject","stream_id":"../admin?x=1","stream_icon":"file:///etc/passwd"},
+            {"name":"Valid","stream_id":"42","stream_icon":"javascript:alert(1)"}
+        ]"#;
+        let vod_streams = r#"[
+            {"name":"Movie","stream_id":"77","container_extension":"mp4?evil=1"}
+        ]"#;
+        let (entries, live, vod) = map_xtream_entries(
+            "http://iptv.example:8080",
+            "u",
+            "p",
+            "[]",
+            live_streams,
+            Some("[]"),
+            Some(vod_streams),
+        );
+        assert_eq!(live, 1);
+        assert_eq!(vod, 1);
+        assert_eq!(entries[0].name, "Valid");
+        assert_eq!(entries[0].logo, None);
+        assert!(entries[1].url.ends_with("/77.mp4"));
     }
 }

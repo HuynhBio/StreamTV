@@ -226,10 +226,10 @@ pub(crate) fn main_window_minimized(minimized: bool, cx: &mut App) {
 fn open_pip(cx: &mut App, take_focus: bool) {
     cx.set_global(AutoOpened(false));
     let active = player(cx);
-    if let Some(h) = handle(cx) {
-        if !take_focus || h.update(cx, |_, window, _| window.activate_window()).is_ok() {
-            return;
-        }
+    if let Some(h) = handle(cx)
+        && (!take_focus || h.update(cx, |_, window, _| window.activate_window()).is_ok())
+    {
+        return;
     }
     let on_top = store::settings_snapshot().pip_always_on_top;
     let (bounds, display_id) = bottom_right_bounds(cx);
