@@ -1,0 +1,1095 @@
+//! StreamTV Settings page (Appearance, Player, Shortcuts, Network, Data & Portable).
+use crate::i18n::{AppLanguage, t, tf};
+use crate::player::{aspect, controller as player_ctrl, mpv};
+use crate::shortcuts::{self, Action, Category, KeyBind};
+use crate::store::{self, Settings};
+use crate::ui::widgets::*;
+use crate::ui::*;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Appearance,
+    Player,
+    Shortcuts,
+    Network,
+    Data,
+}
+
+const SECTIONS: &[(Section, &str, &str)] = &[
+    (Section::Appearance, "Appearance", "palette"),
+    (Section::Player, "Player", "circle-play"),
+    (Section::Shortcuts, "Shortcuts", "keyboard"),
+    (Section::Network, "Network", "wifi"),
+    (Section::Data, "Data & Portable", "hard-drive"),
+];
+
+pub struct SettingsPage {
+    section: Section,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    recording: Option<Action>,
+    proxy_input: Entity<InputState>,
+    timeout_input: Entity<InputState>,
+    external_input: Entity<InputState>,
+    ffmpeg_input: Entity<InputState>,
+    detected_players: Vec<crate::external::DetectedPlayer>,
+    ffmpeg_found: Option<bool>,
+    _subs: Vec<Subscription>,
+}
+
+impl SettingsPage {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let s = store::settings_snapshot();
+
+        let make_input = |val: String, ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut i = InputState::new(window, cx).placeholder(t(ph));
+                i.set_value(val, window, cx);
+                i
+            })
+        };
+
+        let proxy_input = make_input(
+            s.proxy.clone(),
+            "HTTP or SOCKS5 proxy (e.g. socks5://127.0.0.1:1080 or http://host:port)",
+            window,
+            cx,
+        );
+        let timeout_input = make_input(
+            s.stream_timeout_secs.to_string(),
+            "8",
+            window,
+            cx,
+        );
+        let external_input = make_input(
+            s.external_player.clone(),
+            "Automatic",
+            window,
+            cx,
+        );
+        let ffmpeg_input = make_input(
+            s.ffmpeg_path.clone(),
+            "ffmpeg (from PATH)",
+            window,
+            cx,
+        );
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &proxy_input,
+            window,
+            |_, st, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let v = st.read(cx).value().trim().to_string();
+                    store::update_settings(|s| s.proxy = v);
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Saved"));
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &timeout_input,
+            window,
+            |_, st, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let v = st.read(cx).value().trim().parse::<u32>().unwrap_or(8);
+                    store::update_settings(|s| s.stream_timeout_secs = v);
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Saved"));
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &external_input,
+            window,
+            |_, st, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let v = st.read(cx).value().trim().to_string();
+                    store::update_settings(|s| s.external_player = v);
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Saved"));
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &ffmpeg_input,
+            window,
+            |this: &mut Self, st, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let v = st.read(cx).value().trim().to_string();
+                    store::update_settings(|s| s.ffmpeg_path = v);
+                    this.check_tools(cx);
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Saved"));
+                    }
+                }
+            },
+        ));
+
+        let mut page = Self {
+            section: Section::Appearance,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            recording: None,
+            proxy_input,
+            timeout_input,
+            external_input,
+            ffmpeg_input,
+            detected_players: Vec::new(),
+            ffmpeg_found: None,
+            _subs: subs,
+        };
+        page.check_tools(cx);
+        page
+    }
+
+    fn check_tools(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let ff = blocking(|| crate::external::ffmpeg_path().is_some()).await;
+            let players = blocking(crate::external::detect_players).await;
+            let _ = this.update(cx, |page, cx| {
+                page.ffmpeg_found = Some(ff);
+                page.detected_players = players;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.recording else {
+            return;
+        };
+        cx.stop_propagation();
+        if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.recording = None;
+            cx.notify();
+            return;
+        }
+        let Some(bind) = KeyBind::from_event(ev) else {
+            return;
+        };
+        let canonical = bind.to_canonical();
+        let mut conflict = None;
+        store::update_settings(|s| {
+            conflict = shortcuts::set_binding(&mut s.shortcuts, action, &canonical);
+        });
+        self.recording = None;
+        if let Some(other) = conflict {
+            toast(cx, tf!("Reassigned from {0}", t(other.label())));
+        }
+        cx.notify();
+    }
+
+    fn render_appearance(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
+        let themes = [
+            ("dark", "Dark"),
+            ("light", "Light"),
+            ("system", "System"),
+        ];
+        let mut col = div().flex().flex_col().gap_5();
+
+        // Theme selector
+        col = col.child(setting_row(
+            t("Theme"),
+            None,
+            div().flex().gap_2().children(themes.into_iter().map(|(val, lbl)| {
+                let active = s.theme == val;
+                choice_btn(
+                    SharedString::from(format!("theme-{val}")),
+                    t(lbl),
+                    active,
+                    cx,
+                    move |window, cx| {
+                        store::update_settings(|s| s.theme = val.into());
+                        apply_theme(Some(window), cx);
+                        cx.refresh_windows();
+                    },
+                )
+            })),
+            cx,
+        ));
+
+        // Accent color swatches
+        col = col.child(setting_row(
+            t("Accent color"),
+            None,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .children(app_icon::ACCENTS.into_iter().map(|hex| {
+                    let active = app_icon::icon_accent(s.accent) == hex;
+                    div()
+                        .id(SharedString::from(format!("accent-{hex:06x}")))
+                        .size_7()
+                        .rounded_full()
+                        .bg(rgb(hex))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(active, |d| d.border_2().border_color(p.text))
+                        .when(active, |d| d.child(icon("check").size_3().text_color(white())))
+                        .on_click(move |_, window, cx| {
+                            store::update_settings(|s| s.accent = hex);
+                            apply_theme(Some(window), cx);
+                            app_icon::apply(cx);
+                            cx.refresh_windows();
+                        })
+                })),
+            cx,
+        ));
+
+        // Language
+        col = col.child(setting_row(
+            t("Language"),
+            None,
+            div()
+                .flex()
+                .gap_2()
+                .children(AppLanguage::OPTIONS.iter().copied().map(|(lang, label)| {
+                    let active = s.app_language == lang;
+                    choice_btn(
+                        SharedString::from(format!("lang-{}", lang.code())),
+                        label,
+                        active,
+                        cx,
+                        move |_, cx| {
+                            store::update_settings(|s| s.app_language = lang);
+                            crate::i18n::apply_component_locale();
+                            cx.refresh_windows();
+                        },
+                    )
+                })),
+            cx,
+        ));
+
+        // UI scale
+        let pct = (s.ui_scale * 100.0).round() as i32;
+        col = col.child(setting_row(
+            t("Interface scale"),
+            None,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(small_btn("scale-down", "-", cx, |window, cx| {
+                    store::update_settings(|s| s.ui_scale = store::ui_scale_step(s.ui_scale, -1));
+                    apply_theme(Some(window), cx);
+                    cx.refresh_windows();
+                }))
+                .child(
+                    div()
+                        .w(px(52.))
+                        .text_center()
+                        .text_sm()
+                        .text_color(p.text)
+                        .child(format!("{pct}%")),
+                )
+                .child(small_btn("scale-up", "+", cx, |window, cx| {
+                    store::update_settings(|s| s.ui_scale = store::ui_scale_step(s.ui_scale, 1));
+                    apply_theme(Some(window), cx);
+                    cx.refresh_windows();
+                }))
+                .child(small_btn("scale-reset", t("Reset"), cx, |window, cx| {
+                    store::update_settings(|s| s.ui_scale = store::UI_SCALE_DEFAULT);
+                    apply_theme(Some(window), cx);
+                    cx.refresh_windows();
+                })),
+            cx,
+        ));
+
+        // Animations
+        col = col.child(setting_row(
+            t("Animations"),
+            None,
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(motion::OPTIONS.iter().copied().map(|(val, lbl)| {
+                    let active = s.animations == val;
+                    choice_btn(
+                        SharedString::from(format!("anim-{val}")),
+                        t(lbl),
+                        active,
+                        cx,
+                        move |_, cx| {
+                            store::update_settings(|s| s.animations = val.into());
+                            cx.refresh_windows();
+                        },
+                    )
+                })),
+            cx,
+        ));
+
+        // Windows minimize to tray
+        #[cfg(windows)]
+        {
+            col = col.child(toggle_row(
+                "minimize-tray",
+                t("Minimize to system tray"),
+                Some(t(
+                    "Keep StreamTV running in the Windows notification area when minimized",
+                )),
+                s.minimize_to_tray,
+                cx,
+                |on, _, cx| {
+                    store::update_settings(|s| s.minimize_to_tray = on);
+                    cx.refresh_windows();
+                },
+            ));
+        }
+
+        col
+    }
+
+    fn render_player(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
+        let mut col = div().flex().flex_col().gap_5();
+
+        col = col.child(toggle_row(
+            "hwdec",
+            t("Hardware decoding"),
+            Some(t("Use GPU video decoding when available")),
+            s.hwdec,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.hwdec = on);
+                player_ctrl::player(cx).update(cx, |pl, _| pl.apply_settings());
+                cx.refresh_windows();
+            },
+        ));
+
+        col = col.child(toggle_row(
+            "deinterlace",
+            t("Deinterlace"),
+            Some(t("Smooth interlaced 1080i / 576i TV broadcasts")),
+            s.deinterlace,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.deinterlace = on);
+                player_ctrl::player(cx).update(cx, |pl, _| pl.apply_settings());
+                cx.refresh_windows();
+            },
+        ));
+
+        col = col.child(setting_row(
+            t("Aspect ratio"),
+            None,
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(aspect::MODES.iter().copied().map(|(val, lbl)| {
+                    let active = s.aspect_mode == val;
+                    choice_btn(
+                        SharedString::from(format!("aspect-{val}")),
+                        t(lbl),
+                        active,
+                        cx,
+                        move |_, cx| {
+                            store::update_settings(|s| s.aspect_mode = val.into());
+                            cx.refresh_windows();
+                        },
+                    )
+                })),
+            cx,
+        ));
+
+        col = col.child(setting_row(
+            t("Audio equalizer"),
+            None,
+            div().flex().flex_wrap().gap_2().children(
+                player_ctrl::EQ_PRESETS.iter().copied().map(|(val, lbl, _)| {
+                    let active = s.eq_preset == val;
+                    choice_btn(
+                        SharedString::from(format!("eq-{val}")),
+                        t(lbl),
+                        active,
+                        cx,
+                        move |_, cx| {
+                            store::update_settings(|s| s.eq_preset = val.into());
+                            player_ctrl::player(cx).update(cx, |pl, _| pl.apply_settings());
+                            cx.refresh_windows();
+                        },
+                    )
+                }),
+            ),
+            cx,
+        ));
+
+        col = col.child(toggle_row(
+            "dblclick-fs",
+            t("Double-click for fullscreen"),
+            None,
+            s.double_click_fullscreen,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.double_click_fullscreen = on);
+                cx.refresh_windows();
+            },
+        ));
+
+        col = col.child(toggle_row(
+            "wheel-vol",
+            t("Mouse wheel adjusts volume"),
+            None,
+            s.video_wheel_volume,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.video_wheel_volume = on);
+                cx.refresh_windows();
+            },
+        ));
+
+        // External player
+        let detected = self.detected_players.clone();
+        let ext_input = self.external_input.clone();
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_xl()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(t("External player").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text2)
+                        .child(
+                            t("Open streams with an installed media player such as VLC or mpv")
+                                .to_string(),
+                        ),
+                )
+                .child(div().w_full().max_w(px(460.)).child(Input::new(&ext_input)))
+                .when(!detected.is_empty(), |d| {
+                    let ext_for_auto = ext_input.clone();
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .mt_1()
+                            .child(choice_btn(
+                                "ext-auto",
+                                t("Automatic"),
+                                s.external_player.is_empty(),
+                                cx,
+                                move |window, cx| {
+                                    store::update_settings(|s| s.external_player.clear());
+                                    ext_for_auto.update(cx, |i, cx| i.set_value("", window, cx));
+                                    cx.refresh_windows();
+                                },
+                            ))
+                            .children(detected.into_iter().map(|dp| {
+                                let active = s.external_player == dp.command;
+                                let cmd = dp.command.clone();
+                                let ext_i = ext_input.clone();
+                                choice_btn(
+                                    SharedString::from(format!("ext-{}", dp.name)),
+                                    dp.name,
+                                    active,
+                                    cx,
+                                    move |window, cx| {
+                                        let c = cmd.clone();
+                                        store::update_settings(|s| s.external_player = c.clone());
+                                        ext_i.update(cx, |i, cx| i.set_value(c, window, cx));
+                                        cx.refresh_windows();
+                                    },
+                                )
+                            })),
+                    )
+                }),
+        );
+
+        // FFmpeg status & custom path
+        let ff_badge = match self.ffmpeg_found {
+            Some(true) => (t("Installed"), rgb(0x4ade80)),
+            Some(false) => (t("Not found"), rgb(0xfbbf24)),
+            None => ("…", rgb(0x9ca3af)),
+        };
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_xl()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(t("FFmpeg").to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ff_badge.1)
+                                .child(ff_badge.0.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text2)
+                        .child(t("Used for recording and remuxing IPTV streams").to_string()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .child(Input::new(&self.ffmpeg_input)),
+                ),
+        );
+
+        col
+    }
+
+    fn render_shortcuts(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
+        let mut col = div().flex().flex_col().gap_5();
+
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.text2)
+                        .child(format!("{} IPTV actions", shortcuts::ALL.len())),
+                )
+                .child(small_btn("reset-all-keys", t("Reset all"), cx, |_, cx| {
+                    store::update_settings(|s| shortcuts::reset_all(&mut s.shortcuts));
+                    cx.refresh_windows();
+                })),
+        );
+
+        for &cat in Category::ALL {
+            let mut group = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_xl()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .mb_1()
+                        .child(t(cat.title()).to_string()),
+                );
+
+            for &action in shortcuts::ALL.iter().filter(|a| a.category() == cat) {
+                let is_rec = self.recording == Some(action);
+                let disp = shortcuts::display_for(&s.shortcuts, action);
+                let custom = shortcuts::is_custom(&s.shortcuts, action);
+                let btn_text = if is_rec {
+                    t("Press a key…").to_string()
+                } else if disp.is_empty() {
+                    t("Unassigned").to_string()
+                } else {
+                    disp
+                };
+
+                group = group.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(p.text)
+                                .child(t(action.label()).to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("kb-{}", action.id())))
+                                        .px_3()
+                                        .py_1()
+                                        .min_w(px(96.))
+                                        .text_center()
+                                        .rounded_md()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .when(is_rec, |d| d.bg(p.accent).text_color(white()))
+                                        .when(!is_rec, |d| {
+                                            d.bg(p.chip)
+                                                .text_color(p.text)
+                                                .hover(move |st| st.bg(p.hover))
+                                        })
+                                        .child(btn_text)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.recording = Some(action);
+                                            window.focus(&this.focus, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(custom, |d| {
+                                    d.child(small_btn(
+                                        SharedString::from(format!("kb-rst-{}", action.id())),
+                                        t("Reset"),
+                                        cx,
+                                        move |_, cx| {
+                                            store::update_settings(|s| {
+                                                shortcuts::reset_binding(&mut s.shortcuts, action);
+                                            });
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                }),
+                        ),
+                );
+            }
+
+            col = col.child(group);
+        }
+
+        col
+    }
+
+    fn render_network(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
+        let mut col = div().flex().flex_col().gap_5();
+
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_xl()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(t("Proxy").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text2)
+                        .child(
+                            t("HTTP or SOCKS5 proxy (e.g. socks5://127.0.0.1:1080 or http://host:port)")
+                                .to_string(),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .child(Input::new(&self.proxy_input)),
+                ),
+        );
+
+        col = col.child(toggle_row(
+            "ipv4-only",
+            t("Prefer IPv4 only"),
+            Some(t("Avoid IPv6 routing issues on some ISPs")),
+            s.ipv4_only,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.ipv4_only = on);
+                cx.refresh_windows();
+            },
+        ));
+
+        col = col.child(toggle_row(
+            "auto-reconnect",
+            t("Auto-reconnect on network drop"),
+            None,
+            s.auto_reconnect,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.auto_reconnect = on);
+                cx.refresh_windows();
+            },
+        ));
+
+        col = col.child(setting_row(
+            t("Stream timeout (seconds)"),
+            None,
+            div().w(px(120.)).child(Input::new(&self.timeout_input)),
+            cx,
+        ));
+
+        // Linux display server selector
+        let display_opts = [("auto", "Auto"), ("wayland", "Wayland"), ("x11", "X11")];
+        col = col.child(setting_row(
+            t("Display server (Linux)"),
+            None,
+            div()
+                .flex()
+                .gap_2()
+                .children(display_opts.into_iter().map(|(val, lbl)| {
+                    let active = s.display_server == val;
+                    choice_btn(
+                        SharedString::from(format!("ds-{val}")),
+                        t(lbl),
+                        active,
+                        cx,
+                        move |_, cx| {
+                            store::update_settings(|s| s.display_server = val.into());
+                            cx.refresh_windows();
+                        },
+                    )
+                })),
+            cx,
+        ));
+
+        col
+    }
+
+    fn render_data(&self, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
+        let dir = store::data_dir();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let dir_open = dir.clone();
+        let portable = store::is_portable();
+        let mpv_ready = mpv::available();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(t("Data directory").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text2)
+                                    .truncate()
+                                    .child(dir_str),
+                            ),
+                    )
+                    .child(
+                        pill("open-data-dir", Some("folder-open"), "Open folder", cx).on_click(
+                            move |_, _, _| {
+                                let _ = open::that_detached(&dir_open);
+                            },
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(t("Portable mode").to_string()),
+                    )
+                    .child(div().text_xs().text_color(p.text2).child(
+                        t(if portable {
+                            "Active (streamtv.portable found beside executable)"
+                        } else {
+                            "Inactive (create an empty streamtv.portable file beside the executable to enable)"
+                        })
+                        .to_string(),
+                    )),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(t("libmpv engine").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if mpv_ready {
+                                rgb(0x4ade80)
+                            } else {
+                                rgb(0xf87171)
+                            })
+                            .child(
+                                t(if mpv_ready { "Ready" } else { "Unavailable" }).to_string(),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Render for SettingsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let s = store::settings_snapshot();
+
+        let nav = div()
+            .w(px(220.))
+            .flex_none()
+            .h_full()
+            .border_r_1()
+            .border_color(p.border)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(SECTIONS.iter().copied().map(|(sec, title, ic)| {
+                let active = self.section == sec;
+                div()
+                    .id(SharedString::from(format!("sec-{title}")))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .when(active, |d| d.bg(p.hover).text_color(p.text))
+                    .when(!active, |d| {
+                        d.text_color(p.text2)
+                            .hover(move |st| st.bg(p.surface).text_color(p.text))
+                    })
+                    .child(icon(ic).size_4().text_color(if active { p.accent } else { p.text2 }))
+                    .child(t(title).to_string())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = sec;
+                        this.recording = None;
+                        cx.notify();
+                    }))
+            }));
+
+        let heading = SECTIONS
+            .iter()
+            .find(|(sec, _, _)| *sec == self.section)
+            .map(|(_, title, _)| t(title))
+            .unwrap_or("");
+
+        let body = match self.section {
+            Section::Appearance => self.render_appearance(&s, cx),
+            Section::Player => self.render_player(&s, cx),
+            Section::Shortcuts => self.render_shortcuts(&s, cx),
+            Section::Network => self.render_network(&s, cx),
+            Section::Data => self.render_data(cx),
+        };
+
+        div()
+            .id("settings-page")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .size_full()
+            .flex()
+            .bg(p.bg)
+            .child(nav)
+            .child(
+                div().flex_1().h_full().min_w_0().child(
+                    page_scroll("settings-scroll", &self.scroll)
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(760.))
+                                .p_6()
+                                .flex()
+                                .flex_col()
+                                .gap_5()
+                                .child(section_title(heading.to_string(), cx))
+                                .child(body),
+                        ),
+                ),
+            )
+    }
+}
+
+fn setting_row(
+    title: &str,
+    subtitle: Option<&str>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let p = pal(cx);
+    div()
+        .p_4()
+        .rounded_xl()
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(title.to_string()),
+                )
+                .when_some(subtitle, |d, sub| {
+                    d.child(div().text_xs().text_color(p.text2).child(sub.to_string()))
+                }),
+        )
+        .child(control)
+}
+
+fn toggle_row(
+    id: &'static str,
+    title: &str,
+    subtitle: Option<&str>,
+    on: bool,
+    cx: &App,
+    on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> Div {
+    let p = pal(cx);
+    let sw = div()
+        .id(id)
+        .relative()
+        .w(px(40.))
+        .h(px(22.))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(if on { p.accent } else { p.hover })
+        .child(motion::switch_knob(id, on))
+        .on_click(move |_, window, cx| on_toggle(!on, window, cx));
+    setting_row(title, subtitle, sw, cx)
+}
+
+fn choice_btn(
+    id: impl Into<ElementId>,
+    label: &str,
+    active: bool,
+    cx: &App,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let p = pal(cx);
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .when(active, |d| d.bg(p.accent).text_color(white()))
+        .when(!active, |d| {
+            d.bg(p.chip)
+                .text_color(p.text)
+                .hover(move |st| st.bg(p.hover))
+        })
+        .child(label.to_string())
+        .on_click(move |_, window, cx| on_click(window, cx))
+}
+
+fn small_btn(
+    id: impl Into<ElementId>,
+    label: &str,
+    cx: &App,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let p = pal(cx);
+    div()
+        .id(id.into())
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(p.chip)
+        .hover(move |st| st.bg(p.hover))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.text)
+        .cursor_pointer()
+        .child(label.to_string())
+        .on_click(move |_, window, cx| on_click(window, cx))
+}
+

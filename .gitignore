@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+
+# libmpv and vulkan binaries are too large for git; build.rs auto-fetches/copies them
+/third_party/mpv/
+/third_party/vulkan/
+
+*.pdb
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.vs/
+
+# installers and packages
+/dist/
+

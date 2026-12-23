@@ -1,0 +1,477 @@
+//! Persistent storage: atomic `settings.json` + self-healing SQLite (`streamtv.db`) + Portable mode.
+use crate::i18n::AppLanguage;
+use anyhow::Result;
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+/// Interface scale (1.0 = 100%): smallest, largest, step and default.
+pub const UI_SCALE_MIN: f32 = 0.5;
+pub const UI_SCALE_MAX: f32 = 1.5;
+pub const UI_SCALE_STEP: f32 = 0.05;
+pub const UI_SCALE_DEFAULT: f32 = 1.0;
+
+/// Snaps `cur` to the `UI_SCALE_STEP` grid, moves `steps`, and clamps to `[UI_SCALE_MIN, UI_SCALE_MAX]`.
+pub fn ui_scale_step(cur: f32, steps: i32) -> f32 {
+    let step_percent = (UI_SCALE_STEP * 100.0).round() as i32;
+    let percent = (cur * 100.0).round() as i32;
+    let grid = ((percent as f32 / step_percent as f32).round() as i32) * step_percent;
+    let lo = (UI_SCALE_MIN * 100.0).round() as i32;
+    let hi = (UI_SCALE_MAX * 100.0).round() as i32;
+    (grid + steps * step_percent).clamp(lo, hi) as f32 / 100.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    // Appearance
+    pub theme: String,
+    pub app_language: AppLanguage,
+    pub accent: u32,
+    pub ui_scale: f32,
+    /// UI animation preset: "standard" | "fluid" | "minimal" | "off"
+    pub animations: String,
+    pub minimize_to_tray: bool,
+    pub always_scrollbars: bool,
+    pub smooth_scrolling: bool,
+    pub middle_click_scroll: bool,
+    /// Sidebar placement in the IPTV layout: "left" | "right"
+    pub sidebar_side: String,
+
+    // Player
+    pub volume: f64,
+    pub hwdec: bool,
+    pub deinterlace: bool,
+    pub aspect_mode: String,
+    pub eq_preset: String,
+    pub double_click_fullscreen: bool,
+    pub video_wheel_volume: bool,
+    pub pip_always_on_top: bool,
+    pub controls_hide_ms: u64,
+    pub external_player: String,
+    pub ffmpeg_path: String,
+    pub recording_dir: String,
+
+    // Network & Platform
+    pub proxy: String,
+    pub ipv4_only: bool,
+    pub stream_timeout_secs: u32,
+    pub auto_reconnect: bool,
+    /// Linux display server preference: "auto" | "wayland" | "x11"
+    pub display_server: String,
+
+    // Shortcuts: action id -> canonical binding ("" = unassigned)
+    pub shortcuts: HashMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            app_language: AppLanguage::default(),
+            accent: 0x3EA6FF,
+            ui_scale: UI_SCALE_DEFAULT,
+            animations: "standard".into(),
+            minimize_to_tray: false,
+            always_scrollbars: false,
+            smooth_scrolling: true,
+            middle_click_scroll: true,
+            sidebar_side: "left".into(),
+            volume: 80.0,
+            hwdec: true,
+            deinterlace: true,
+            aspect_mode: "original".into(),
+            eq_preset: "flat".into(),
+            double_click_fullscreen: true,
+            video_wheel_volume: true,
+            pip_always_on_top: true,
+            controls_hide_ms: 2500,
+            external_player: String::new(),
+            ffmpeg_path: String::new(),
+            recording_dir: String::new(),
+            proxy: String::new(),
+            ipv4_only: false,
+            stream_timeout_secs: 8,
+            auto_reconnect: true,
+            display_server: "auto".into(),
+            shortcuts: HashMap::new(),
+        }
+    }
+}
+
+fn settings_lock() -> &'static RwLock<Arc<Settings>> {
+    static S: OnceLock<RwLock<Arc<Settings>>> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut s = load_settings();
+        normalize_settings(&mut s);
+        RwLock::new(Arc::new(s))
+    })
+}
+
+fn settings_file() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+/// Settings live in `settings.json` (written atomically) and are mirrored into SQLite.
+fn load_settings() -> Settings {
+    let from_file = std::fs::read_to_string(settings_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .filter(|v| v.is_object());
+    let raw = from_file.or_else(|| {
+        load_setting_json::<serde_json::Value>("settings").map(|v| match v {
+            serde_json::Value::String(t) => {
+                serde_json::from_str(&t).unwrap_or(serde_json::Value::Null)
+            }
+            v => v,
+        })
+    });
+    let Some(raw) = raw else {
+        return Settings::default();
+    };
+    let s = settings_from_value(raw);
+    if !settings_file().exists() {
+        let _ = write_settings_file(&s);
+    }
+    s
+}
+
+/// Builds settings from stored JSON, keeping every field that parses cleanly.
+pub(crate) fn settings_from_value(raw: serde_json::Value) -> Settings {
+    if let Ok(s) = serde_json::from_value::<Settings>(raw.clone()) {
+        return s;
+    }
+    let serde_json::Value::Object(stored) = raw else {
+        return Settings::default();
+    };
+    let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(Settings::default())
+    else {
+        return Settings::default();
+    };
+    for (k, v) in stored {
+        if !merged.contains_key(&k) {
+            continue;
+        }
+        let prev = merged.insert(k.clone(), v);
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(merged.clone())).is_err() {
+            if let Some(p) = prev {
+                merged.insert(k, p);
+            }
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default()
+}
+
+fn write_settings_file(s: &Settings) -> Result<()> {
+    let path = settings_file();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn normalize_settings(s: &mut Settings) {
+    if s.ui_scale == 0.0 {
+        s.ui_scale = UI_SCALE_DEFAULT;
+    }
+    s.ui_scale = s.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+    s.volume = s.volume.clamp(0.0, 150.0);
+    s.stream_timeout_secs = s.stream_timeout_secs.clamp(3, 60);
+}
+
+pub fn settings_snapshot() -> Arc<Settings> {
+    settings_lock().read().clone()
+}
+
+pub fn update_settings(f: impl FnOnce(&mut Settings)) {
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _w = WRITE.lock();
+    let mut s = (*settings_snapshot()).clone();
+    f(&mut s);
+    normalize_settings(&mut s);
+    let _ = write_settings_file(&s);
+    let _ = save_setting_json("settings", &s);
+    *settings_lock().write() = Arc::new(s);
+}
+
+/// Whether libmpv can use this proxy directly (libmpv natively supports HTTP proxies).
+pub fn mpv_http_proxy(p: &str) -> bool {
+    let p = p.trim().to_ascii_lowercase();
+    p.starts_with("http://") || p.starts_with("https://")
+}
+
+pub fn proxy_setting() -> Option<String> {
+    let p = settings_snapshot().proxy.clone();
+    (!p.trim().is_empty()).then_some(p)
+}
+
+#[cfg(unix)]
+fn make_private(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ =
+                    std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_private(_dir: &std::path::Path) {}
+
+/// The executable's directory when `streamtv.portable` sits beside it.
+pub fn portable_root_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join("streamtv.portable")
+        .is_file()
+        .then(|| dir.to_path_buf())
+}
+
+pub fn is_portable() -> bool {
+    portable_root_dir().is_some()
+}
+
+pub fn data_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(d) = std::env::var_os("STREAMTV_DATA_DIR").filter(|d| !d.is_empty()) {
+            let d = PathBuf::from(d);
+            let _ = std::fs::create_dir_all(&d);
+            make_private(&d);
+            return d;
+        }
+        #[cfg(test)]
+        {
+            let d = std::env::temp_dir().join(format!("streamtv-test-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&d);
+            d
+        }
+        #[cfg(not(test))]
+        {
+            system_data_dir()
+        }
+    })
+    .clone()
+}
+
+#[cfg(not(test))]
+fn system_data_dir() -> PathBuf {
+    if let Some(root) = portable_root_dir() {
+        let d = root.join("config");
+        let _ = std::fs::create_dir_all(&d);
+        return d;
+    }
+    let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+    let d = base.join("StreamTV");
+    let _ = std::fs::create_dir_all(&d);
+    make_private(&d);
+    if !d.join("streamtv.db").exists() {
+        let _ = std::fs::remove_file(d.join("streamtv.db-wal"));
+        let _ = std::fs::remove_file(d.join("streamtv.db-shm"));
+    }
+    d
+}
+
+const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
+fn open_checked(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).expect("open db");
+    if !check_says_damaged(conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))) {
+        return conn;
+    }
+    eprintln!("streamtv: the database failed its check, rebuilding it");
+    let fresh = path.with_extension("db.rebuild");
+    let _ = std::fs::remove_file(&fresh);
+    if let Err(e) = rebuild_into(&conn, &fresh) {
+        eprintln!("streamtv: couldn't rebuild the database: {e}");
+        let _ = std::fs::remove_file(&fresh);
+        return conn;
+    }
+    drop(conn);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let damaged = path.with_extension(format!("db.damaged-{stamp}"));
+    let side = |base: &std::path::Path, ext: &str| PathBuf::from(format!("{}{ext}", base.display()));
+    let reopen = |why: &str| {
+        eprintln!("streamtv: {why}; keeping the database as it is");
+        Connection::open(path).expect("open db")
+    };
+    if std::fs::rename(path, &damaged).is_err() {
+        let _ = std::fs::remove_file(&fresh);
+        return reopen("couldn't move the damaged database aside");
+    }
+    for ext in ["-wal", "-shm"] {
+        let from = side(path, ext);
+        if from.exists() && std::fs::rename(&from, side(&damaged, ext)).is_err() {
+            for back in ["-wal", "-shm"] {
+                let _ = std::fs::rename(side(&damaged, back), side(path, back));
+            }
+            let _ = std::fs::rename(&damaged, path);
+            let _ = std::fs::remove_file(&fresh);
+            return reopen("couldn't move the damaged database's journal aside");
+        }
+    }
+    if std::fs::rename(&fresh, path).is_err() {
+        for ext in ["-wal", "-shm"] {
+            let _ = std::fs::rename(side(&damaged, ext), side(path, ext));
+        }
+        let _ = std::fs::rename(&damaged, path);
+        let _ = std::fs::remove_file(&fresh);
+        return reopen("couldn't put the rebuilt database in place");
+    }
+    Connection::open(path).expect("open db")
+}
+
+fn check_says_damaged(result: rusqlite::Result<String>) -> bool {
+    match result {
+        Ok(r) => r != "ok",
+        Err(rusqlite::Error::SqliteFailure(e, _)) => matches!(
+            e.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ),
+        Err(_) => false,
+    }
+}
+
+fn rebuild_into(old: &Connection, fresh: &std::path::Path) -> Result<()> {
+    let new = Connection::open(fresh)?;
+    new.execute_batch(TABLES)?;
+    let tables: Vec<String> = {
+        let mut st = new.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        st.query_map([], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    new.execute_batch("BEGIN")?;
+    for t in tables {
+        let Ok(st) = old.prepare(&format!("SELECT * FROM \"{t}\" LIMIT 0")) else {
+            continue;
+        };
+        let n = st.column_count();
+        let cols: Vec<String> = st.column_names().map(|c| format!("\"{c}\"")).collect();
+        drop(st);
+        let marks = vec!["?"; n].join(",");
+        let insert = format!(
+            "INSERT OR IGNORE INTO \"{t}\"({}) VALUES ({marks})",
+            cols.join(",")
+        );
+        let select = format!(
+            "SELECT rowid, * FROM \"{t}\" NOT INDEXED WHERE rowid > ?1 ORDER BY rowid"
+        );
+        let mut after = i64::MIN;
+        let mut skip = 1i64;
+        let mut tries = 0;
+        while tries < 64 {
+            let Ok(mut st) = old.prepare(&select) else {
+                break;
+            };
+            let Ok(mut rows) = st.query([after]) else {
+                break;
+            };
+            let mut progressed = false;
+            let finished = loop {
+                match rows.next() {
+                    Ok(Some(r)) => {
+                        let Ok(id) = r.get::<_, i64>(0) else {
+                            continue;
+                        };
+                        after = id;
+                        progressed = true;
+                        let vals: Vec<rusqlite::types::Value> = (1..=n)
+                            .map(|i| r.get(i).unwrap_or(rusqlite::types::Value::Null))
+                            .collect();
+                        let _ = new.execute(&insert, rusqlite::params_from_iter(vals));
+                    }
+                    Ok(None) => break true,
+                    Err(_) => break false,
+                }
+            };
+            if finished {
+                break;
+            }
+            skip = if progressed { 1 } else { skip.saturating_mul(4) };
+            after = after.saturating_add(skip);
+            tries += 1;
+        }
+    }
+    new.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+pub(crate) fn db() -> &'static Mutex<Connection> {
+    static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let conn = open_checked(&data_dir().join("streamtv.db"));
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"
+        ))
+        .expect("init db");
+        Mutex::new(conn)
+    })
+}
+
+pub fn init() {
+    let _ = db();
+    let _ = settings_snapshot();
+}
+
+fn load_setting_json<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
+    let conn = db().lock();
+    let v: Option<String> = conn
+        .query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    v.and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn save_setting_json<T: Serialize>(key: &str, v: &T) -> Result<()> {
+    db().lock().execute(
+        "INSERT INTO kv(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, serde_json::to_string(v)?],
+    )?;
+    Ok(())
+}
+
+pub fn kv_get(key: &str) -> Option<String> {
+    load_setting_json(key)
+}
+
+pub fn kv_set(key: &str, v: &str) {
+    let _ = save_setting_json(key, &v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_value_preserves_valid_fields_when_one_field_is_corrupt() {
+        let raw = serde_json::json!({
+            "theme": "light",
+            "volume": "not-a-number",
+            "hwdec": false
+        });
+        let s = settings_from_value(raw);
+        assert_eq!(s.theme, "light");
+        assert!(!s.hwdec);
+        assert_eq!(s.volume, Settings::default().volume);
+    }
+
+    #[test]
+    fn ui_scale_steps_and_clamps() {
+        assert!((ui_scale_step(1.0, 1) - 1.05).abs() < 1e-4);
+        assert!((ui_scale_step(1.0, -1) - 0.95).abs() < 1e-4);
+        assert!((ui_scale_step(0.5, -5) - UI_SCALE_MIN).abs() < 1e-4);
+        assert!((ui_scale_step(1.5, 5) - UI_SCALE_MAX).abs() < 1e-4);
+    }
+}
+
