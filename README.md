@@ -218,5 +218,5 @@ src/
 
 ## Giấy phép
 
-Phát hành theo giấy phép **MIT**. Xem thêm chi tiết lộ trình phát triển tại [IPTV_ROADMAP.md](IPTV_ROADMAP.md).
+Phát hành theo giấy phép **MIT**.
 
