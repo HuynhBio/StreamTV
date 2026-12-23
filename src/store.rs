@@ -281,6 +281,10 @@ fn system_data_dir() -> PathBuf {
 
 const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 
+fn all_tables_sql() -> String {
+    format!("{TABLES}\n{}", crate::iptv::store::IPTV_TABLES)
+}
+
 fn open_checked(path: &std::path::Path) -> Connection {
     let conn = Connection::open(path).expect("open db");
     if !check_says_damaged(conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))) {
@@ -341,7 +345,7 @@ fn check_says_damaged(result: rusqlite::Result<String>) -> bool {
 
 fn rebuild_into(old: &Connection, fresh: &std::path::Path) -> Result<()> {
     let new = Connection::open(fresh)?;
-    new.execute_batch(TABLES)?;
+    new.execute_batch(&all_tables_sql())?;
     let tables: Vec<String> = {
         let mut st = new.prepare(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -411,7 +415,8 @@ pub(crate) fn db() -> &'static Mutex<Connection> {
     DB.get_or_init(|| {
         let conn = open_checked(&data_dir().join("streamtv.db"));
         conn.execute_batch(&format!(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;\n{}",
+            all_tables_sql()
         ))
         .expect("init db");
         Mutex::new(conn)

@@ -7,7 +7,7 @@ use gpui_kit::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StreamHeaders {
     pub user_agent: Option<String>,
     pub referrer: Option<String>,
@@ -25,6 +25,8 @@ pub struct StreamTarget {
     pub url: String,
     pub logo: Option<String>,
     pub headers: StreamHeaders,
+    pub decryption_key: Option<String>,
+    pub network_caching_ms: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -372,6 +374,15 @@ impl Player {
             fields.push(format!("{k}: {v}"));
         }
         mpv.set("http-header-fields", &fields.join(","));
+        if let Some(key) = &target.decryption_key {
+            mpv.set("demuxer-lavf-o", &format!("decryption_key={key}"));
+        } else {
+            mpv.set("demuxer-lavf-o", "");
+        }
+        if let Some(ms) = target.network_caching_ms {
+            let secs = (ms as f64 / 1000.0).clamp(1.0, 30.0);
+            mpv.set_f64("demuxer-readahead-secs", secs);
+        }
 
         let s = store::settings_snapshot();
         if let Some(proxy) = store::proxy_setting()
@@ -384,7 +395,8 @@ impl Player {
         mpv.set("network-timeout", &s.stream_timeout_secs.to_string());
         mpv.set_flag("pause", false);
 
-        if let Err(e) = mpv.command(&["loadfile", &target.url, "replace"]) {
+        let play_url = crate::iptv::m3u::normalize_multicast_for_mpv(&target.url);
+        if let Err(e) = mpv.command(&["loadfile", &play_url, "replace"]) {
             self.loading = false;
             self.error = Some(e.to_string());
             toast(cx, tf!("Stream error: {0}", e));
@@ -400,7 +412,7 @@ impl Player {
             return;
         }
         let parsed = match url::Url::parse(&trimmed) {
-            Ok(u) if matches!(u.scheme(), "http" | "https" | "rtmp" | "rtsp" | "udp") => u,
+            Ok(u) if matches!(u.scheme(), "http" | "https" | "rtmp" | "rtsp" | "udp" | "rtp") => u,
             Ok(u) => {
                 let msg = format!("Unsupported stream scheme: {}", u.scheme());
                 self.error = Some(msg.clone());
@@ -432,6 +444,56 @@ impl Player {
                 url: trimmed,
                 logo: None,
                 headers: StreamHeaders::default(),
+                decryption_key: None,
+                network_caching_ms: None,
+            },
+            cx,
+        );
+    }
+
+    /// Plays a channel stored in SQLite, preferring its `LastPlay` mirror stream when available.
+    pub fn play_channel_record(
+        &mut self,
+        ch: &crate::iptv::store::ChannelRecord,
+        cx: &mut Context<Self>,
+    ) {
+        let streams = crate::iptv::store::channel_streams(ch.id);
+        if streams.is_empty() {
+            toast(cx, translate("No streams available for this channel"));
+            return;
+        }
+        let idx =
+            crate::iptv::store::preferred_stream_index(&streams, ch.last_stream_key.as_deref());
+        let st = &streams[idx];
+        if st.kind == crate::iptv::m3u::StreamKind::AceStream {
+            toast(
+                cx,
+                translate("AceStream channel detected (AceStream Engine bridge arrives in Phase 2)"),
+            );
+            return;
+        }
+        if st
+            .options
+            .drm_scheme
+            .is_some_and(crate::iptv::m3u::DrmScheme::is_unsupported_hardware_drm)
+        {
+            toast(
+                cx,
+                translate("This channel uses DRM (Widevine/PlayReady) which is not supported"),
+            );
+            return;
+        }
+        let _ = crate::iptv::store::record_last_play(&ch.channel_key, &st.stream_key);
+        self.play_target(
+            StreamTarget {
+                id: ch.channel_key.clone(),
+                title: ch.name.clone(),
+                group: ch.group_name.clone(),
+                url: st.url.clone(),
+                logo: ch.logo.clone(),
+                headers: st.options.headers.clone(),
+                decryption_key: st.options.decryption_key.clone(),
+                network_caching_ms: st.options.network_caching_ms,
             },
             cx,
         );

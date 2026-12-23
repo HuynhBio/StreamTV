@@ -86,26 +86,27 @@
 ### Giai đoạn 1 — Nền tảng dữ liệu, Parser M3U/M3U8/TXT & Gom đa nguồn (`TVSources`)
 > **Mục tiêu**: Đọc chuẩn mọi định dạng danh sách IPTV phổ biến (bao gồm định dạng của Viet-SimpleTV) và lưu trữ tối ưu trong SQLite.
 
-- [ ] **Xây dựng module `src/iptv/m3u.rs` — Parser M3U/M3U8/TXT toàn diện**:
-  - [ ] Parse header `#EXTM3U` kèm `url-tvg` / `x-tvg-url` (tự nhận link EPG đi kèm playlist).
-  - [ ] Parse `#EXTINF`: tên kênh, `tvg-id`, `tvg-name`, `tvg-logo`, `group-title`, `tvg-chno` (số kênh), `catchup` / `catchup-days` / `catchup-source`.
-  - [ ] Hỗ trợ đầy đủ 3 chuẩn truyền HTTP header & tùy chọn theo từng kênh:
+- [x] **Xây dựng module `src/iptv/m3u.rs` — Parser M3U/M3U8/TXT toàn diện**:
+  - [x] Parse header `#EXTM3U` kèm `url-tvg` / `x-tvg-url` (tự nhận link EPG đi kèm playlist) và bỏ qua an toàn các cờ mở rộng kiểu SimpleTV (`$BorpasFileFormat`, `$NestedGroupsSeparator`, dòng phân cách `#---...---#`).
+  - [x] Parse `#EXTINF`: tên kênh, `tvg-id`, `tvg-name`, `tvg-logo`, `group-title`, `tvg-chno` (số kênh), `catchup` / `catchup-days` / `catchup-source`, và thuộc tính VOD (`video-title`, `video-desc`).
+  - [x] Xử lý an toàn `tvg-logo` dạng đường dẫn tương đối (`../Channel/Logo/...`): không báo lỗi, fallback icon mặc định và ưu tiên lấy logo HTTP hợp lệ từ nguồn khác cùng kênh khi gộp `TVSources`.
+  - [x] Hỗ trợ đầy đủ 3 chuẩn truyền HTTP header & tùy chọn theo từng kênh:
     - Chuẩn VLC: `#EXTVLCOPT:http-user-agent=...`, `#EXTVLCOPT:http-referrer=...`, `#EXTVLCOPT:http-origin=...`
     - Chuẩn Kodi / URL pipe: `http://...m3u8|User-Agent=...&Referer=...&Origin=...&Cookie=...`
-    - Chuẩn SimpleTV / Viet-SimpleTV: `$OPT:http-referrer=...$OPT:http-user-agent=...$OPT:http-origin=...$OPT:network-caching=...`
-  - [ ] Nhận diện `#KODIPROP:...` để gắn cờ **DRM** (Widevine / PlayReady / ClearKey) và hiển thị cảnh báo rõ trên giao diện thay vì để người dùng tưởng ứng dụng lỗi.
-  - [ ] Hỗ trợ nạp cả tệp/URL có đuôi `.m3u`, `.m3u8` và `.txt`.
-- [ ] **Cơ chế gom đa nguồn dự phòng (`Mirror Aggregation` kiểu `TVSources`)**:
-  - [ ] Cho phép tùy chọn chế độ nguồn: **Gộp vào danh sách chung (tạo nguồn dự phòng cho kênh trùng tên/ID)** hoặc **Giữ thành nhóm riêng theo từng playlist** (tương tự `TVS` vs `STV` trong Viet-SimpleTV).
-  - [ ] Chuẩn hóa tên kênh (bỏ khoảng trắng thừa, hậu tố HD/FHD/SD tùy chọn) để gom chính xác nhiều link dự phòng cho cùng 1 kênh.
-- [ ] **Lưu trữ SQLite (`src/iptv/store.rs` / `src/store.rs`)**:
-  - [ ] Bảng `sources`: danh sách nguồn (URL hoặc tệp cục bộ, tên hiển thị, chế độ gộp/riêng, bật/tắt, chu kỳ tự làm mới, thời điểm cập nhật cuối, số kênh).
-  - [ ] Bảng `channels` & `channel_streams`: kênh, nhóm, số kênh, logo, danh sách link dự phòng theo thứ tự ưu tiên.
-  - [ ] Bảng `channel_state`: kênh yêu thích (có thứ tự ghim), nhóm ẩn, lịch sử kênh vừa xem, kênh mở gần nhất, và **nguồn phát thành công gần nhất (`LastPlay`)** của từng kênh (được bảo toàn sau mỗi lần làm mới playlist).
-- [ ] **Bảo mật & an toàn dữ liệu**:
-  - [ ] Chỉ cho phép giao thức luồng hợp lệ (`http://`, `https://`, `rtmp://`, `rtsp://`, `udp://` cho IPTV nội mạng LAN nếu người dùng bật); chặn `file://` từ playlist tải trên mạng.
-  - [ ] Giới hạn dung lượng tối đa khi tải playlist từ URL, chạy hoàn toàn trên background thread.
-- [ ] **Unit tests**: Kiểm thử parser M3U (tiếng Việt UTF-8, `#EXTVLCOPT`, `|Referer=...`, `$OPT:...`, `#KODIPROP` DRM, gộp mirror, bảo toàn `LastPlay` & yêu thích trong SQLite).
+    - Chuẩn SimpleTV / Viet-SimpleTV: `$OPT:http-referrer=...`, `$OPT:http-user-agent=...`, `$OPT:http-origin=...`, `$OPT:network-caching=...`, `$OPT:adaptive-use-avdemux` và `$OPT:avdemux-options={decryption_key=<hex>}` (DASH ClearKey/CENC).
+  - [x] Nhận diện `#KODIPROP:...` để gắn cờ **DRM** (Widevine / PlayReady / ClearKey) và nhận diện **AceStream ID** (chuỗi 40 ký tự hex) để gắn nhãn `AceStream` rõ ràng trên giao diện.
+  - [x] Hỗ trợ nạp cả tệp/URL có đuôi `.m3u`, `.m3u8` và `.txt`.
+- [x] **Cơ chế gom đa nguồn dự phòng (`Mirror Aggregation` kiểu `TVSources`)**:
+  - [x] Cho phép tùy chọn chế độ nguồn: **Gộp vào danh sách chung (tạo nguồn dự phòng cho kênh trùng tên/ID)** hoặc **Giữ thành nhóm riêng theo từng playlist** (tương tự `TVS` vs `STV` trong Viet-SimpleTV).
+  - [x] Chuẩn hóa tên kênh (bỏ khoảng trắng thừa, hậu tố HD/FHD/SD tùy chọn) để gom chính xác nhiều link dự phòng cho cùng 1 kênh.
+- [x] **Lưu trữ SQLite (`src/iptv/store.rs` / `src/store.rs`)**:
+  - [x] Bảng `sources`: danh sách nguồn (URL hoặc tệp cục bộ, tên hiển thị, chế độ gộp/riêng, bật/tắt, chu kỳ tự làm mới, thời điểm cập nhật cuối, số kênh).
+  - [x] Bảng `channels` & `channel_streams`: kênh, nhóm, số kênh, logo, danh sách link dự phòng theo thứ tự ưu tiên.
+  - [x] Bảng `channel_state`: kênh yêu thích (có thứ tự ghim), nhóm ẩn, lịch sử kênh vừa xem, kênh mở gần nhất, và **nguồn phát thành công gần nhất (`LastPlay`)** của từng kênh (được bảo toàn sau mỗi lần làm mới playlist).
+- [x] **Bảo mật & an toàn dữ liệu**:
+  - [x] Chỉ cho phép giao thức luồng hợp lệ (`http://`, `https://`, `rtmp://`, `rtsp://`, và `udp://` / `rtp://` cho IPTV multicast nội mạng ISP/LAN, kèm chuẩn hóa cú pháp `udp://@ip:port` và `rtp://@ip:port`); chặn `file://` từ playlist tải trên mạng.
+  - [x] Giới hạn dung lượng tối đa khi tải playlist từ URL, chạy hoàn toàn trên background thread.
+- [x] **Unit tests**: Kiểm thử parser M3U (tiếng Việt UTF-8, `#EXTVLCOPT`, `|Referer=...`, `$OPT:...` gồm `decryption_key`, `#KODIPROP` DRM, `udp://@` / `rtp://@`, VOD `video-title`/`video-desc`, logo tương đối `../`, AceStream 40-hex, gộp mirror, bảo toàn `LastPlay` & yêu thích trong SQLite).
 
 **Tiêu chí hoàn thành Giai đoạn 1**: Nạp được cả URL và tệp `.m3u`/`.m3u8`/`.txt`, parse chuẩn mọi header, gom được nhiều nguồn dự phòng và lưu ổn định trong SQLite.
 
@@ -116,7 +117,8 @@
 
 - [ ] **Tối ưu `Player` (`src/player/controller.rs`) cho IPTV**:
   - [ ] Hàm `play_channel(channel_id, stream_idx, cx)` nạp trực tiếp URL vào `libmpv`, hỗ trợ tăng tốc phần cứng (`hwdec`), bộ lọc khử răng cưa (`deinterlace` cho luồng truyền hình 1080i/576i!).
-  - [ ] Truyền `user-agent`, `referrer`, `http-header-fields` (Origin, Cookie, custom headers) và `demuxer-readahead-secs` / cache riêng cho từng kênh, đồng thời **reset sạch** trước mỗi lần chuyển kênh.
+  - [ ] Truyền `user-agent`, `referrer`, `http-header-fields` (Origin, Cookie, custom headers), `demuxer-lavf-o` (cho `decryption_key` của luồng DASH `.mpd`) và `demuxer-readahead-secs` / cache riêng cho từng kênh, đồng thời **reset sạch** trước mỗi lần chuyển kênh.
+  - [ ] Hỗ trợ chuẩn hóa phát multicast `udp://@` / `rtp://@` (kèm tùy chọn `udpxy` nếu dùng qua router) và tự chuyển tiếp kênh `AceStream` sang **AceStream Engine cục bộ** (`http://127.0.0.1:6878/ace/getstream?id=<hash>`, cấu hình được trong Cài đặt).
   - [ ] Tôn trọng cài đặt `proxy` (HTTP/SOCKS5) và `ipv4_only` của ứng dụng.
   - [ ] Cấu hình tự kết nối lại (`reconnect=1`, `reconnect_streamed=1`, `reconnect_delay_max=5`, `network-timeout`) để luồng không tự tắt khi mạng chập chờn ngắn.
 - [ ] **Cơ chế `LastPlay` + Tự chuyển nguồn dự phòng (Auto-failover)**:
@@ -199,7 +201,7 @@
 ## 4. Kế hoạch kiểm thử (Test Plan)
 
 - [ ] **Unit tests (`cargo test`)**:
-  - Parser M3U: `#EXTINF`, thuộc tính chứa dấu ngoặc kép/ký tự đặc biệt, tiếng Việt UTF-8, `#EXTVLCOPT`, `|User-Agent=...&Referer=...`, cú pháp SimpleTV `$OPT:...`, nhận diện `#KODIPROP` DRM, gộp mirror, chặn URL `file://`.
+  - Parser M3U: `#EXTINF`, thuộc tính chứa dấu ngoặc kép/ký tự đặc biệt, tiếng Việt UTF-8, `#EXTVLCOPT`, `|User-Agent=...&Referer=...`, cú pháp SimpleTV `$OPT:...` (gồm `avdemux-options={decryption_key=...}`), `udp://@` / `rtp://@`, VOD `video-title`/`video-desc`, logo tương đối `../`, nhận diện `#KODIPROP` DRM & AceStream 40-hex, gộp mirror, chặn URL `file://`.
   - Lưu trữ SQLite: thêm/sửa/xóa nguồn, bảo toàn kênh yêu thích và nguồn `LastPlay` sau khi làm mới playlist, khôi phục khi DB hỏng.
   - EPG XMLTV: parse mốc thời gian kèm múi giờ (`YYYYMMDDHHMMSS +0700`), tra cứu đúng chương trình Now/Next và tự dọn dữ liệu cũ.
   - Phím tắt & ngôn ngữ (EN/VI): kiểm tra không xung đột phím mặc định và khớp 100% khóa dịch giữa Tiếng Anh và Tiếng Việt.
@@ -217,7 +219,7 @@
 | 2026-12-22 | Khảo sát & Lập kế hoạch | Hoàn thành | Khảo sát kiến trúc và cơ chế lấy nguồn Viet-SimpleTV |
 | 2026-12-23 | Chuyển hướng ứng dụng độc lập | Hoàn thành | Cập nhật `IPTV_ROADMAP.md` sang mô hình ứng dụng IPTV riêng cho Windows & Linux dựa trên lõi Stream Tube |
 | 2026-12-23 | Giai đoạn 0 | Hoàn thành | Khởi tạo `streamtv` (Rust 2024 + GPUI + `libmpv` + SQLite), gỡ hoàn toàn mã YouTube & `rquickjs`, dựng `AppView` + `SettingsPage` + kiểm thử 29/29 unit tests, 0 lỗi/0 cảnh báo |
-| — | Giai đoạn 1 | Chưa bắt đầu | Parser M3U/M3U8/TXT + `$OPT:` + gộp mirror `TVSources` + SQLite |
+| 2026-12-23 | Giai đoạn 1 | Hoàn thành | Xây dựng `src/iptv/` (parser M3U/M3U8/TXT + `$OPT:` + `decryption_key` + `rtp://` + AceStream, gom nguồn `TVSources`, SQLite bảo toàn `LastPlay`/Yêu thích, loader nền + nhập file/URL trên UI); 37/37 unit tests đạt (gồm 8 tệp thật `IPTV_List`) |
 | — | Giai đoạn 2 | Chưa bắt đầu | Nhân phát `libmpv` cho IPTV, `LastPlay`, Auto-failover & track selector |
 | — | Giai đoạn 3 | Chưa bắt đầu | Giao diện Desktop kiểu Viet-SimpleTV, PiP, phím tắt số kênh & song ngữ EN/VI |
 | — | Giai đoạn 4 | Chưa bắt đầu | Lịch phát sóng EPG (XMLTV), kiểm tra kênh sống/chết & quản lý kênh |

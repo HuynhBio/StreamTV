@@ -6,6 +6,7 @@ mod external;
 mod http;
 mod i18n;
 mod idle_inhibit;
+mod iptv;
 #[cfg(windows)]
 mod media_controls;
 #[cfg(target_os = "linux")]

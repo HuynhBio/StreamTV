@@ -122,6 +122,20 @@
   "Voice": "Giọng nói",
   "Treble boost": "Tăng âm bổng",
   "Warm": "Ấm áp",
-  "Reassigned from {0}": "Đã chuyển phím từ {0}"
+  "Reassigned from {0}": "Đã chuyển phím từ {0}",
+  "Playlist or stream URL (http://, https://…)": "URL danh sách phát hoặc luồng (http://, https://…)",
+  "Search channels…": "Tìm kiếm kênh…",
+  "Import file": "Nhập tệp",
+  "Load URL": "Tải URL",
+  "Merge mirrors": "Gộp nguồn dự phòng",
+  "Separate group": "Giữ nhóm riêng",
+  "Import M3U / M3U8 / TXT playlist": "Chọn tệp danh sách M3U / M3U8 / TXT",
+  "Import local .m3u / .m3u8 / .txt files or load a playlist URL to populate channels.": "Nhập tệp .m3u / .m3u8 / .txt từ máy hoặc tải URL danh sách phát để nạp kênh.",
+  "Loaded {0} ({1} entries, {2} channels)": "Đã nạp {0} ({1} mục, tổng {2} kênh)",
+  "Imported {0} entries ({1} channels total)": "Đã nhập {0} mục (tổng {1} kênh)",
+  "Playlist import failed: {0}": "Nhập danh sách phát thất bại: {0}",
+  "No streams available for this channel": "Không có luồng phát khả dụng cho kênh này",
+  "AceStream channel detected (AceStream Engine bridge arrives in Phase 2)": "Đã nhận diện kênh AceStream (kết nối AceStream Engine sẽ có ở Giai đoạn 2)",
+  "This channel uses DRM (Widevine/PlayReady) which is not supported": "Kênh này sử dụng DRM (Widevine/PlayReady) không được hỗ trợ"
 }
 
