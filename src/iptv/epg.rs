@@ -182,13 +182,13 @@ pub fn parse_xmltv_bytes(bytes: &[u8], min_stop_ts: i64) -> Result<ParsedXmltv> 
 /// Streaming XMLTV parser using `quick-xml`.
 pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut parsed = ParsedXmltv::default();
     let mut cur_channel_id: Option<String> = None;
     let mut cur_channel_name: Option<String> = None;
     let mut cur_prog: Option<EpgProgramme> = None;
     let mut text_field: Option<TextField> = None;
+    let mut text_buf = String::new();
 
     #[derive(Clone, Copy)]
     enum TextField {
@@ -207,6 +207,7 @@ pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
                 }
                 b"display-name" if cur_channel_id.is_some() => {
                     text_field = Some(TextField::DisplayName);
+                    text_buf.clear();
                 }
                 b"programme" => {
                     let ch = attr_str(e, b"channel").unwrap_or_default();
@@ -229,81 +230,30 @@ pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
                         cur_prog = None;
                     }
                 }
-                b"title" if cur_prog.is_some() => text_field = Some(TextField::Title),
-                b"desc" if cur_prog.is_some() => text_field = Some(TextField::Desc),
-                b"category" if cur_prog.is_some() => text_field = Some(TextField::Category),
+                b"title" if cur_prog.is_some() => {
+                    text_field = Some(TextField::Title);
+                    text_buf.clear();
+                }
+                b"desc" if cur_prog.is_some() => {
+                    text_field = Some(TextField::Desc);
+                    text_buf.clear();
+                }
+                b"category" if cur_prog.is_some() => {
+                    text_field = Some(TextField::Category);
+                    text_buf.clear();
+                }
                 _ => {}
             },
-            Ok(Event::Text(ref e)) => {
-                if let Some(field) = text_field {
-                    let raw_txt = String::from_utf8_lossy(e.as_ref());
-                    let text = unescape_xml(&raw_txt);
-                    if !text.is_empty() {
-                        match field {
-                            TextField::DisplayName => {
-                                if cur_channel_name.is_none() {
-                                    cur_channel_name = Some(text);
-                                }
-                            }
-                            TextField::Title => {
-                                if let Some(p) = &mut cur_prog {
-                                    if p.title.is_empty() {
-                                        p.title = text;
-                                    }
-                                }
-                            }
-                            TextField::Desc => {
-                                if let Some(p) = &mut cur_prog {
-                                    if p.description.is_none() {
-                                        p.description = Some(text);
-                                    }
-                                }
-                            }
-                            TextField::Category => {
-                                if let Some(p) = &mut cur_prog {
-                                    if p.category.is_none() {
-                                        p.category = Some(text);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            Ok(Event::Text(ref e)) if text_field.is_some() => {
+                let raw_txt = String::from_utf8_lossy(e.as_ref());
+                text_buf.push_str(&unescape_xml(&raw_txt));
             }
-            Ok(Event::CData(ref e)) => {
-                if let Some(field) = text_field {
-                    let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
-                    if !text.is_empty() {
-                        match field {
-                            TextField::DisplayName => {
-                                if cur_channel_name.is_none() {
-                                    cur_channel_name = Some(text);
-                                }
-                            }
-                            TextField::Title => {
-                                if let Some(p) = &mut cur_prog
-                                    && p.title.is_empty()
-                                {
-                                    p.title = text;
-                                }
-                            }
-                            TextField::Desc => {
-                                if let Some(p) = &mut cur_prog
-                                    && p.description.is_none()
-                                {
-                                    p.description = Some(text);
-                                }
-                            }
-                            TextField::Category => {
-                                if let Some(p) = &mut cur_prog
-                                    && p.category.is_none()
-                                {
-                                    p.category = Some(text);
-                                }
-                            }
-                        }
-                    }
-                }
+            Ok(Event::CData(ref e)) if text_field.is_some() => {
+                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::GeneralRef(ref e)) if text_field.is_some() => {
+                let ent = String::from_utf8_lossy(e.as_ref());
+                push_xml_entity(&mut text_buf, &ent);
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
                 b"channel" => {
@@ -315,6 +265,7 @@ pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
                         });
                     }
                     text_field = None;
+                    text_buf.clear();
                 }
                 b"programme" => {
                     if let Some(prog) = cur_prog.take()
@@ -323,9 +274,43 @@ pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
                         parsed.programmes.push(prog);
                     }
                     text_field = None;
+                    text_buf.clear();
                 }
                 b"display-name" | b"title" | b"desc" | b"category" => {
-                    text_field = None;
+                    if let Some(field) = text_field.take() {
+                        let text = text_buf.trim().to_string();
+                        if !text.is_empty() {
+                            match field {
+                                TextField::DisplayName => {
+                                    if cur_channel_name.is_none() {
+                                        cur_channel_name = Some(text);
+                                    }
+                                }
+                                TextField::Title => {
+                                    if let Some(p) = &mut cur_prog
+                                        && p.title.is_empty()
+                                    {
+                                        p.title = text;
+                                    }
+                                }
+                                TextField::Desc => {
+                                    if let Some(p) = &mut cur_prog
+                                        && p.description.is_none()
+                                    {
+                                        p.description = Some(text);
+                                    }
+                                }
+                                TextField::Category => {
+                                    if let Some(p) = &mut cur_prog
+                                        && p.category.is_none()
+                                    {
+                                        p.category = Some(text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    text_buf.clear();
                 }
                 _ => {}
             },
@@ -335,6 +320,32 @@ pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
     }
 
     parsed
+}
+
+fn push_xml_entity(out: &mut String, ent: &str) {
+    match ent {
+        "amp" => out.push('&'),
+        "lt" => out.push('<'),
+        "gt" => out.push('>'),
+        "quot" => out.push('"'),
+        "apos" => out.push('\''),
+        "nbsp" => out.push(' '),
+        n if n.starts_with('#') => {
+            let parsed = if let Some(hex) = n.strip_prefix("#x").or_else(|| n.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                n[1..].parse::<u32>().ok()
+            };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                out.push(ch);
+            }
+        }
+        other => {
+            out.push('&');
+            out.push_str(other);
+            out.push(';');
+        }
+    }
 }
 
 fn attr_str(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {

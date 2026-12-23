@@ -164,17 +164,17 @@
 ### Giai đoạn 4 — Lịch phát sóng EPG (XMLTV) & Quản lý kênh chuyên sâu
 > **Mục tiêu**: Nâng tầm trải nghiệm truyền hình đầy đủ lịch phát sóng và quản lý danh sách kênh lớn dễ dàng.
 
-- [ ] **Hệ thống EPG chuẩn XMLTV (`.xml` và `.xml.gz`)**:
-  - [ ] Tự nhận URL EPG từ thuộc tính `url-tvg` / `x-tvg-url` trong playlist M3U và cho phép thêm/quản lý nhiều nguồn EPG thủ công.
-  - [ ] Giải nén gzip + parse XML ở background thread (thêm crate nhẹ như `flate2` + `quick-xml`), lưu chỉ mục chương trình vào SQLite theo `tvg-id` và chuẩn hóa tên kênh (`tvg-name`).
-  - [ ] Tự động dọn lịch cũ quá hạn, hỗ trợ chỉnh lệch múi giờ toàn cục hoặc theo từng nguồn EPG (± giờ).
-  - [ ] Giao diện EPG:
-    - Hiển thị tên chương trình **Đang phát (Now)** + thanh tiến độ ngay trên danh sách kênh và OSD.
-    - Bảng **Lịch phát sóng (EPG Guide)** xem đầy đủ các khung giờ trong ngày + mô tả chương trình + tìm kiếm chương trình.
-- [ ] **Kiểm tra kênh sống/chết (Stream Health Check)**:
-  - [ ] Công cụ quét nhanh theo nhóm hoặc toàn bộ nguồn (HTTP HEAD/GET timeout ngắn chạy song song có giới hạn luồng), hiển thị trạng thái xanh/vàng/đỏ và tùy chọn **Ẩn kênh lỗi**.
-- [ ] **Cá nhân hóa danh sách kênh**:
-  - [ ] Ẩn/hiện nhóm kênh không quan tâm, đổi tên kênh/số kênh cục bộ, tạo nhiều danh sách Yêu thích (ví dụ: *Thời sự*, *Thể thao*, *Phim*) và sắp xếp thứ tự thủ công.
+- [x] **Hệ thống EPG chuẩn XMLTV (`.xml` và `.xml.gz`)**:
+  - [x] Tự nhận URL EPG từ thuộc tính `url-tvg` / `x-tvg-url` trong playlist M3U và cho phép thêm/quản lý nhiều nguồn EPG thủ công.
+  - [x] Giải nén gzip + parse XML ở background thread (thêm crate nhẹ `flate2` + `quick-xml`), lưu chỉ mục chương trình vào SQLite theo `tvg-id` và chuẩn hóa tên kênh (`tvg-name`).
+  - [x] Tự động dọn lịch cũ quá hạn (24 giờ), hỗ trợ chỉnh lệch múi giờ toàn cục hoặc theo từng nguồn EPG (±12 giờ).
+  - [x] Giao diện EPG:
+    - Hiển thị tên chương trình **Đang phát (Now)** + thanh tiến độ ngay trên danh sách kênh (`TvSidebar`) và OSD (`PlayerView` kèm **Now / Next**).
+    - Bảng **Lịch phát sóng (EPG Guide)** (`src/ui/pages/epg.rs`, phím tắt `E`) xem đầy đủ các khung giờ trong ngày + mô tả chương trình + tìm kiếm chương trình không dấu toàn bộ nguồn.
+- [x] **Kiểm tra kênh sống/chết (Stream Health Check)**:
+  - [x] Công cụ quét nhanh theo nhóm hoặc toàn bộ nguồn (`src/iptv/health.rs`: HTTP HEAD + fallback GET Range 0-0 timeout 3.5 giây chạy song song giới hạn 8 luồng, có thể hủy giữa chừng), hiển thị chấm trạng thái xanh/vàng/đỏ và tùy chọn **Ẩn kênh lỗi**.
+- [x] **Cá nhân hóa danh sách kênh**:
+  - [x] Ẩn/hiện nhóm kênh không quan tâm (`hidden_groups`), đổi tên kênh/số kênh cục bộ (bảo toàn qua các lần làm mới playlist), tạo nhiều danh sách Yêu thích (ví dụ: *Thời sự*, *Thể thao*, *Phim*) và sắp xếp thứ tự thủ công (`↑` / `↓`).
 
 ---
 
@@ -200,10 +200,10 @@
 
 ## 4. Kế hoạch kiểm thử (Test Plan)
 
-- [ ] **Unit tests (`cargo test`)**:
+- [x] **Unit tests (`cargo test`)**:
   - Parser M3U: `#EXTINF`, thuộc tính chứa dấu ngoặc kép/ký tự đặc biệt, tiếng Việt UTF-8, `#EXTVLCOPT`, `|User-Agent=...&Referer=...`, cú pháp SimpleTV `$OPT:...` (gồm `avdemux-options={decryption_key=...}`), `udp://@` / `rtp://@`, VOD `video-title`/`video-desc`, logo tương đối `../`, nhận diện `#KODIPROP` DRM & AceStream 40-hex, gộp mirror, chặn URL `file://`.
-  - Lưu trữ SQLite: thêm/sửa/xóa nguồn, bảo toàn kênh yêu thích và nguồn `LastPlay` sau khi làm mới playlist, khôi phục khi DB hỏng.
-  - EPG XMLTV: parse mốc thời gian kèm múi giờ (`YYYYMMDDHHMMSS +0700`), tra cứu đúng chương trình Now/Next và tự dọn dữ liệu cũ.
+  - Lưu trữ SQLite: thêm/sửa/xóa nguồn, bảo toàn kênh yêu thích, tên/số kênh tùy chỉnh và nguồn `LastPlay` sau khi làm mới playlist, nhóm ẩn, danh sách yêu thích tùy chỉnh + sắp xếp thủ công, lọc kênh chết, khôi phục khi DB hỏng.
+  - EPG XMLTV: giải nén `.xml.gz`, parse mốc thời gian kèm múi giờ (`YYYYMMDDHHMMSS +0700`), tra cứu đúng chương trình Now/Next (cả theo `tvg-id` lẫn tên kênh & lệch múi giờ) và tự dọn dữ liệu cũ.
   - Phím tắt & ngôn ngữ (EN/VI): kiểm tra không xung đột phím mặc định và khớp 100% khóa dịch giữa Tiếng Anh và Tiếng Việt.
 - [ ] **Kiểm thử thực tế trên cả Windows & Linux (Wayland + X11)**:
   - Nạp danh sách lớn (> 2.000 kênh) → kiểm tra tốc độ parse, độ mượt khi cuộn, tìm kiếm không dấu và mức tiêu thụ RAM.
@@ -222,5 +222,5 @@
 | 2026-12-23 | Giai đoạn 1 | Hoàn thành | Xây dựng `src/iptv/` (parser M3U/M3U8/TXT + `$OPT:` + `decryption_key` + `rtp://` + AceStream, gom nguồn `TVSources`, SQLite bảo toàn `LastPlay`/Yêu thích, loader nền + nhập file/URL trên UI); 37/37 unit tests đạt (gồm 8 tệp thật `IPTV_List`) |
 | 2026-12-23 | Giai đoạn 2 | Hoàn thành | Nâng cấp nhân phát `libmpv`: Auto-failover + watchdog timeout + lưu `LastPlay` sau khi lên hình, đổi nguồn dự phòng `1/2/3`, đọc `track-list` (`vid`/`aid`/`sid`), cầu nối `SOCKS5` + `UDPxy` + `AceStream Engine` cục bộ; 41/41 unit tests đạt, 0 lỗi/0 cảnh báo |
 | 2026-12-23 | Giai đoạn 3 | Hoàn thành | Xây dựng giao diện Desktop kiểu Viet-SimpleTV: sidebar ảo hóa `uniform_list` (trái/phải, logo kênh, lọc Tất cả/Yêu thích/Gần đây/Nhóm), M3U Manager đầy đủ (`sources.rs`), bấm số `0–9` chọn kênh + `Backspace` kênh vừa xem, chế độ gọn (`T`), luôn trên cùng (`P`), OSD kênh & song ngữ EN/VI; 41/41 tests đạt, 0 lỗi/0 cảnh báo |
-| — | Giai đoạn 4 | Chưa bắt đầu | Lịch phát sóng EPG (XMLTV), kiểm tra kênh sống/chết & quản lý kênh |
+| 2026-12-23 | Giai đoạn 4 | Hoàn thành | Xây dựng hệ thống EPG XMLTV (`.xml`/`.xml.gz` qua `flate2` + `quick-xml`), tra cứu Now/Next trên OSD & thanh kênh, trang EPG Guide + tìm chương trình, Stream Health Check song song 8 luồng + ẩn kênh lỗi, ẩn/hiện nhóm kênh, đổi tên/số kênh cục bộ & nhiều danh sách Yêu thích có sắp xếp thủ công; 45/45 tests đạt, 0 lỗi/0 cảnh báo |
 | — | Giai đoạn 5 | Chưa bắt đầu | Ghi hình / Hẹn giờ, Timeshift / Catch-up, Xtream Codes & Đóng gói Win/Linux |
