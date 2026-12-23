@@ -60,8 +60,22 @@ pub struct Settings {
     pub ipv4_only: bool,
     pub stream_timeout_secs: u32,
     pub auto_reconnect: bool,
+    /// Optional UDPxy server URL (e.g. `http://192.168.1.1:4022`) to play UDP/RTP multicast over HTTP.
+    pub udpxy_url: String,
+    /// AceStream Engine HTTP base URL (default `http://127.0.0.1:6878`).
+    pub acestream_url: String,
+    /// Automatically locate and launch local AceStream Engine when playing an AceStream channel.
+    pub acestream_autostart: bool,
+    /// Optional custom path to `ace_engine.exe` / `acestreamengine`.
+    pub acestream_path: String,
     /// Linux display server preference: "auto" | "wayland" | "x11"
     pub display_server: String,
+
+    // EPG & Channel management
+    /// Global EPG time shift in hours (-12..=+12).
+    pub epg_offset_hours: i32,
+    /// Hide channels marked as dead by Stream Health Check.
+    pub hide_dead_channels: bool,
 
     // Shortcuts: action id -> canonical binding ("" = unassigned)
     pub shortcuts: HashMap<String, String>,
@@ -96,7 +110,13 @@ impl Default for Settings {
             ipv4_only: false,
             stream_timeout_secs: 8,
             auto_reconnect: true,
+            udpxy_url: String::new(),
+            acestream_url: "http://127.0.0.1:6878".into(),
+            acestream_autostart: true,
+            acestream_path: String::new(),
             display_server: "auto".into(),
+            epg_offset_hours: 0,
+            hide_dead_channels: false,
             shortcuts: HashMap::new(),
         }
     }
@@ -180,6 +200,7 @@ fn normalize_settings(s: &mut Settings) {
     s.ui_scale = s.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
     s.volume = s.volume.clamp(0.0, 150.0);
     s.stream_timeout_secs = s.stream_timeout_secs.clamp(3, 60);
+    s.epg_offset_hours = s.epg_offset_hours.clamp(-12, 12);
 }
 
 pub fn settings_snapshot() -> Arc<Settings> {
@@ -282,7 +303,11 @@ fn system_data_dir() -> PathBuf {
 const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 
 fn all_tables_sql() -> String {
-    format!("{TABLES}\n{}", crate::iptv::store::IPTV_TABLES)
+    format!(
+        "{TABLES}\n{}\n{}",
+        crate::iptv::store::IPTV_TABLES,
+        crate::iptv::epg::EPG_TABLES
+    )
 }
 
 fn open_checked(path: &std::path::Path) -> Connection {
@@ -419,6 +444,7 @@ pub(crate) fn db() -> &'static Mutex<Connection> {
             all_tables_sql()
         ))
         .expect("init db");
+        crate::iptv::store::migrate_schema(&conn);
         Mutex::new(conn)
     })
 }

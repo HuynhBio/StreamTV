@@ -30,11 +30,15 @@ pub struct SettingsPage {
     scroll: ScrollHandle,
     recording: Option<Action>,
     proxy_input: Entity<InputState>,
+    udpxy_input: Entity<InputState>,
+    acestream_url_input: Entity<InputState>,
+    acestream_path_input: Entity<InputState>,
     timeout_input: Entity<InputState>,
     external_input: Entity<InputState>,
     ffmpeg_input: Entity<InputState>,
     detected_players: Vec<crate::external::DetectedPlayer>,
     ffmpeg_found: Option<bool>,
+    acestream_found: Option<bool>,
     _subs: Vec<Subscription>,
 }
 
@@ -53,6 +57,24 @@ impl SettingsPage {
         let proxy_input = make_input(
             s.proxy.clone(),
             "HTTP or SOCKS5 proxy (e.g. socks5://127.0.0.1:1080 or http://host:port)",
+            window,
+            cx,
+        );
+        let udpxy_input = make_input(
+            s.udpxy_url.clone(),
+            "e.g. http://192.168.1.1:4022 (optional)",
+            window,
+            cx,
+        );
+        let acestream_url_input = make_input(
+            s.acestream_url.clone(),
+            "http://127.0.0.1:6878",
+            window,
+            cx,
+        );
+        let acestream_path_input = make_input(
+            s.acestream_path.clone(),
+            "Auto-detect ace_engine",
             window,
             cx,
         );
@@ -83,6 +105,46 @@ impl SettingsPage {
                 if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     let v = st.read(cx).value().trim().to_string();
                     store::update_settings(|s| s.proxy = v);
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Saved"));
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &udpxy_input,
+            window,
+            |_, st, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let v = st.read(cx).value().trim().to_string();
+                    store::update_settings(|s| s.udpxy_url = v);
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Saved"));
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &acestream_url_input,
+            window,
+            |_, st, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let v = st.read(cx).value().trim().to_string();
+                    store::update_settings(|s| s.acestream_url = v);
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Saved"));
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &acestream_path_input,
+            window,
+            |this: &mut Self, st, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let v = st.read(cx).value().trim().to_string();
+                    store::update_settings(|s| s.acestream_path = v);
+                    this.check_tools(cx);
                     if matches!(ev, InputEvent::PressEnter { .. }) {
                         toast(cx, t("Saved"));
                     }
@@ -136,11 +198,15 @@ impl SettingsPage {
             scroll: ScrollHandle::new(),
             recording: None,
             proxy_input,
+            udpxy_input,
+            acestream_url_input,
+            acestream_path_input,
             timeout_input,
             external_input,
             ffmpeg_input,
             detected_players: Vec::new(),
             ffmpeg_found: None,
+            acestream_found: None,
             _subs: subs,
         };
         page.check_tools(cx);
@@ -150,9 +216,11 @@ impl SettingsPage {
     fn check_tools(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let ff = blocking(|| crate::external::ffmpeg_path().is_some()).await;
+            let ace = blocking(|| crate::iptv::acestream::detect_engine_binary().is_some()).await;
             let players = blocking(crate::external::detect_players).await;
             let _ = this.update(cx, |page, cx| {
                 page.ffmpeg_found = Some(ff);
+                page.acestream_found = Some(ace);
                 page.detected_players = players;
                 cx.notify();
             });
@@ -329,6 +397,27 @@ impl SettingsPage {
             cx,
         ));
 
+        // Channel sidebar position (Left / Right)
+        let sides = [("left", "Left"), ("right", "Right")];
+        col = col.child(setting_row(
+            t("Channel sidebar position"),
+            None,
+            div().flex().gap_2().children(sides.into_iter().map(|(val, lbl)| {
+                let active = s.sidebar_side == val;
+                choice_btn(
+                    SharedString::from(format!("side-{val}")),
+                    t(lbl),
+                    active,
+                    cx,
+                    move |_, cx| {
+                        store::update_settings(|s| s.sidebar_side = val.into());
+                        cx.refresh_windows();
+                    },
+                )
+            })),
+            cx,
+        ));
+
         // Windows minimize to tray
         #[cfg(windows)]
         {
@@ -447,6 +536,62 @@ impl SettingsPage {
                 store::update_settings(|s| s.video_wheel_volume = on);
                 cx.refresh_windows();
             },
+        ));
+
+        col = col.child(toggle_row(
+            "hide-dead-ch",
+            t("Hide dead channels"),
+            Some(t("Hide channels marked Dead by Stream Health Check from the TV sidebar")),
+            s.hide_dead_channels,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.hide_dead_channels = on);
+                crate::ui::app::notify_catalog_changed(cx);
+                cx.refresh_windows();
+            },
+        ));
+
+        let epg_off = s.epg_offset_hours;
+        let epg_off_str = if epg_off >= 0 {
+            format!("+{epg_off}h")
+        } else {
+            format!("{epg_off}h")
+        };
+        col = col.child(setting_row(
+            t("EPG offset"),
+            Some(t("Global timezone adjustment applied to all XMLTV schedules")),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(small_btn("epg-set-dec", "-", cx, |_, cx| {
+                    store::update_settings(|s| {
+                        s.epg_offset_hours = (s.epg_offset_hours - 1).clamp(-12, 12);
+                    });
+                    crate::ui::app::notify_catalog_changed(cx);
+                    cx.refresh_windows();
+                }))
+                .child(
+                    div()
+                        .w(px(44.))
+                        .text_center()
+                        .text_sm()
+                        .text_color(p.text)
+                        .child(epg_off_str),
+                )
+                .child(small_btn("epg-set-inc", "+", cx, |_, cx| {
+                    store::update_settings(|s| {
+                        s.epg_offset_hours = (s.epg_offset_hours + 1).clamp(-12, 12);
+                    });
+                    crate::ui::app::notify_catalog_changed(cx);
+                    cx.refresh_windows();
+                }))
+                .child(small_btn("epg-set-rst", t("Reset"), cx, |_, cx| {
+                    store::update_settings(|s| s.epg_offset_hours = 0);
+                    crate::ui::app::notify_catalog_changed(cx);
+                    cx.refresh_windows();
+                })),
+            cx,
         ));
 
         // External player
@@ -757,6 +902,114 @@ impl SettingsPage {
             None,
             div().w(px(120.)).child(Input::new(&self.timeout_input)),
             cx,
+        ));
+
+        // UDPxy server for ISP UDP/RTP multicast
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_xl()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(t("UDPxy server").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text2)
+                        .child(
+                            t("Rewrite udp:// and rtp:// multicast channels through a router UDPxy server")
+                                .to_string(),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .child(Input::new(&self.udpxy_input)),
+                ),
+        );
+
+        // AceStream Engine bridge settings
+        let ace_badge = match self.acestream_found {
+            Some(true) => (t("Installed"), rgb(0x4ade80)),
+            Some(false) => (t("Not found"), rgb(0xfbbf24)),
+            None => ("…", rgb(0x9ca3af)),
+        };
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded_xl()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(t("AceStream Engine").to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ace_badge.1)
+                                .child(ace_badge.0.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text2)
+                        .child(
+                            t("HTTP address of your local or LAN AceStream Engine (default http://127.0.0.1:6878)")
+                                .to_string(),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .child(Input::new(&self.acestream_url_input)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .child(Input::new(&self.acestream_path_input)),
+                ),
+        );
+
+        col = col.child(toggle_row(
+            "acestream-autostart",
+            t("Auto-start local AceStream Engine"),
+            Some(t(
+                "Automatically launch local ace_engine in the background when opening an AceStream channel",
+            )),
+            s.acestream_autostart,
+            cx,
+            |on, _, cx| {
+                store::update_settings(|s| s.acestream_autostart = on);
+                cx.refresh_windows();
+            },
         ));
 
         // Linux display server selector

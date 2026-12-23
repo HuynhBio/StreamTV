@@ -1,4 +1,5 @@
 //! SQLite persistence for IPTV sources, aggregated channels, failover streams, and user state (`LastPlay`, favorites, history).
+use super::health::HealthStatus;
 use super::m3u::{DrmScheme, ParsedEntry, StreamKind, StreamOptions};
 use super::merge::{SourceBatch, SourceMode, aggregate, fold_vietnamese};
 use crate::player::controller::StreamHeaders;
@@ -75,11 +76,40 @@ CREATE TABLE IF NOT EXISTS channel_state (
     favorite_order INTEGER NOT NULL DEFAULT 0,
     last_played_at INTEGER NOT NULL DEFAULT 0,
     last_stream_key TEXT,
-    hidden INTEGER NOT NULL DEFAULT 0
+    hidden INTEGER NOT NULL DEFAULT 0,
+    custom_name TEXT,
+    custom_number INTEGER,
+    health_status TEXT,
+    health_checked_at INTEGER NOT NULL DEFAULT 0,
+    health_latency_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS hidden_groups (
     group_name TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS favorite_lists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS favorite_list_items (
+    list_id INTEGER NOT NULL REFERENCES favorite_lists(id) ON DELETE CASCADE,
+    channel_key TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (list_id, channel_key)
 );";
+
+/// Ensures Phase 4 columns exist on pre-existing databases created in earlier phases.
+pub fn migrate_schema(conn: &Connection) {
+    for stmt in [
+        "ALTER TABLE channel_state ADD COLUMN custom_name TEXT",
+        "ALTER TABLE channel_state ADD COLUMN custom_number INTEGER",
+        "ALTER TABLE channel_state ADD COLUMN health_status TEXT",
+        "ALTER TABLE channel_state ADD COLUMN health_checked_at INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE channel_state ADD COLUMN health_latency_ms INTEGER NOT NULL DEFAULT 0",
+    ] {
+        let _ = conn.execute(stmt, []);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceRecord {
@@ -115,6 +145,17 @@ pub struct ChannelRecord {
     pub favorite: bool,
     pub last_played_at: i64,
     pub last_stream_key: Option<String>,
+    pub custom_name: Option<String>,
+    pub custom_number: Option<u32>,
+    pub health_status: Option<HealthStatus>,
+    pub health_latency_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavoriteListRecord {
+    pub id: i64,
+    pub name: String,
+    pub item_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,8 +175,10 @@ pub struct ChannelQuery<'a> {
     pub search: &'a str,
     pub group: Option<&'a str>,
     pub favorites_only: bool,
+    pub favorite_list_id: Option<i64>,
     pub recent_only: bool,
     pub include_hidden_groups: bool,
+    pub hide_dead: bool,
 }
 
 fn now_unix() -> i64 {
@@ -271,7 +314,6 @@ pub fn set_source_error(source_id: i64, err: &str) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub fn set_source_enabled(source_id: i64, enabled: bool) -> Result<usize> {
     let mut conn = db().lock();
     let tx = conn.transaction()?;
@@ -284,13 +326,29 @@ pub fn set_source_enabled(source_id: i64, enabled: bool) -> Result<usize> {
     Ok(total)
 }
 
-#[allow(dead_code)]
 pub fn set_source_mode(source_id: i64, mode: SourceMode) -> Result<usize> {
     let mut conn = db().lock();
     let tx = conn.transaction()?;
     tx.execute(
         "UPDATE sources SET mode = ?2 WHERE id = ?1",
         params![source_id, mode.as_str()],
+    )?;
+    let total = rebuild_channels_tx(&tx)?;
+    tx.commit()?;
+    Ok(total)
+}
+
+pub fn update_source_meta(
+    source_id: i64,
+    name: &str,
+    location: &str,
+    mode: SourceMode,
+) -> Result<usize> {
+    let mut conn = db().lock();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE sources SET name = ?2, location = ?3, mode = ?4 WHERE id = ?1",
+        params![source_id, name.trim(), location.trim(), mode.as_str()],
     )?;
     let total = rebuild_channels_tx(&tx)?;
     tx.commit()?;
@@ -416,21 +474,40 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
     let num_search = q.search.trim().parse::<u32>().ok();
 
     let mut sql = String::from(
-        "SELECT c.id, c.channel_key, c.number, c.name, c.group_name, c.logo, c.tvg_id,
+        "SELECT c.id, c.channel_key,
+                COALESCE(NULLIF(st.custom_number, 0), c.number) AS eff_number,
+                COALESCE(NULLIF(st.custom_name, ''), c.name) AS eff_name,
+                c.group_name, c.logo, c.tvg_id,
                 c.video_title, c.video_desc, c.is_drm, c.drm_scheme, c.is_acestream,
                 (SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count,
                 COALESCE(st.favorite, 0) AS favorite,
                 COALESCE(st.last_played_at, 0) AS last_played_at,
-                st.last_stream_key
+                st.last_stream_key,
+                st.custom_name,
+                st.custom_number,
+                st.health_status,
+                COALESCE(st.health_latency_ms, 0) AS health_latency_ms
          FROM channels c
-         LEFT JOIN channel_state st ON st.channel_key = c.channel_key
-         WHERE COALESCE(st.hidden, 0) = 0",
+         LEFT JOIN channel_state st ON st.channel_key = c.channel_key",
     );
 
     let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
 
-    if !q.include_hidden_groups {
+    if let Some(list_id) = q.favorite_list_id {
+        params_vec.push(list_id.into());
+        sql.push_str(&format!(
+            " JOIN favorite_list_items fli ON fli.channel_key = c.channel_key AND fli.list_id = ?{}",
+            params_vec.len()
+        ));
+    }
+
+    sql.push_str(" WHERE COALESCE(st.hidden, 0) = 0");
+
+    if !q.include_hidden_groups && q.favorite_list_id.is_none() {
         sql.push_str(" AND c.group_name NOT IN (SELECT group_name FROM hidden_groups)");
+    }
+    if q.hide_dead {
+        sql.push_str(" AND COALESCE(st.health_status, '') != 'dead'");
     }
     if let Some(group) = q.group {
         params_vec.push(group.to_string().into());
@@ -449,45 +526,32 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
         if let Some(n) = num_search {
             params_vec.push(i64::from(n).into());
             let p_num = params_vec.len();
-            sql.push_str(&format!(" AND (c.search_name LIKE ?{p_like} OR c.number = ?{p_num})"));
+            sql.push_str(&format!(
+                " AND (c.search_name LIKE ?{p_like} OR LOWER(COALESCE(st.custom_name, '')) LIKE ?{p_like} OR COALESCE(NULLIF(st.custom_number, 0), c.number) = ?{p_num})"
+            ));
         } else {
-            sql.push_str(&format!(" AND c.search_name LIKE ?{p_like}"));
+            sql.push_str(&format!(
+                " AND (c.search_name LIKE ?{p_like} OR LOWER(COALESCE(st.custom_name, '')) LIKE ?{p_like})"
+            ));
         }
     }
 
-    if q.favorites_only {
-        sql.push_str(" ORDER BY COALESCE(st.favorite_order, 0) ASC, c.number ASC");
+    if q.favorite_list_id.is_some() {
+        sql.push_str(" ORDER BY fli.position ASC, eff_number ASC");
+    } else if q.favorites_only {
+        sql.push_str(" ORDER BY COALESCE(st.favorite_order, 0) ASC, eff_number ASC");
     } else if q.recent_only {
-        sql.push_str(" ORDER BY COALESCE(st.last_played_at, 0) DESC, c.number ASC");
+        sql.push_str(" ORDER BY COALESCE(st.last_played_at, 0) DESC, eff_number ASC");
     } else {
-        sql.push_str(" ORDER BY c.number ASC, c.id ASC");
+        sql.push_str(" ORDER BY eff_number ASC, c.id ASC");
     }
 
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
     };
-    stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
-        Ok(ChannelRecord {
-            id: r.get(0)?,
-            channel_key: r.get(1)?,
-            number: r.get::<_, i64>(2)?.max(0) as u32,
-            name: r.get(3)?,
-            group_name: r.get(4)?,
-            logo: r.get(5)?,
-            tvg_id: r.get(6)?,
-            video_title: r.get(7)?,
-            video_desc: r.get(8)?,
-            is_drm: r.get::<_, i32>(9)? != 0,
-            drm_scheme: r.get::<_, Option<String>>(10)?.as_deref().and_then(DrmScheme::from_str),
-            is_acestream: r.get::<_, i32>(11)? != 0,
-            stream_count: r.get::<_, i64>(12)?.max(0) as usize,
-            favorite: r.get::<_, i32>(13)? != 0,
-            last_played_at: r.get(14)?,
-            last_stream_key: r.get(15)?,
-        })
-    })
-    .map(|rows| rows.filter_map(Result::ok).collect())
-    .unwrap_or_default()
+    stmt.query_map(rusqlite::params_from_iter(params_vec), row_to_channel)
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
 }
 
 /// Returns all ordered failover streams for `channel_id`.
@@ -541,7 +605,6 @@ pub(crate) fn channel_streams_in(conn: &Connection, channel_id: i64) -> Vec<Chan
 }
 
 /// Lists all visible channel groups and their channel counts.
-#[allow(dead_code)]
 pub fn list_groups() -> Vec<(String, usize)> {
     let conn = db().lock();
     let Ok(mut stmt) = conn.prepare(
@@ -558,8 +621,382 @@ pub fn list_groups() -> Vec<(String, usize)> {
         .unwrap_or_default()
 }
 
+/// Finds a channel by its effective numeric channel number (custom override or playlist number).
+pub fn find_channel_by_number(number: u32) -> Option<ChannelRecord> {
+    let conn = db().lock();
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.id, c.channel_key,
+                    COALESCE(NULLIF(st.custom_number, 0), c.number) AS eff_number,
+                    COALESCE(NULLIF(st.custom_name, ''), c.name) AS eff_name,
+                    c.group_name, c.logo, c.tvg_id,
+                    c.video_title, c.video_desc, c.is_drm, c.drm_scheme, c.is_acestream,
+                    (SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count,
+                    COALESCE(st.favorite, 0) AS favorite,
+                    COALESCE(st.last_played_at, 0) AS last_played_at,
+                    st.last_stream_key,
+                    st.custom_name,
+                    st.custom_number,
+                    st.health_status,
+                    COALESCE(st.health_latency_ms, 0) AS health_latency_ms
+             FROM channels c
+             LEFT JOIN channel_state st ON st.channel_key = c.channel_key
+             WHERE COALESCE(NULLIF(st.custom_number, 0), c.number) = ?1
+               AND COALESCE(st.hidden, 0) = 0
+             LIMIT 1",
+        )
+        .ok()?;
+    stmt.query_row([i64::from(number)], row_to_channel)
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// Finds a channel by its stable `channel_key`.
+pub fn find_channel_by_key(channel_key: &str) -> Option<ChannelRecord> {
+    let conn = db().lock();
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.id, c.channel_key,
+                    COALESCE(NULLIF(st.custom_number, 0), c.number) AS eff_number,
+                    COALESCE(NULLIF(st.custom_name, ''), c.name) AS eff_name,
+                    c.group_name, c.logo, c.tvg_id,
+                    c.video_title, c.video_desc, c.is_drm, c.drm_scheme, c.is_acestream,
+                    (SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count,
+                    COALESCE(st.favorite, 0) AS favorite,
+                    COALESCE(st.last_played_at, 0) AS last_played_at,
+                    st.last_stream_key,
+                    st.custom_name,
+                    st.custom_number,
+                    st.health_status,
+                    COALESCE(st.health_latency_ms, 0) AS health_latency_ms
+             FROM channels c
+             LEFT JOIN channel_state st ON st.channel_key = c.channel_key
+             WHERE c.channel_key = ?1
+             LIMIT 1",
+        )
+        .ok()?;
+    stmt.query_row([channel_key], row_to_channel)
+        .optional()
+        .ok()
+        .flatten()
+}
+
+fn row_to_channel(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRecord> {
+    Ok(ChannelRecord {
+        id: r.get(0)?,
+        channel_key: r.get(1)?,
+        number: r.get::<_, i64>(2)?.max(0) as u32,
+        name: r.get(3)?,
+        group_name: r.get(4)?,
+        logo: r.get(5)?,
+        tvg_id: r.get(6)?,
+        video_title: r.get(7)?,
+        video_desc: r.get(8)?,
+        is_drm: r.get::<_, i32>(9)? != 0,
+        drm_scheme: r
+            .get::<_, Option<String>>(10)?
+            .as_deref()
+            .and_then(DrmScheme::from_str),
+        is_acestream: r.get::<_, i32>(11)? != 0,
+        stream_count: r.get::<_, i64>(12)?.max(0) as usize,
+        favorite: r.get::<_, i32>(13)? != 0,
+        last_played_at: r.get(14)?,
+        last_stream_key: r.get(15)?,
+        custom_name: r.get(16)?,
+        custom_number: r
+            .get::<_, Option<i64>>(17)?
+            .filter(|&n| n > 0)
+            .map(|n| n as u32),
+        health_status: r
+            .get::<_, Option<String>>(18)?
+            .as_deref()
+            .and_then(HealthStatus::from_str),
+        health_latency_ms: r.get::<_, i64>(19)?.max(0) as u32,
+    })
+}
+
+/// Lists all groups (both visible and hidden) with channel counts and hidden flag.
+pub fn list_all_groups_with_visibility() -> Vec<(String, usize, bool)> {
+    let conn = db().lock();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT c.group_name, COUNT(*),
+                CASE WHEN hg.group_name IS NOT NULL THEN 1 ELSE 0 END AS is_hidden
+         FROM channels c
+         LEFT JOIN hidden_groups hg ON hg.group_name = c.group_name
+         GROUP BY c.group_name
+         ORDER BY MIN(c.number) ASC",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?.max(0) as usize,
+            r.get::<_, i32>(2)? != 0,
+        ))
+    })
+    .map(|rows| rows.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+/// Shows or hides an entire channel group (`hidden_groups`).
+pub fn set_group_hidden(group_name: &str, hidden: bool) -> Result<()> {
+    let conn = db().lock();
+    set_group_hidden_in(&conn, group_name, hidden)
+}
+
+pub(crate) fn set_group_hidden_in(
+    conn: &Connection,
+    group_name: &str,
+    hidden: bool,
+) -> Result<()> {
+    if hidden {
+        conn.execute(
+            "INSERT OR IGNORE INTO hidden_groups (group_name) VALUES (?1)",
+            [group_name],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM hidden_groups WHERE group_name = ?1",
+            [group_name],
+        )?;
+    }
+    Ok(())
+}
+
+/// Sets local custom name and/or channel number override (preserved across playlist refreshes).
+pub fn set_channel_override(
+    channel_key: &str,
+    custom_name: Option<&str>,
+    custom_number: Option<u32>,
+) -> Result<()> {
+    let conn = db().lock();
+    set_channel_override_in(&conn, channel_key, custom_name, custom_number)
+}
+
+pub(crate) fn set_channel_override_in(
+    conn: &Connection,
+    channel_key: &str,
+    custom_name: Option<&str>,
+    custom_number: Option<u32>,
+) -> Result<()> {
+    let name_val = custom_name.map(str::trim).filter(|s| !s.is_empty());
+    let num_val = custom_number.filter(|&n| n > 0).map(i64::from);
+    conn.execute(
+        "INSERT INTO channel_state (channel_key, custom_name, custom_number)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(channel_key) DO UPDATE SET
+            custom_name = excluded.custom_name,
+            custom_number = excluded.custom_number",
+        params![channel_key, name_val, num_val],
+    )?;
+    Ok(())
+}
+
+/// Stores the latest health probe status for a channel.
+pub fn set_channel_health(
+    channel_key: &str,
+    status: HealthStatus,
+    latency_ms: u32,
+) -> Result<()> {
+    let conn = db().lock();
+    conn.execute(
+        "INSERT INTO channel_state (channel_key, health_status, health_checked_at, health_latency_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(channel_key) DO UPDATE SET
+            health_status = excluded.health_status,
+            health_checked_at = excluded.health_checked_at,
+            health_latency_ms = excluded.health_latency_ms",
+        params![channel_key, status.as_str(), now_unix(), i64::from(latency_ms)],
+    )?;
+    Ok(())
+}
+
+pub fn clear_health_statuses() -> Result<()> {
+    let conn = db().lock();
+    conn.execute(
+        "UPDATE channel_state SET health_status = NULL, health_checked_at = 0, health_latency_ms = 0",
+        [],
+    )?;
+    Ok(())
+}
+
+// ───────────────────────── custom favorite lists ─────────────────────────
+
+pub fn list_favorite_lists() -> Vec<FavoriteListRecord> {
+    let conn = db().lock();
+    list_favorite_lists_in(&conn)
+}
+
+pub(crate) fn list_favorite_lists_in(conn: &Connection) -> Vec<FavoriteListRecord> {
+    let Ok(mut st) = conn.prepare(
+        "SELECT fl.id, fl.name,
+                (SELECT COUNT(*) FROM favorite_list_items i WHERE i.list_id = fl.id)
+         FROM favorite_lists fl
+         ORDER BY fl.sort_order ASC, fl.id ASC",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map([], |r| {
+        Ok(FavoriteListRecord {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            item_count: r.get::<_, i64>(2)?.max(0) as usize,
+        })
+    })
+    .map(|rows| rows.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn create_favorite_list(name: &str) -> Result<i64> {
+    let conn = db().lock();
+    create_favorite_list_in(&conn, name)
+}
+
+pub(crate) fn create_favorite_list_in(conn: &Connection, name: &str) -> Result<i64> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty favorite list name");
+    }
+    let next_order: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM favorite_lists",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT OR IGNORE INTO favorite_lists (name, sort_order) VALUES (?1, ?2)",
+        params![trimmed, next_order],
+    )?;
+    let id: i64 = conn.query_row(
+        "SELECT id FROM favorite_lists WHERE name = ?1",
+        [trimmed],
+        |r| r.get(0),
+    )?;
+    Ok(id)
+}
+
+pub fn delete_favorite_list(list_id: i64) -> Result<()> {
+    let conn = db().lock();
+    conn.execute("DELETE FROM favorite_list_items WHERE list_id = ?1", [list_id])?;
+    conn.execute("DELETE FROM favorite_lists WHERE id = ?1", [list_id])?;
+    Ok(())
+}
+
+pub fn favorite_list_membership(channel_key: &str) -> Vec<i64> {
+    let conn = db().lock();
+    let Ok(mut st) = conn.prepare(
+        "SELECT list_id FROM favorite_list_items WHERE channel_key = ?1",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map([channel_key], |r| r.get::<_, i64>(0))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+pub fn toggle_channel_in_list(list_id: i64, channel_key: &str) -> Result<bool> {
+    let conn = db().lock();
+    toggle_channel_in_list_in(&conn, list_id, channel_key)
+}
+
+pub(crate) fn toggle_channel_in_list_in(
+    conn: &Connection,
+    list_id: i64,
+    channel_key: &str,
+) -> Result<bool> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM favorite_list_items WHERE list_id = ?1 AND channel_key = ?2",
+            params![list_id, channel_key],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if exists {
+        conn.execute(
+            "DELETE FROM favorite_list_items WHERE list_id = ?1 AND channel_key = ?2",
+            params![list_id, channel_key],
+        )?;
+        Ok(false)
+    } else {
+        let next_pos: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM favorite_list_items WHERE list_id = ?1",
+                [list_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        conn.execute(
+            "INSERT INTO favorite_list_items (list_id, channel_key, position) VALUES (?1, ?2, ?3)",
+            params![list_id, channel_key, next_pos],
+        )?;
+        Ok(true)
+    }
+}
+
+/// Moves a channel up (`delta = -1`) or down (`delta = 1`) in either the main Favorites list
+/// (`list_id = None`) or a custom favorite list (`list_id = Some(id)`).
+pub fn move_favorite_item(list_id: Option<i64>, channel_key: &str, delta: isize) -> Result<()> {
+    let mut conn = db().lock();
+    move_favorite_item_in(&mut conn, list_id, channel_key, delta)
+}
+
+pub(crate) fn move_favorite_item_in(
+    conn: &mut Connection,
+    list_id: Option<i64>,
+    channel_key: &str,
+    delta: isize,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    let mut keys: Vec<String> = if let Some(lid) = list_id {
+        let mut st = tx.prepare(
+            "SELECT channel_key FROM favorite_list_items WHERE list_id = ?1 ORDER BY position ASC, channel_key ASC",
+        )?;
+        st.query_map([lid], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect()
+    } else {
+        let mut st = tx.prepare(
+            "SELECT channel_key FROM channel_state WHERE favorite = 1 ORDER BY favorite_order ASC, channel_key ASC",
+        )?;
+        st.query_map([], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+
+    let Some(idx) = keys.iter().position(|k| k == channel_key) else {
+        return Ok(());
+    };
+    let target = (idx as isize + delta).clamp(0, keys.len().saturating_sub(1) as isize) as usize;
+    if target == idx {
+        return Ok(());
+    }
+    let item = keys.remove(idx);
+    keys.insert(target, item);
+
+    if let Some(lid) = list_id {
+        let mut upd = tx.prepare(
+            "UPDATE favorite_list_items SET position = ?3 WHERE list_id = ?1 AND channel_key = ?2",
+        )?;
+        for (pos, k) in keys.iter().enumerate() {
+            upd.execute(params![lid, k, pos as i64])?;
+        }
+    } else {
+        let mut upd = tx.prepare(
+            "UPDATE channel_state SET favorite_order = ?2 WHERE channel_key = ?1",
+        )?;
+        for (pos, k) in keys.iter().enumerate() {
+            upd.execute(params![k, (pos + 1) as i64])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Toggles a channel's favorite flag and returns the new favorite state.
-#[allow(dead_code)]
 pub fn toggle_favorite(channel_key: &str) -> Result<bool> {
     let conn = db().lock();
     toggle_favorite_in(&conn, channel_key)
@@ -793,6 +1230,91 @@ mod tests {
             channels.iter().any(|c| c.is_acestream),
             "expected AceStream channels from ace.txt"
         );
+    }
+
+    #[test]
+    fn custom_overrides_hidden_groups_favorite_lists_and_hide_dead_work() {
+        let mut conn = memory_db();
+        let sid = upsert_source_in(&conn, "S1", "https://ex/p.m3u", false, SourceMode::Merge, 0)
+            .unwrap();
+        let parsed = parse(
+            "#EXTM3U\n\
+             #EXTINF:-1 group-title=\"News\",VTV1\nhttps://ex/1.m3u8\n\
+             #EXTINF:-1 group-title=\"Sports\",VTV5\nhttps://ex/2.m3u8\n\
+             #EXTINF:-1 group-title=\"Adult\",TestHidden\nhttps://ex/3.m3u8\n",
+            ParseConfig::default(),
+        );
+        save_source_entries_in(&mut conn, sid, &parsed.entries, None).unwrap();
+
+        let all = query_channels_in(&conn, &ChannelQuery::default());
+        assert_eq!(all.len(), 3);
+        let k1 = all[0].channel_key.clone();
+        let k2 = all[1].channel_key.clone();
+
+        // 1. Custom rename & renumber survives playlist refresh
+        set_channel_override_in(&conn, &k1, Some("VTV1 Tin Tức"), Some(99)).unwrap();
+        save_source_entries_in(&mut conn, sid, &parsed.entries, None).unwrap();
+        let after = query_channels_in(&conn, &ChannelQuery::default());
+        let renamed = after.iter().find(|c| c.channel_key == k1).unwrap();
+        assert_eq!(renamed.name, "VTV1 Tin Tức");
+        assert_eq!(renamed.number, 99);
+
+        // 2. Hidden groups filter
+        set_group_hidden_in(&conn, "Adult", true).unwrap();
+        let visible = query_channels_in(&conn, &ChannelQuery::default());
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().all(|c| c.group_name != "Adult"));
+        let with_hidden = query_channels_in(
+            &conn,
+            &ChannelQuery {
+                include_hidden_groups: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(with_hidden.len(), 3);
+
+        // 3. Custom favorite list + manual Up/Down reordering
+        let list_id = create_favorite_list_in(&conn, "Thể thao").unwrap();
+        assert!(toggle_channel_in_list_in(&conn, list_id, &k1).unwrap());
+        assert!(toggle_channel_in_list_in(&conn, list_id, &k2).unwrap());
+        let before_move = query_channels_in(
+            &conn,
+            &ChannelQuery {
+                favorite_list_id: Some(list_id),
+                ..Default::default()
+            },
+        );
+        assert_eq!(before_move.len(), 2);
+        assert_eq!(before_move[0].channel_key, k1);
+        assert_eq!(before_move[1].channel_key, k2);
+
+        move_favorite_item_in(&mut conn, Some(list_id), &k2, -1).unwrap();
+        let after_move = query_channels_in(
+            &conn,
+            &ChannelQuery {
+                favorite_list_id: Some(list_id),
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_move[0].channel_key, k2);
+        assert_eq!(after_move[1].channel_key, k1);
+
+        // 4. Hide dead channels filter
+        conn.execute(
+            "INSERT INTO channel_state (channel_key, health_status) VALUES (?1, 'dead')
+             ON CONFLICT(channel_key) DO UPDATE SET health_status = 'dead'",
+            [&k2],
+        )
+        .unwrap();
+        let live_only = query_channels_in(
+            &conn,
+            &ChannelQuery {
+                hide_dead: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(live_only.len(), 1);
+        assert_eq!(live_only[0].channel_key, k1);
     }
 }
 

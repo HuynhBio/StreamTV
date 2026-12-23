@@ -1,26 +1,32 @@
-//! Minimal IPTV application shell: custom titlebar, channel sidebar, video slot, settings, and shortcuts.
+//! StreamTV desktop shell: custom titlebar, left/right virtualized TV sidebar,
+//! M3U Manager, Settings, compact/frameless mode, always-on-top, numeric 0-9 zapping, and shortcuts.
+use super::pages::epg::EpgPage;
 use super::pages::settings::SettingsPage;
+use super::pages::sources::SourcesPage;
+use super::pages::tv::TvSidebar;
 use super::*;
 use crate::i18n::{t, tf};
-use crate::iptv::loader;
-use crate::iptv::merge::SourceMode;
-use crate::iptv::store::{self as iptv_store, ChannelQuery, ChannelRecord, SourceRecord};
+use crate::iptv::store::{self as iptv_store, ChannelRecord};
 use crate::player::aspect;
 use crate::player::controller::{KeyboardFeedback, player};
 use crate::player::view::PlayerView;
 use crate::shortcuts::{self, Action};
 use crate::store;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Tv,
+    Epg,
+    Sources,
     Settings,
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct UiState {
     pub fullscreen: bool,
+    pub compact: bool,
+    pub always_on_top: bool,
     pub sidebar_open: bool,
 }
 impl Global for UiState {}
@@ -28,10 +34,107 @@ impl Global for UiState {}
 pub struct AppHandle(pub WeakEntity<AppView>);
 impl Global for AppHandle {}
 
+pub fn go_to(route: Route, window: &mut Window, cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.go(route, window, cx));
+    }
+}
+
+pub fn notify_catalog_changed(cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            a.tv_sidebar.update(cx, |sb, cx| sb.reload(cx));
+            if let Some(ep) = &a.epg_page {
+                ep.update(cx, |p, cx| p.reload(cx));
+            }
+            if let Some(sp) = &a.sources_page {
+                sp.update(cx, |p, cx| p.reload(cx));
+            }
+            cx.notify();
+        });
+    }
+}
+
+pub fn play_channel_with_history(ch: ChannelRecord, cx: &mut App) {
+    let prev_key = player(cx)
+        .read(cx)
+        .active_channel
+        .as_ref()
+        .map(|c| c.channel_key.clone());
+    if let Some(prev) = prev_key
+        && prev != ch.channel_key
+        && let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade())
+    {
+        app.update(cx, |a, _| {
+            a.previous_channel_key = Some(prev);
+        });
+    }
+    let key = ch.channel_key.clone();
+    player(cx).update(cx, |pl, cx| pl.play_channel(ch, None, cx));
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            a.tv_sidebar.read(cx).scroll_to_channel(&key);
+            cx.notify();
+        });
+    }
+}
+
 pub fn toggle_fullscreen(window: &mut Window, cx: &mut App) {
     window.toggle_fullscreen();
     let fs = window.is_fullscreen();
     cx.default_global::<UiState>().fullscreen = fs;
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |_, cx| cx.notify());
+    }
+}
+
+pub fn toggle_compact(cx: &mut App) {
+    let next = {
+        let ui = cx.default_global::<UiState>();
+        ui.compact = !ui.compact;
+        ui.compact
+    };
+    toast(
+        cx,
+        t(if next {
+            "Compact mode enabled (press T or Esc to exit)"
+        } else {
+            "Compact mode disabled"
+        }),
+    );
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            if next && a.route != Route::Tv {
+                a.route = Route::Tv;
+            }
+            cx.notify();
+        });
+    }
+}
+
+pub fn toggle_always_on_top(window: &mut Window, cx: &mut App) {
+    let next = {
+        let ui = cx.default_global::<UiState>();
+        ui.always_on_top = !ui.always_on_top;
+        ui.always_on_top
+    };
+    let applied = pip::set_window_always_on_top(window, next);
+    if applied {
+        toast(
+            cx,
+            t(if next {
+                "Always on top: On"
+            } else {
+                "Always on top: Off"
+            }),
+        );
+    } else {
+        cx.default_global::<UiState>().always_on_top = false;
+        toast(
+            cx,
+            t("Always on top is managed by your window manager on this platform"),
+        );
+    }
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |_, cx| cx.notify());
     }
@@ -62,6 +165,8 @@ impl Shell {
         cx.set_global(slot::PlayerSlot::default());
         cx.set_global(UiState {
             fullscreen: window.is_fullscreen(),
+            compact: false,
+            always_on_top: false,
             sidebar_open: true,
         });
         crate::idle_inhibit::set_main_window(cx, window);
@@ -82,7 +187,7 @@ impl Shell {
             }
             this.save_bounds = Some(cx.spawn_in(window, async move |_, cx| {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(350))
+                    .timer(Duration::from_millis(350))
                     .await;
                 let _ = cx.update(|window, cx| crate::save_window_bounds(window, cx));
             }));
@@ -100,9 +205,19 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::display::mark_drawn();
-        let route = self.app.read(cx).route;
+        let (route, digit_buf) = {
+            let a = self.app.read(cx);
+            (a.route, a.digit_buffer.clone())
+        };
         let toasts = cx.default_global::<Toasts>().items.clone();
         let p = pal(cx);
+
+        // Preview channel name matching typed numeric digits (0-9 keypad zapping).
+        let digit_preview = (!digit_buf.is_empty()).then(|| {
+            let num = digit_buf.parse::<u32>().ok();
+            let matched = num.and_then(iptv_store::find_channel_by_number);
+            (digit_buf, matched.map(|c| c.name))
+        });
 
         div()
             .relative()
@@ -112,6 +227,41 @@ impl Render for Shell {
             .child(self.app.clone())
             .when(route == Route::Tv, |d| {
                 d.child(pip::main_surface(&self.player_view, window, cx))
+            })
+            // Numeric 0-9 keypad channel zapping OSD overlay
+            .when_some(digit_preview, |d, (digits, name)| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(58.))
+                        .right_6()
+                        .px_4()
+                        .py_2p5()
+                        .rounded_xl()
+                        .bg(hsla(0., 0., 0., 0.82))
+                        .border_1()
+                        .border_color(hsla(0., 0., 1., 0.18))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(white())
+                                .child(format!("#{digits}")),
+                        )
+                        .when_some(name, |box_d, ch_name| {
+                            box_d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(hsla(0., 0., 1., 0.85))
+                                    .child(ch_name),
+                            )
+                        }),
+                )
             })
             .when(!toasts.is_empty(), |d| {
                 d.child(
@@ -146,15 +296,13 @@ impl Render for Shell {
 pub struct AppView {
     pub route: Route,
     focus: FocusHandle,
-    url_input: Entity<InputState>,
-    search_input: Entity<InputState>,
-    import_mode: SourceMode,
-    importing: bool,
-    sources: Vec<SourceRecord>,
-    channels: Vec<ChannelRecord>,
-    channels_scroll: ScrollHandle,
+    tv_sidebar: Entity<TvSidebar>,
+    epg_page: Option<Entity<EpgPage>>,
+    sources_page: Option<Entity<SourcesPage>>,
     settings_page: Option<Entity<SettingsPage>>,
-    _subs: Vec<Subscription>,
+    previous_channel_key: Option<String>,
+    digit_buffer: String,
+    digit_timer: Option<Task<()>>,
 }
 
 impl AppView {
@@ -162,214 +310,168 @@ impl AppView {
         cx.set_global(AppHandle(cx.entity().downgrade()));
         let _ = image_cache::init(cx);
 
-        let url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t("Playlist or stream URL (http://, https://…)"))
-        });
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t("Search channels…"))
-        });
-
-        let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(
-            &url_input,
-            window,
-            |this: &mut Self, st, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    let url = st.read(cx).value().trim().to_string();
-                    if !url.is_empty() {
-                        this.submit_url(url, window, cx);
-                    }
-                }
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &search_input,
-            window,
-            |this: &mut Self, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.reload_channels(cx);
-                }
-            },
-        ));
-
+        let tv_sidebar = cx.new(|cx| TvSidebar::new(window, cx));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-
-        let sources = iptv_store::list_sources();
-        let channels = iptv_store::query_channels(&ChannelQuery::default());
 
         Self {
             route: Route::Tv,
             focus,
-            url_input,
-            search_input,
-            import_mode: SourceMode::Merge,
-            importing: false,
-            sources,
-            channels,
-            channels_scroll: ScrollHandle::new(),
+            tv_sidebar,
+            epg_page: None,
+            sources_page: None,
             settings_page: None,
-            _subs: subs,
+            previous_channel_key: None,
+            digit_buffer: String::new(),
+            digit_timer: None,
         }
-    }
-
-    fn reload_channels(&mut self, cx: &mut Context<Self>) {
-        let q_text = self.search_input.read(cx).value().to_string();
-        self.sources = iptv_store::list_sources();
-        self.channels = iptv_store::query_channels(&ChannelQuery {
-            search: &q_text,
-            ..Default::default()
-        });
-        cx.notify();
-    }
-
-    fn submit_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        let lower = url.to_ascii_lowercase();
-        let is_playlist = lower.ends_with(".m3u")
-            || lower.ends_with(".txt")
-            || lower.contains("playlist")
-            || lower.contains("get.php");
-        if is_playlist {
-            self.import_url(url, cx);
-        } else {
-            player(cx).update(cx, |pl, cx| pl.play_url(url, None, cx));
-        }
-        window.focus(&self.focus, cx);
-    }
-
-    fn import_url(&mut self, url: String, cx: &mut Context<Self>) {
-        if self.importing {
-            return;
-        }
-        self.importing = true;
-        let mode = self.import_mode;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || loader::import_remote_url(&url, None, mode)).await;
-            let _ = this.update(cx, |app, cx| {
-                app.importing = false;
-                match res {
-                    Ok(summary) => {
-                        toast(
-                            cx,
-                            tf!(
-                                "Loaded {0} ({1} entries, {2} channels)",
-                                summary.source_name,
-                                summary.parsed_entries,
-                                summary.total_channels
-                            ),
-                        );
-                        app.reload_channels(cx);
-                    }
-                    Err(e) => {
-                        toast(cx, tf!("Playlist import failed: {0}", e));
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn pick_local_playlists(&mut self, cx: &mut Context<Self>) {
-        if self.importing {
-            return;
-        }
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(t("Import M3U / M3U8 / TXT playlist").into()),
-        });
-        let mode = self.import_mode;
-        cx.spawn(async move |this, cx| {
-            let paths = rx
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten()
-                .unwrap_or_default();
-            if paths.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |app, cx| {
-                app.importing = true;
-                cx.notify();
-            });
-            let res = blocking(move || -> anyhow::Result<(usize, usize)> {
-                let mut total_entries = 0usize;
-                let mut total_channels = 0usize;
-                for path in paths {
-                    let s = loader::import_local_file(&path, None, mode)?;
-                    total_entries += s.parsed_entries;
-                    total_channels = s.total_channels;
-                }
-                Ok((total_entries, total_channels))
-            })
-            .await;
-            let _ = this.update(cx, |app, cx| {
-                app.importing = false;
-                match res {
-                    Ok((entries, total)) => {
-                        toast(
-                            cx,
-                            tf!("Imported {0} entries ({1} channels total)", entries, total),
-                        );
-                        app.reload_channels(cx);
-                    }
-                    Err(e) => {
-                        toast(cx, tf!("Playlist import failed: {0}", e));
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
     }
 
     fn go(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         if route == Route::Settings && self.settings_page.is_none() {
             self.settings_page = Some(cx.new(|cx| SettingsPage::new(window, cx)));
         }
+        if route == Route::Epg && self.epg_page.is_none() {
+            self.epg_page = Some(cx.new(|cx| EpgPage::new(window, cx)));
+        } else if route == Route::Epg
+            && let Some(ep) = &self.epg_page
+        {
+            ep.update(cx, |p, cx| p.reload(cx));
+        }
+        if route == Route::Sources && self.sources_page.is_none() {
+            self.sources_page = Some(cx.new(|cx| SourcesPage::new(window, cx)));
+        } else if route == Route::Sources
+            && let Some(sp) = &self.sources_page
+        {
+            sp.update(cx, |p, cx| p.reload(cx));
+        }
         if route != Route::Tv {
             slot::clear_slot(window, cx);
+            cx.default_global::<UiState>().compact = false;
         }
         self.route = route;
         cx.notify();
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.url_input.read(cx).focus_handle(cx).is_focused(window)
-            || self.search_input.read(cx).focus_handle(cx).is_focused(window)
-        {
+    fn step_channel(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let channels: Vec<ChannelRecord> = self.tv_sidebar.read(cx).channels().to_vec();
+        if channels.is_empty() {
             return;
         }
-        let settings = store::settings_snapshot();
+        let active_key = player(cx).read(cx).current.as_ref().map(|c| c.id.clone());
+        let cur_idx = active_key
+            .as_deref()
+            .and_then(|k| channels.iter().position(|c| c.channel_key == k));
+        let len = channels.len() as isize;
+        let next_idx = match cur_idx {
+            Some(i) => ((i as isize + delta).rem_euclid(len)) as usize,
+            None => 0,
+        };
+        play_channel_with_history(channels[next_idx].clone(), cx);
+    }
+
+    fn switch_previous_channel(&mut self, cx: &mut Context<Self>) {
+        let Some(prev_key) = self.previous_channel_key.clone() else {
+            return;
+        };
+        if let Some(ch) = iptv_store::find_channel_by_key(&prev_key) {
+            play_channel_with_history(ch, cx);
+        }
+    }
+
+    fn push_digit(&mut self, digit: char, cx: &mut Context<Self>) {
+        if self.digit_buffer.len() >= 4 {
+            self.digit_buffer.clear();
+        }
+        self.digit_buffer.push(digit);
+        self.digit_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = this.update(cx, |app, cx| app.commit_digits(cx));
+        }));
+        cx.notify();
+    }
+
+    fn commit_digits(&mut self, cx: &mut Context<Self>) {
+        self.digit_timer = None;
+        let raw = std::mem::take(&mut self.digit_buffer);
+        if raw.is_empty() {
+            return;
+        }
+        if let Ok(num) = raw.parse::<u32>() {
+            if let Some(ch) = iptv_store::find_channel_by_number(num) {
+                play_channel_with_history(ch, cx);
+            } else {
+                toast(cx, tf!("Channel #{0} not found", num));
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route != Route::Tv || self.tv_sidebar.read(cx).is_search_focused(window, cx) {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                if self.route != Route::Tv {
+                    self.go(Route::Tv, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                window.focus(&self.focus, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        let m = &ev.keystroke.modifiers;
+        let plain = !m.control && !m.alt && !m.platform;
+
+        // 0-9 numeric channel zapping
+        if plain
+            && !m.shift
+            && ev.keystroke.key.len() == 1
+            && let Some(ch) = ev.keystroke.key.chars().next()
+            && ch.is_ascii_digit()
+        {
+            self.push_digit(ch, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !self.digit_buffer.is_empty() {
+            if ev.keystroke.key.eq_ignore_ascii_case("enter")
+                || ev.keystroke.key.eq_ignore_ascii_case("return")
+            {
+                self.commit_digits(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                self.digit_buffer.clear();
+                self.digit_timer = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if ev.keystroke.key.eq_ignore_ascii_case("escape") {
             if window.is_fullscreen() {
                 toggle_fullscreen(window, cx);
                 cx.stop_propagation();
                 return;
             }
-            if self.route == Route::Settings {
-                self.go(Route::Tv, window, cx);
+            if cx.global::<UiState>().compact {
+                toggle_compact(cx);
                 cx.stop_propagation();
                 return;
             }
         }
 
+        let settings = store::settings_snapshot();
         let action = shortcuts::match_in(&settings.shortcuts, shortcuts::ALL, ev);
-        let space = !ev.keystroke.modifiers.control
-            && !ev.keystroke.modifiers.alt
-            && !ev.keystroke.modifiers.platform
-            && ev.keystroke.key.eq_ignore_ascii_case("space");
+        let space = plain && ev.keystroke.key.eq_ignore_ascii_case("space");
 
         match action {
-            Some(Action::FocusSearch) => {
-                let fh = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&fh, cx);
-            }
             Some(Action::OpenSettings) => {
                 let next = if self.route == Route::Settings {
                     Route::Tv
@@ -383,7 +485,35 @@ impl AppView {
                 ui.sidebar_open = !ui.sidebar_open;
                 cx.notify();
             }
+            Some(Action::FocusSearch) => {
+                cx.default_global::<UiState>().sidebar_open = true;
+                cx.default_global::<UiState>().compact = false;
+                let fh = self.tv_sidebar.read(cx).search_focus_handle(cx);
+                window.focus(&fh, cx);
+                cx.notify();
+            }
+            Some(Action::RefreshSources) => {
+                if self.sources_page.is_none() {
+                    self.sources_page = Some(cx.new(|cx| SourcesPage::new(window, cx)));
+                }
+                if let Some(sp) = &self.sources_page {
+                    sp.update(cx, |p, cx| p.refresh_all(cx));
+                }
+            }
+            Some(Action::OpenEpg) => {
+                let next = if self.route == Route::Epg {
+                    Route::Tv
+                } else {
+                    Route::Epg
+                };
+                self.go(next, window, cx);
+            }
+            Some(Action::Record) => {
+                toast(cx, t("Recording arrives in Phase 5"));
+            }
             Some(Action::Fullscreen) => toggle_fullscreen(window, cx),
+            Some(Action::CompactMode) => toggle_compact(cx),
+            Some(Action::AlwaysOnTop) => toggle_always_on_top(window, cx),
             Some(Action::Pip) => pip::open(cx),
             Some(Action::ZoomIn) => {
                 store::update_settings(|s| s.ui_scale = store::ui_scale_step(s.ui_scale, 1));
@@ -403,7 +533,10 @@ impl AppView {
             Some(Action::AspectRatio) => {
                 let next = aspect::next_mode(&settings.aspect_mode);
                 store::update_settings(|s| s.aspect_mode = next.into());
-                toast(cx, format!("{}: {}", t("Aspect ratio"), t(aspect::label(next))));
+                toast(
+                    cx,
+                    format!("{}: {}", t("Aspect ratio"), t(aspect::label(next))),
+                );
                 cx.refresh_windows();
             }
             Some(Action::PlayPause) if !ev.is_held => {
@@ -413,7 +546,7 @@ impl AppView {
                     }
                 });
             }
-            None if space && !ev.is_held && self.route == Route::Tv => {
+            None if space && !ev.is_held => {
                 player(cx).update(cx, |pl, cx| {
                     if pl.current.is_some() {
                         pl.toggle_pause_with_feedback(cx);
@@ -437,6 +570,18 @@ impl AppView {
             }
             Some(Action::ReloadStream) => {
                 player(cx).update(cx, |pl, cx| pl.reload(cx));
+            }
+            Some(Action::NextStreamSource) => {
+                player(cx).update(cx, |pl, cx| pl.next_stream(cx));
+            }
+            Some(Action::ChannelUp) => {
+                self.step_channel(1, cx);
+            }
+            Some(Action::ChannelDown) => {
+                self.step_channel(-1, cx);
+            }
+            Some(Action::PreviousChannel) => {
+                self.switch_previous_channel(cx);
             }
             Some(Action::AudioTrack) => {
                 player(cx).update(cx, |pl, cx| pl.cycle_audio_track(cx));
@@ -515,17 +660,36 @@ impl AppView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
+                    .child(
+                        nav_tab("nav-tv", "tv", t("TV"), self.route == Route::Tv, cx).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.go(Route::Tv, window, cx);
+                            }),
+                        ),
+                    )
                     .child(
                         nav_tab(
-                            "nav-tv",
-                            "tv",
-                            t("TV"),
-                            self.route == Route::Tv,
+                            "nav-epg",
+                            "calendar",
+                            t("EPG"),
+                            self.route == Route::Epg,
                             cx,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.go(Route::Tv, window, cx);
+                            this.go(Route::Epg, window, cx);
+                        })),
+                    )
+                    .child(
+                        nav_tab(
+                            "nav-sources",
+                            "list",
+                            t("Playlists"),
+                            self.route == Route::Sources,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.go(Route::Sources, window, cx);
                         })),
                     )
                     .child(
@@ -546,6 +710,27 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .child(
+                        div()
+                            .id("win-pin")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size_9()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .when(ui.always_on_top, |d| d.bg(p.hover))
+                            .hover(move |s| s.bg(p.hover))
+                            .child(
+                                icon("pin")
+                                    .size_4()
+                                    .text_color(if ui.always_on_top { p.accent } else { p.text }),
+                            )
+                            .on_click(|_, window, cx| {
+                                toggle_always_on_top(window, cx);
+                            }),
+                    )
                     .child(
                         icon_button("win-pip", "picture-in-picture", cx).on_click(|_, _, cx| {
                             pip::open(cx);
@@ -582,7 +767,6 @@ impl AppView {
                     ),
             );
 
-        let _ = ui;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             topbar_drag::wrap(bar, window, cx)
@@ -594,339 +778,26 @@ impl AppView {
     }
 
     fn render_tv_body(&self, cx: &mut Context<Self>) -> Div {
-        let p = pal(cx);
         let ui = *cx.global::<UiState>();
-        let url_input = self.url_input.clone();
-        let search_input = self.search_input.clone();
-        let active_key = player(cx)
-            .read(cx)
-            .current
-            .as_ref()
-            .map(|c| c.id.clone());
-        let mode = self.import_mode;
-        let visible_channels: Vec<ChannelRecord> = self.channels.iter().take(300).cloned().collect();
+        let show_sidebar = ui.sidebar_open && !ui.fullscreen && !ui.compact;
+        let side_right = store::settings_snapshot().sidebar_side == "right";
 
-        let sidebar = div()
-            .w(px(320.))
-            .flex_none()
-            .h_full()
-            .bg(p.surface)
-            .border_r_1()
-            .border_color(p.border)
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(t("Channel list").to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(p.chip)
-                                    .text_color(p.text2)
-                                    .child(format!("{}", self.channels.len())),
-                            )
-                            .when(!self.sources.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .id("clear-all-sources")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(p.chip)
-                                        .hover(move |s| s.bg(p.hover))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(p.text2)
-                                        .child(t("Clear").to_string())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            for src in this.sources.clone() {
-                                                let _ = iptv_store::delete_source(src.id);
-                                            }
-                                            this.reload_channels(cx);
-                                        })),
-                                )
-                            }),
-                    ),
-            )
-            // Import local playlist / direct URL + Merge vs Separate mode toggle
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(Input::new(&url_input))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .id("import-local-file")
-                                    .flex_1()
-                                    .h_8()
-                                    .rounded_lg()
-                                    .bg(p.accent)
-                                    .text_color(white())
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_1p5()
-                                    .cursor_pointer()
-                                    .child(icon("folder-open").size_3p5().text_color(white()))
-                                    .child(t("Import file").to_string())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_local_playlists(cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("import-url-btn")
-                                    .flex_1()
-                                    .h_8()
-                                    .rounded_lg()
-                                    .bg(p.chip)
-                                    .hover(move |s| s.bg(p.hover))
-                                    .text_color(p.text)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_1p5()
-                                    .cursor_pointer()
-                                    .child(icon("play-fill").size_3p5().text_color(p.text))
-                                    .child(t("Load URL").to_string())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let url =
-                                            this.url_input.read(cx).value().trim().to_string();
-                                        if !url.is_empty() {
-                                            this.submit_url(url, window, cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(mode_pill(
-                                "mode-merge",
-                                t("Merge mirrors"),
-                                mode == SourceMode::Merge,
-                                cx,
-                                cx.listener(|this, _, _, cx| {
-                                    this.import_mode = SourceMode::Merge;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(mode_pill(
-                                "mode-separate",
-                                t("Separate group"),
-                                mode == SourceMode::Separate,
-                                cx,
-                                cx.listener(|this, _, _, cx| {
-                                    this.import_mode = SourceMode::Separate;
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
-            .when(!self.sources.is_empty(), |d| {
-                d.child(Input::new(&search_input))
-            })
-            .child(if self.importing {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(spinner(cx))
-                    .into_any_element()
-            } else if visible_channels.is_empty() {
-                div()
-                    .flex_1()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(p.border)
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(icon("tv").size_8().text_color(p.text3))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .text_center()
-                            .child(t("No playlists loaded yet").to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text2)
-                            .text_center()
-                            .child(
-                                t("Import local .m3u / .m3u8 / .txt files or load a playlist URL to populate channels.")
-                                    .to_string(),
-                            ),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        widgets::page_scroll("channels-scroll", &self.channels_scroll)
-                            .flex_col()
-                            .children(visible_channels.into_iter().map(|ch| {
-                                let is_active = active_key.as_deref() == Some(ch.channel_key.as_str());
-                                let ch_click = ch.clone();
-                                div()
-                                    .id(SharedString::from(format!("ch-{}", ch.id)))
-                                    .px_2p5()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .when(is_active, |d| d.bg(p.hover))
-                                    .when(!is_active, |d| d.hover(move |s| s.bg(p.surface2)))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .w(px(28.))
-                                                    .flex_none()
-                                                    .text_xs()
-                                                    .text_color(p.text3)
-                                                    .child(format!("{}", ch.number)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(if is_active {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            })
-                                                            .text_color(p.text)
-                                                            .truncate()
-                                                            .child(ch.name.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text2)
-                                                            .truncate()
-                                                            .child(ch.group_name.clone()),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .flex_none()
-                                            .when(ch.stream_count > 1, |d| {
-                                                d.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(p.chip)
-                                                        .text_xs()
-                                                        .text_color(p.text2)
-                                                        .child(format!("×{}", ch.stream_count)),
-                                                )
-                                            })
-                                            .when(ch.is_drm, |d| {
-                                                d.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(rgb(0x991b1b))
-                                                        .text_xs()
-                                                        .text_color(white())
-                                                        .child("DRM"),
-                                                )
-                                            })
-                                            .when(ch.is_acestream, |d| {
-                                                d.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(rgb(0x1e40af))
-                                                        .text_xs()
-                                                        .text_color(white())
-                                                        .child("ACE"),
-                                                )
-                                            }),
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        let rec = ch_click.clone();
-                                        player(cx).update(cx, |pl, cx| {
-                                            pl.play_channel_record(&rec, cx);
-                                        });
-                                    })
-                            })),
-                    )
-                    .into_any_element()
-            });
-
-        div()
+        let video_pane = div()
             .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .when(ui.sidebar_open && !ui.fullscreen, |d| d.child(sidebar))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .bg(black())
-                    .child(slot::player_slot(cx)),
-            )
+            .min_w_0()
+            .h_full()
+            .bg(black())
+            .child(slot::player_slot(cx));
+
+        let mut row = div().flex_1().min_h_0().w_full().flex();
+        if show_sidebar && !side_right {
+            row = row.child(self.tv_sidebar.clone()).child(video_pane);
+        } else if show_sidebar && side_right {
+            row = row.child(video_pane).child(self.tv_sidebar.clone());
+        } else {
+            row = row.child(video_pane);
+        }
+        row
     }
 }
 
@@ -942,9 +813,35 @@ impl Render for AppView {
             .size_full()
             .flex()
             .flex_col()
-            .when(!ui.fullscreen, |d| d.child(self.render_titlebar(window, cx)))
+            .when(!ui.fullscreen && !ui.compact, |d| {
+                d.child(self.render_titlebar(window, cx))
+            })
             .child(match self.route {
                 Route::Tv => self.render_tv_body(cx).into_any_element(),
+                Route::Epg => {
+                    if let Some(page) = &self.epg_page {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(page.clone())
+                            .into_any_element()
+                    } else {
+                        div().flex_1().into_any_element()
+                    }
+                }
+                Route::Sources => {
+                    if let Some(page) = &self.sources_page {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(page.clone())
+                            .into_any_element()
+                    } else {
+                        div().flex_1().into_any_element()
+                    }
+                }
                 Route::Settings => {
                     if let Some(page) = &self.settings_page {
                         div()
@@ -985,34 +882,10 @@ fn nav_tab(
             d.text_color(p.text2)
                 .hover(move |st| st.bg(p.surface2).text_color(p.text))
         })
-        .child(icon(icon_name).size_4().text_color(if active { p.accent } else { p.text2 }))
+        .child(
+            icon(icon_name)
+                .size_4()
+                .text_color(if active { p.accent } else { p.text2 }),
+        )
         .child(label.to_string())
 }
-
-fn mode_pill(
-    id: &'static str,
-    label: &str,
-    active: bool,
-    cx: &App,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let p = pal(cx);
-    div()
-        .id(id)
-        .flex_1()
-        .py_1()
-        .rounded_md()
-        .text_center()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .when(active, |d| d.bg(p.hover).text_color(p.text))
-        .when(!active, |d| {
-            d.bg(p.surface2)
-                .text_color(p.text2)
-                .hover(move |s| s.text_color(p.text))
-        })
-        .child(label.to_string())
-        .on_click(on_click)
-}
-

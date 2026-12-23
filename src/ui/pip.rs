@@ -183,6 +183,55 @@ fn clear(cx: &mut App) {
     player(cx).update(cx, |p, cx| p.refresh_idle_guard(cx));
 }
 
+/// Toggles the OS "always on top" flag for `window` (native Win32 `HWND_TOPMOST` on Windows).
+pub(crate) fn set_window_always_on_top(window: &Window, on_top: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetWindowPos(
+                hwnd: isize,
+                hwnd_insert_after: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                flags: u32,
+            ) -> i32;
+        }
+        const HWND_TOPMOST: isize = -1;
+        const HWND_NOTOPMOST: isize = -2;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        if let Ok(h) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(w) = h.as_raw()
+        {
+            let insert_after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            // SAFETY: Valid HWND belonging to the live GPUI window on this thread.
+            let ok = unsafe {
+                SetWindowPos(
+                    w.hwnd.get(),
+                    insert_after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+            return ok != 0;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, on_top);
+        false
+    }
+}
+
 pub(crate) fn begin_window_move(window: &Window) {
     #[cfg(windows)]
     {

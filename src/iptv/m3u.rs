@@ -248,16 +248,37 @@ pub fn parse(content: &str, config: ParseConfig) -> ParsedPlaylist {
     result
 }
 
-/// Normalizes a multicast URL for `libmpv` / FFmpeg: strips the VLC-style `@` prefix
-/// (`udp://@225.1.2.249:30120` -> `udp://225.1.2.249:30120`, `rtp://@239.12.251.207:5000` -> `rtp://239.12.251.207:5000`).
-pub fn normalize_multicast_for_mpv(url: &str) -> String {
-    if let Some(rest) = strip_prefix_ignore_ascii_case(url, "udp://@") {
-        format!("udp://{rest}")
-    } else if let Some(rest) = strip_prefix_ignore_ascii_case(url, "rtp://@") {
-        format!("rtp://{rest}")
-    } else {
-        url.to_string()
+/// Normalizes a multicast URL for `libmpv` / FFmpeg:
+/// - If `udpxy_base` is a valid HTTP(S) URL (e.g. `http://192.168.1.1:4022`), rewrites
+///   `udp://@225.1.2.249:30120` -> `http://192.168.1.1:4022/udp/225.1.2.249:30120` and
+///   `rtp://@239.12.251.207:5000` -> `http://192.168.1.1:4022/rtp/239.12.251.207:5000`.
+/// - Otherwise strips the VLC-style `@` prefix (`udp://@ip:port` -> `udp://ip:port`).
+pub fn resolve_multicast_url(url: &str, udpxy_base: Option<&str>) -> String {
+    let udpxy = udpxy_base
+        .map(str::trim)
+        .filter(|b| is_http_url(b))
+        .map(|b| b.trim_end_matches('/'));
+    if let Some(rest) = strip_prefix_ignore_ascii_case(url, "udp://") {
+        let addr = rest.trim_start_matches('@');
+        if let Some(base) = udpxy {
+            return format!("{base}/udp/{addr}");
+        }
+        return format!("udp://{addr}");
     }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(url, "rtp://") {
+        let addr = rest.trim_start_matches('@');
+        if let Some(base) = udpxy {
+            return format!("{base}/rtp/{addr}");
+        }
+        return format!("rtp://{addr}");
+    }
+    url.to_string()
+}
+
+/// Normalizes a multicast URL for `libmpv` / FFmpeg without UDPxy rewriting.
+#[cfg(test)]
+pub fn normalize_multicast_for_mpv(url: &str) -> String {
+    resolve_multicast_url(url, None)
 }
 
 /// Checks if `s` is a valid 40-character hexadecimal AceStream content ID.
@@ -768,16 +789,24 @@ error\n";
         // DRM flag
         assert_eq!(pl.entries[1].options.drm_scheme, Some(DrmScheme::Widevine));
 
-        // Multicast UDP & RTP + normalization
+        // Multicast UDP & RTP + normalization & UDPxy rewrite
         assert_eq!(pl.entries[2].kind, StreamKind::Udp);
         assert_eq!(
             normalize_multicast_for_mpv(&pl.entries[2].url),
             "udp://225.1.2.249:30120"
         );
+        assert_eq!(
+            resolve_multicast_url(&pl.entries[2].url, Some("http://192.168.1.1:4022/")),
+            "http://192.168.1.1:4022/udp/225.1.2.249:30120"
+        );
         assert_eq!(pl.entries[3].kind, StreamKind::Rtp);
         assert_eq!(
             normalize_multicast_for_mpv(&pl.entries[3].url),
             "rtp://239.12.251.207:5000"
+        );
+        assert_eq!(
+            resolve_multicast_url(&pl.entries[3].url, Some("http://192.168.1.1:4022")),
+            "http://192.168.1.1:4022/rtp/239.12.251.207:5000"
         );
 
         // AceStream

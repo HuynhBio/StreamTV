@@ -115,20 +115,20 @@
 ### Giai đoạn 2 — Nhân phát IPTV chuyên dụng trên `libmpv`
 > **Mục tiêu**: Phát luồng truyền hình mượt, chuyển kênh cực nhanh (zapping), tự khôi phục khi mạng chập chờn và tự nhảy nguồn dự phòng khi link chết.
 
-- [ ] **Tối ưu `Player` (`src/player/controller.rs`) cho IPTV**:
-  - [ ] Hàm `play_channel(channel_id, stream_idx, cx)` nạp trực tiếp URL vào `libmpv`, hỗ trợ tăng tốc phần cứng (`hwdec`), bộ lọc khử răng cưa (`deinterlace` cho luồng truyền hình 1080i/576i!).
-  - [ ] Truyền `user-agent`, `referrer`, `http-header-fields` (Origin, Cookie, custom headers), `demuxer-lavf-o` (cho `decryption_key` của luồng DASH `.mpd`) và `demuxer-readahead-secs` / cache riêng cho từng kênh, đồng thời **reset sạch** trước mỗi lần chuyển kênh.
-  - [ ] Hỗ trợ chuẩn hóa phát multicast `udp://@` / `rtp://@` (kèm tùy chọn `udpxy` nếu dùng qua router) và tự chuyển tiếp kênh `AceStream` sang **AceStream Engine cục bộ** (`http://127.0.0.1:6878/ace/getstream?id=<hash>`, cấu hình được trong Cài đặt).
-  - [ ] Tôn trọng cài đặt `proxy` (HTTP/SOCKS5) và `ipv4_only` của ứng dụng.
-  - [ ] Cấu hình tự kết nối lại (`reconnect=1`, `reconnect_streamed=1`, `reconnect_delay_max=5`, `network-timeout`) để luồng không tự tắt khi mạng chập chờn ngắn.
-- [ ] **Cơ chế `LastPlay` + Tự chuyển nguồn dự phòng (Auto-failover)**:
-  - [ ] Khi mở kênh nhiều nguồn: ưu tiên phát ngay nguồn `LastPlay` trước.
-  - [ ] Khi luồng lỗi / hết thời gian chờ (timeout cấu hình được, ví dụ 6–10 giây): hiện thông báo OSD ngắn, tự thử nguồn dự phòng kế tiếp; khi phát thành công thì lưu làm `LastPlay` mới.
-  - [ ] Cho phép bấm đổi nhanh giữa `Nguồn 1 / Nguồn 2 / Nguồn 3…` ngay khi đang xem.
-- [ ] **Điều khiển luồng truyền hình nâng cao**:
-  - [ ] Đọc trực tiếp `track-list` từ `libmpv` để đổi **Chất lượng HLS** (`vid`), **Kênh âm thanh / thuyết minh** (`aid`), **Phụ đề DVB / WebVTT** (`sid`).
-  - [ ] Nút **Tải lại luồng (Reload stream)**, **Tỷ lệ khung hình** (`aspect_mode`), **Xoay hình**, **Cân bằng âm lượng / Equalizer**, **Chụp màn hình**.
-  - [ ] Tích hợp nút **Mở bằng trình phát ngoài** (tái sử dụng `detect_players` + `launch_external` hỗ trợ VLC, mpv, mpv.net, PotPlayer, MPC-HC/BE, Celluloid, SMPlayer).
+- [x] **Tối ưu `Player` (`src/player/controller.rs`) cho IPTV**:
+  - [x] Hàm `play_channel(channel_id, stream_idx, cx)` nạp trực tiếp URL vào `libmpv`, hỗ trợ tăng tốc phần cứng (`hwdec`), bộ lọc khử răng cưa (`deinterlace` cho luồng truyền hình 1080i/576i!).
+  - [x] Truyền `user-agent`, `referrer`, `http-header-fields` (Origin, Cookie, custom headers), `demuxer-lavf-o` (cho `decryption_key` của luồng DASH `.mpd`) và `demuxer-readahead-secs` / cache riêng cho từng kênh, đồng thời **reset sạch** trước mỗi lần chuyển kênh.
+  - [x] Hỗ trợ chuẩn hóa phát multicast `udp://@` / `rtp://@` (kèm tùy chọn `udpxy` nếu dùng qua router) và tự chuyển tiếp kênh `AceStream` sang **AceStream Engine cục bộ** (`http://127.0.0.1:6878/ace/getstream?id=<hash>`, tự dò & tự khởi chạy cục bộ, dọn phiên `pid` sạch khi chuyển kênh/thoát app).
+  - [x] Tôn trọng cài đặt `proxy` (HTTP trực tiếp + local HTTP-to-SOCKS5 proxy bridge trong `src/player/proxy.rs`) và `ipv4_only` của ứng dụng.
+  - [x] Cấu hình tự kết nối lại (`reconnect=1`, `reconnect_streamed=1`, `reconnect_delay_max=5`, `network-timeout`) để luồng không tự tắt khi mạng chập chờn ngắn.
+- [x] **Cơ chế `LastPlay` + Tự chuyển nguồn dự phòng (Auto-failover)**:
+  - [x] Khi mở kênh nhiều nguồn: ưu tiên phát ngay nguồn `LastPlay` trước.
+  - [x] Khi luồng lỗi / hết thời gian chờ (timeout cấu hình được, ví dụ 6–10 giây; 25 giây cho AceStream): hiện thông báo OSD ngắn, tự thử nguồn dự phòng kế tiếp; khi phát thành công thì lưu làm `LastPlay` mới.
+  - [x] Cho phép bấm đổi nhanh giữa `Nguồn 1 / Nguồn 2 / Nguồn 3…` ngay khi đang xem.
+- [x] **Điều khiển luồng truyền hình nâng cao**:
+  - [x] Đọc trực tiếp `track-list` từ `libmpv` để đổi **Chất lượng HLS** (`vid`), **Kênh âm thanh / thuyết minh** (`aid`), **Phụ đề DVB / WebVTT** (`sid`).
+  - [x] Nút **Tải lại luồng (Reload stream)**, **Tỷ lệ khung hình** (`aspect_mode`), **Xoay hình**, **Cân bằng âm lượng / Equalizer**, **Chụp màn hình**.
+  - [x] Tích hợp nút **Mở bằng trình phát ngoài** (tái sử dụng `detect_players` + `launch_external` hỗ trợ VLC, mpv, mpv.net, PotPlayer, MPC-HC/BE, Celluloid, SMPlayer).
 
 **Tiêu chí hoàn thành Giai đoạn 2**: Chuyển liên tục hàng chục kênh HLS/MPEG-TS (kể cả kênh có `Referer`/`User-Agent` và luồng 1080i) lên hình nhanh, tự đổi nguồn khi link hỏng, không rò RAM hay treo ứng dụng.
 
@@ -137,25 +137,25 @@
 ### Giai đoạn 3 — Giao diện Desktop kiểu Viet-SimpleTV & Phím tắt
 > **Mục tiêu**: Giao diện chuyên biệt cho xem TV trên máy tính, thao tác 1 chạm mượt mà, đầy đủ tính năng tiện dụng của Viet-SimpleTV nhưng hiện đại và đẹp hơn.
 
-- [ ] **Bố cục cửa sổ chính chuyên dụng (`src/ui/app.rs` & `src/ui/pages/tv.rs`)**:
-  - [ ] **Khung phát video chính**: chiếm phần lớn màn hình, hỗ trợ **Toàn màn hình**, **Chế độ cửa sổ gọn / không viền (Compact/Frameless)**, **Luôn hiển thị trên cùng (Always on top)** và **Picture-in-Picture (PiP)** đa màn hình.
-  - [ ] **Bảng danh sách kênh (Sidebar trái hoặc phải — tùy chọn trong Cài đặt, có nút ẩn/hiện nhanh & tự ẩn khi toàn màn hình)**:
+- [x] **Bố cục cửa sổ chính chuyên dụng (`src/ui/app.rs` & `src/ui/pages/tv.rs`)**:
+  - [x] **Khung phát video chính**: chiếm phần lớn màn hình, hỗ trợ **Toàn màn hình**, **Chế độ cửa sổ gọn / không viền (Compact/Frameless)**, **Luôn hiển thị trên cùng (Always on top)** và **Picture-in-Picture (PiP)** đa màn hình.
+  - [x] **Bảng danh sách kênh (Sidebar trái hoặc phải — tùy chọn trong Cài đặt, có nút ẩn/hiện nhanh & tự ẩn khi toàn màn hình)**:
     - Ô tìm kiếm nhanh theo tên kênh hoặc số kênh (hỗ trợ tìm **không dấu tiếng Việt**, ví dụ gõ `vtv3`, `the thao`).
     - Bộ lọc nhanh: **Tất cả**, **Yêu thích**, **Gần đây**, và danh sách **Nhóm kênh** (`group-title`).
-    - Danh sách kênh cuộn mượt / ảo hóa cho hàng nghìn kênh, hiện: số kênh, logo (`image_cache` + icon mặc định), tên kênh, chương trình đang phát (khi có EPG), badge số nguồn dự phòng (`3 nguồn`), badge cảnh báo `DRM` nếu có.
-  - [ ] **Thanh OSD thông tin kênh trên video** (hiện vài giây khi chuyển kênh hoặc di chuột):
-    - Logo + Số kênh + Tên kênh + Tên nhóm + Bộ chọn nhanh `Nguồn 1 / 2 / 3` + Độ phân giải / FPS / Codec đang phát + Nút Yêu thích + Nút Ghi hình + Nút EPG.
-- [ ] **Trình quản lý nguồn Playlist (M3U Manager)**:
-  - [ ] Thêm nguồn từ **URL** hoặc **chọn tệp từ máy** (`.m3u`, `.m3u8`, `.txt`), chọn chế độ **Gộp nguồn dự phòng** hoặc **Giữ nhóm riêng**.
-  - [ ] Bật/tắt, sửa tên/URL, làm mới từng nguồn hoặc làm mới tất cả, xóa nguồn; hiển thị tiến độ tải & số kênh tìm thấy.
-- [ ] **Hệ thống Phím tắt TV chuyên dụng (`src/shortcuts.rs`)**:
-  - [ ] Kênh tiếp theo / Kênh trước đó (`PageDown`/`PageUp` hoặc `↑`/`↓`), **Quay lại kênh vừa xem** (`Backspace` — tính năng cực tiện của TV/SimpleTV!).
-  - [ ] Bấm **dãy phím số `0–9`** để nhảy thẳng tới số kênh (có OSD hiện số đang gõ, tự chuyển sau ~1.2 giây hoặc khi bấm `Enter`).
-  - [ ] Đổi nguồn dự phòng kế tiếp, Ẩn/hiện danh sách kênh (`Tab` / `Ctrl+B`), Toàn màn hình (`F` / double-click), PiP (`I`), Luôn trên cùng, Tỷ lệ khung hình (`Z`), Chụp màn hình (`Shift+S`), Tải lại luồng (`R`), Mở Cài đặt (`Ctrl+,`).
-  - [ ] Toàn bộ phím tắt tùy chỉnh được ngay trong **Cài đặt → Phím tắt**.
-- [ ] **Cài đặt & Ngôn ngữ (EN / VI)**:
-  - [ ] Bộ Cài đặt gọn nhẹ (Giao diện & Hiệu ứng, Trình phát & Giải mã, Nguồn IPTV & EPG, Phím tắt, Ghi hình, Mạng/Proxy & Dữ liệu Portable).
-  - [ ] Chỉ hỗ trợ 2 ngôn ngữ giao diện là **Tiếng Anh** và **Tiếng Việt** (không duy trì thêm bản dịch ngôn ngữ khác).
+    - Danh sách kênh cuộn mượt / ảo hóa (`uniform_list`) cho hàng nghìn kênh, hiện: số kênh, logo (`image_cache` + icon mặc định), tên kênh, nút sao yêu thích, badge số nguồn dự phòng (`3 nguồn`), badge cảnh báo `DRM` / `ACE` nếu có.
+  - [x] **Thanh OSD thông tin kênh trên video** (hiện vài giây khi chuyển kênh hoặc di chuột):
+    - Logo + Số kênh + Tên kênh + Tên nhóm + Bộ chọn nhanh `Nguồn 1 / 2 / 3` + Độ phân giải / FPS / Codec đang phát + Nút Yêu thích + Nút Ghi hình + Nút EPG + Chế độ gọn.
+- [x] **Trình quản lý nguồn Playlist (M3U Manager — `src/ui/pages/sources.rs`)**:
+  - [x] Thêm nguồn từ **URL** hoặc **chọn tệp từ máy** (`.m3u`, `.m3u8`, `.txt`), chọn chế độ **Gộp nguồn dự phòng** hoặc **Giữ nhóm riêng**.
+  - [x] Bật/tắt, sửa tên/URL, làm mới từng nguồn hoặc làm mới tất cả, xóa nguồn; hiển thị tiến độ tải & số kênh tìm thấy.
+- [x] **Hệ thống Phím tắt TV chuyên dụng (`src/shortcuts.rs`)**:
+  - [x] Kênh tiếp theo / Kênh trước đó (`PageDown`/`PageUp`), **Quay lại kênh vừa xem** (`Backspace` — tính năng cực tiện của TV/SimpleTV!).
+  - [x] Bấm **dãy phím số `0–9`** để nhảy thẳng tới số kênh (có OSD hiện số đang gõ kèm tên kênh khớp, tự chuyển sau ~1.2 giây hoặc khi bấm `Enter`, hủy bằng `Esc`).
+  - [x] Đổi nguồn dự phòng kế tiếp (`N`), Ẩn/hiện danh sách kênh (`Tab` / `Ctrl+B`), Toàn màn hình (`F` / double-click), Chế độ gọn (`T`), Luôn trên cùng (`P`), PiP (`I`), Tỷ lệ khung hình (`Z`), Xoay hình (`Shift+V`), Chụp màn hình (`Shift+S`), Tải lại luồng (`R`), Mở Cài đặt (`Ctrl+,`).
+  - [x] Toàn bộ phím tắt tùy chỉnh được ngay trong **Cài đặt → Phím tắt**.
+- [x] **Cài đặt & Ngôn ngữ (EN / VI)**:
+  - [x] Bộ Cài đặt gọn nhẹ (Giao diện & Hiệu ứng + vị trí Sidebar trái/phải, Trình phát & Giải mã, Phím tắt, Mạng/Proxy/UDPxy/AceStream & Dữ liệu Portable).
+  - [x] Chỉ hỗ trợ 2 ngôn ngữ giao diện là **Tiếng Anh** và **Tiếng Việt** (không duy trì thêm bản dịch ngôn ngữ khác).
 
 **Tiêu chí hoàn thành Giai đoạn 3**: Trở thành ứng dụng xem IPTV độc lập hoàn chỉnh, dùng hằng ngày thay thế được Viet-SimpleTV trên cả Windows và Linux.
 
@@ -220,7 +220,7 @@
 | 2026-12-23 | Chuyển hướng ứng dụng độc lập | Hoàn thành | Cập nhật `IPTV_ROADMAP.md` sang mô hình ứng dụng IPTV riêng cho Windows & Linux dựa trên lõi Stream Tube |
 | 2026-12-23 | Giai đoạn 0 | Hoàn thành | Khởi tạo `streamtv` (Rust 2024 + GPUI + `libmpv` + SQLite), gỡ hoàn toàn mã YouTube & `rquickjs`, dựng `AppView` + `SettingsPage` + kiểm thử 29/29 unit tests, 0 lỗi/0 cảnh báo |
 | 2026-12-23 | Giai đoạn 1 | Hoàn thành | Xây dựng `src/iptv/` (parser M3U/M3U8/TXT + `$OPT:` + `decryption_key` + `rtp://` + AceStream, gom nguồn `TVSources`, SQLite bảo toàn `LastPlay`/Yêu thích, loader nền + nhập file/URL trên UI); 37/37 unit tests đạt (gồm 8 tệp thật `IPTV_List`) |
-| — | Giai đoạn 2 | Chưa bắt đầu | Nhân phát `libmpv` cho IPTV, `LastPlay`, Auto-failover & track selector |
-| — | Giai đoạn 3 | Chưa bắt đầu | Giao diện Desktop kiểu Viet-SimpleTV, PiP, phím tắt số kênh & song ngữ EN/VI |
+| 2026-12-23 | Giai đoạn 2 | Hoàn thành | Nâng cấp nhân phát `libmpv`: Auto-failover + watchdog timeout + lưu `LastPlay` sau khi lên hình, đổi nguồn dự phòng `1/2/3`, đọc `track-list` (`vid`/`aid`/`sid`), cầu nối `SOCKS5` + `UDPxy` + `AceStream Engine` cục bộ; 41/41 unit tests đạt, 0 lỗi/0 cảnh báo |
+| 2026-12-23 | Giai đoạn 3 | Hoàn thành | Xây dựng giao diện Desktop kiểu Viet-SimpleTV: sidebar ảo hóa `uniform_list` (trái/phải, logo kênh, lọc Tất cả/Yêu thích/Gần đây/Nhóm), M3U Manager đầy đủ (`sources.rs`), bấm số `0–9` chọn kênh + `Backspace` kênh vừa xem, chế độ gọn (`T`), luôn trên cùng (`P`), OSD kênh & song ngữ EN/VI; 41/41 tests đạt, 0 lỗi/0 cảnh báo |
 | — | Giai đoạn 4 | Chưa bắt đầu | Lịch phát sóng EPG (XMLTV), kiểm tra kênh sống/chết & quản lý kênh |
 | — | Giai đoạn 5 | Chưa bắt đầu | Ghi hình / Hẹn giờ, Timeshift / Catch-up, Xtream Codes & Đóng gói Win/Linux |

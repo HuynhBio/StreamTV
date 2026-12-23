@@ -17,6 +17,8 @@ parking_lot = "0.12"
 sha2 = "0.11"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+flate2 = "1"
+quick-xml = "0.41"
 dirs = "6"
 libloading = "0.9"
 image = { version = "0.25", default-features = false }

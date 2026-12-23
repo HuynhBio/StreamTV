@@ -95,7 +95,6 @@ pub fn import_remote_url(url: &str, name: Option<&str>, mode: SourceMode) -> Res
 }
 
 /// Refreshes an existing source from disk or network, recording any error in `sources.last_error`.
-#[allow(dead_code)]
 pub fn refresh_source(source: &iptv_store::SourceRecord) -> Result<LoadSummary> {
     let res = if source.is_local {
         import_local_file(Path::new(&source.location), Some(&source.name), source.mode)
@@ -120,6 +119,9 @@ fn persist_parsed(
     let skipped_entries = parsed.skipped_entries;
     let epg_url = parsed.epg_urls.first().map(String::as_str);
     let total_channels = iptv_store::save_source_entries(source_id, &parsed.entries, epg_url)?;
+    if epg_url.is_some() {
+        let _ = crate::iptv::epg::sync_epg_urls_from_playlists();
+    }
     Ok(LoadSummary {
         source_id,
         source_name: name.to_string(),

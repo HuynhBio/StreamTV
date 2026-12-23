@@ -1,8 +1,15 @@
-//! IPTV player controller: owns the `libmpv` instance, stream metadata, playback state, and frame delivery.
+//! IPTV player controller: owns the `libmpv` instance, failover mirror switching,
+//! `LastPlay` persistence, AceStream session lifecycle, `track-list` control, and frame delivery.
 use super::mpv::{Mpv, MpvEvent, PropValue};
+use super::proxy;
 use crate::i18n::{t as translate, tf};
+use crate::iptv::acestream::{self, AceSession};
+use crate::iptv::m3u::{DrmScheme, StreamKind, resolve_multicast_url};
+use crate::iptv::store::{
+    self as iptv_store, ChannelRecord, ChannelStreamRecord, preferred_stream_index,
+};
 use crate::store;
-use crate::ui::toast;
+use crate::ui::{blocking, toast};
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +34,136 @@ pub struct StreamTarget {
     pub headers: StreamHeaders,
     pub decryption_key: Option<String>,
     pub network_caching_ms: Option<u32>,
+    pub is_acestream: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Sub,
+}
+
+/// A video (HLS quality variant), audio, or subtitle track reported by `libmpv`'s `track-list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackInfo {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub selected: bool,
+}
+
+impl TrackInfo {
+    pub fn display_label(&self) -> String {
+        match self.kind {
+            TrackKind::Video => {
+                if let Some(h) = self.height.filter(|&h| h > 0) {
+                    if let Some(c) = &self.codec {
+                        format!("{h}p ({c})")
+                    } else {
+                        format!("{h}p")
+                    }
+                } else {
+                    self.title
+                        .clone()
+                        .or_else(|| self.codec.clone())
+                        .unwrap_or_else(|| format!("Video #{}", self.id))
+                }
+            }
+            TrackKind::Audio | TrackKind::Sub => {
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(t) = self.title.as_deref().filter(|s| !s.is_empty()) {
+                    parts.push(t);
+                }
+                if let Some(l) = self.lang.as_deref().filter(|s| !s.is_empty())
+                    && !parts.iter().any(|p| p.eq_ignore_ascii_case(l))
+                {
+                    parts.push(l);
+                }
+                if parts.is_empty() {
+                    if let Some(c) = &self.codec {
+                        format!("#{} ({c})", self.id)
+                    } else {
+                        format!("#{}", self.id)
+                    }
+                } else {
+                    parts.join(" · ")
+                }
+            }
+        }
+    }
+}
+
+/// Parses `libmpv`'s JSON `track-list` property into structured tracks.
+pub fn parse_track_list(raw_json: &str) -> Vec<TrackInfo> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw_json)
+    else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| {
+            let obj = v.as_object()?;
+            let id = obj.get("id")?.as_i64()?;
+            let kind = match obj.get("type")?.as_str()? {
+                "video" => TrackKind::Video,
+                "audio" => TrackKind::Audio,
+                "sub" => TrackKind::Sub,
+                _ => return None,
+            };
+            let str_field = |k: &str| {
+                obj.get(k)
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let u32_field = |k: &str| obj.get(k).and_then(|x| x.as_u64()).map(|n| n as u32);
+            Some(TrackInfo {
+                id,
+                kind,
+                title: str_field("title"),
+                lang: str_field("lang"),
+                codec: str_field("codec"),
+                width: u32_field("demux-w"),
+                height: u32_field("demux-h"),
+                selected: obj
+                    .get("selected")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// Selects the next untried failover stream index, skipping unsupported hardware-DRM streams.
+pub fn next_failover_index(
+    streams: &[ChannelStreamRecord],
+    tried: &[usize],
+    current_idx: usize,
+) -> Option<usize> {
+    let len = streams.len();
+    if len <= 1 {
+        return None;
+    }
+    for offset in 1..len {
+        let idx = (current_idx + offset) % len;
+        if tried.contains(&idx) {
+            continue;
+        }
+        let unsupported_drm = streams[idx]
+            .options
+            .drm_scheme
+            .is_some_and(DrmScheme::is_unsupported_hardware_drm);
+        if !unsupported_drm {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,15 +198,6 @@ pub const EQ_PRESETS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-#[allow(dead_code)]
-pub fn eq_label(id: &str) -> &'static str {
-    EQ_PRESETS
-        .iter()
-        .find(|&&(k, _, _)| k == id)
-        .map(|&(_, l, _)| l)
-        .unwrap_or("Off")
-}
-
 fn eq_filter(id: &str) -> &'static str {
     EQ_PRESETS
         .iter()
@@ -82,6 +210,12 @@ pub struct Player {
     mpv: Option<Arc<Mpv>>,
     pub init_error: Option<String>,
     pub current: Option<StreamTarget>,
+    pub active_channel: Option<ChannelRecord>,
+    pub streams: Vec<ChannelStreamRecord>,
+    pub active_stream_idx: usize,
+    tried_streams: Vec<usize>,
+    pub failover_notice: Option<String>,
+    pub tracks: Vec<TrackInfo>,
     pub loading: bool,
     pub buffering: bool,
     pub paused: bool,
@@ -99,6 +233,10 @@ pub struct Player {
     pub auto_crop: super::aspect::AutoCrop,
     pub show_stats: bool,
     in_pip: bool,
+    load_serial: u64,
+    watchdog: Option<Task<()>>,
+    ace_task: Option<Task<()>>,
+    active_ace: Option<AceSession>,
     keyboard_feedback: Option<(KeyboardFeedback, Task<()>)>,
     feedback_serial: u64,
     last_prop_notify: Instant,
@@ -124,6 +262,12 @@ impl Player {
             mpv: None,
             init_error: None,
             current: None,
+            active_channel: None,
+            streams: Vec::new(),
+            active_stream_idx: 0,
+            tried_streams: Vec::new(),
+            failover_notice: None,
+            tracks: Vec::new(),
             loading: false,
             buffering: false,
             paused: false,
@@ -141,6 +285,10 @@ impl Player {
             auto_crop: super::aspect::AutoCrop::default(),
             show_stats: false,
             in_pip: false,
+            load_serial: 0,
+            watchdog: None,
+            ace_task: None,
+            active_ace: None,
             keyboard_feedback: None,
             feedback_serial: 0,
             last_prop_notify: Instant::now(),
@@ -162,6 +310,52 @@ impl Player {
             .map(|(fb, _)| (*fb, self.feedback_serial))
     }
 
+    pub fn active_source_name(&self) -> Option<&str> {
+        self.streams
+            .get(self.active_stream_idx)
+            .map(|s| s.source_name.as_str())
+    }
+
+    pub fn video_tracks(&self) -> Vec<&TrackInfo> {
+        self.tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video)
+            .collect()
+    }
+
+    pub fn audio_tracks(&self) -> Vec<&TrackInfo> {
+        self.tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio)
+            .collect()
+    }
+
+    pub fn sub_tracks(&self) -> Vec<&TrackInfo> {
+        self.tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Sub)
+            .collect()
+    }
+
+    pub fn active_codec_summary(&self) -> String {
+        let vcodec = self
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video && t.selected)
+            .and_then(|t| t.codec.as_deref());
+        let acodec = self
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio && t.selected)
+            .and_then(|t| t.codec.as_deref());
+        match (vcodec, acodec) {
+            (Some(v), Some(a)) => format!("{v}/{a}"),
+            (Some(v), None) => v.to_string(),
+            (None, Some(a)) => a.to_string(),
+            (None, None) => String::new(),
+        }
+    }
+
     pub fn show_keyboard_feedback(&mut self, fb: KeyboardFeedback, cx: &mut Context<Self>) {
         self.feedback_serial = self.feedback_serial.wrapping_add(1);
         let task = cx.spawn(async move |this, cx| {
@@ -175,6 +369,13 @@ impl Player {
         });
         self.keyboard_feedback = Some((fb, task));
         cx.notify();
+    }
+
+    fn stop_active_ace(&mut self) {
+        self.ace_task = None;
+        if let Some(session) = self.active_ace.take() {
+            acestream::stop_session_async(session);
+        }
     }
 
     fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
@@ -243,28 +444,88 @@ impl Player {
         }
     }
 
+    fn arm_watchdog(&mut self, serial: u64, timeout_secs: u32, cx: &mut Context<Self>) {
+        let dur = Duration::from_secs(u64::from(timeout_secs.clamp(4, 45)));
+        self.watchdog = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(dur).await;
+            let _ = this.update(cx, |p, cx| {
+                if p.load_serial != serial || !p.loading {
+                    return;
+                }
+                p.handle_stream_failure(
+                    format!("Stream timed out after {timeout_secs}s"),
+                    cx,
+                );
+            });
+        }));
+    }
+
+    fn refresh_tracks(&mut self) {
+        if let Some(mpv) = &self.mpv
+            && let Some(raw) = mpv.get_string("track-list")
+        {
+            self.tracks = parse_track_list(&raw);
+        }
+    }
+
+    fn persist_last_play_success(&self) {
+        if let Some(ch) = &self.active_channel
+            && let Some(st) = self.streams.get(self.active_stream_idx)
+        {
+            let _ = iptv_store::record_last_play(&ch.channel_key, &st.stream_key);
+        }
+    }
+
+    fn handle_stream_failure(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.watchdog = None;
+        if let Some(next_idx) =
+            next_failover_index(&self.streams, &self.tried_streams, self.active_stream_idx)
+        {
+            let total = self.streams.len();
+            let notice = tf!("Switching to backup source {0}/{1}…", next_idx + 1, total);
+            self.failover_notice = Some(notice);
+            self.start_channel_stream(next_idx, false, cx);
+            return;
+        }
+        self.loading = false;
+        self.buffering = false;
+        self.failover_notice = None;
+        self.error = Some(reason);
+        self.refresh_idle_guard(cx);
+        cx.notify();
+    }
+
     fn handle_event(&mut self, ev: MpvEvent, cx: &mut Context<Self>) {
         match ev {
             MpvEvent::FileLoaded => {
                 self.loading = false;
+                self.watchdog = None;
                 self.error = None;
                 self.eof = false;
+                self.failover_notice = None;
+                self.persist_last_play_success();
+                self.refresh_tracks();
                 self.refresh_idle_guard(cx);
                 cx.notify();
             }
             MpvEvent::PlaybackRestart => {
                 self.loading = false;
                 self.buffering = false;
+                self.watchdog = None;
+                self.failover_notice = None;
+                self.refresh_tracks();
                 self.refresh_idle_guard(cx);
                 cx.notify();
             }
             MpvEvent::EndFile { eof, error } => {
-                self.loading = false;
                 self.buffering = false;
-                self.eof = eof;
                 if let Some(err) = error {
-                    self.error = Some(err);
+                    self.handle_stream_failure(err, cx);
+                    return;
                 }
+                self.loading = false;
+                self.watchdog = None;
+                self.eof = eof;
                 self.refresh_idle_guard(cx);
                 cx.notify();
             }
@@ -323,7 +584,9 @@ impl Player {
                     self.auto_crop.feed(bars);
                 }
                 if let Some(buf) = image::RgbaImage::from_raw(vf.width, vf.height, vf.data) {
-                    let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+                    let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                        buf
+                    )]));
                     if let Some(prev) = self.frame.replace(img) {
                         self.old_frames.push(prev);
                         if self.old_frames.len() > 2 {
@@ -340,12 +603,16 @@ impl Player {
         }
     }
 
-    /// Starts playing an IPTV stream target directly in `libmpv`.
+    /// Low-level `libmpv` loader with clean per-stream header/demuxer/proxy reset & watchdog.
     pub fn play_target(&mut self, target: StreamTarget, cx: &mut Context<Self>) {
         let Some(mpv) = self.ensure_mpv(cx) else {
             return;
         };
+        self.load_serial = self.load_serial.wrapping_add(1);
+        let serial = self.load_serial;
+
         self.current = Some(target.clone());
+        self.tracks.clear();
         self.loading = true;
         self.buffering = false;
         self.error = None;
@@ -354,7 +621,7 @@ impl Player {
         self.duration = 0.0;
         self.auto_crop = super::aspect::AutoCrop::default();
 
-        // Reset per-stream network headers cleanly before loading the new stream.
+        // Reset per-stream headers & demuxer options cleanly before every channel switch.
         let ua = target
             .headers
             .user_agent
@@ -374,39 +641,77 @@ impl Player {
             fields.push(format!("{k}: {v}"));
         }
         mpv.set("http-header-fields", &fields.join(","));
+
         if let Some(key) = &target.decryption_key {
             mpv.set("demuxer-lavf-o", &format!("decryption_key={key}"));
         } else {
             mpv.set("demuxer-lavf-o", "");
         }
-        if let Some(ms) = target.network_caching_ms {
-            let secs = (ms as f64 / 1000.0).clamp(1.0, 30.0);
-            mpv.set_f64("demuxer-readahead-secs", secs);
-        }
 
         let s = store::settings_snapshot();
-        if let Some(proxy) = store::proxy_setting()
-            && store::mpv_http_proxy(&proxy)
-        {
-            mpv.set("http-proxy", &proxy);
+        let readahead = target
+            .network_caching_ms
+            .map(|ms| (ms as f64 / 1000.0).clamp(1.0, 30.0))
+            .unwrap_or(if target.is_acestream { 10.0 } else { 4.0 });
+        mpv.set_f64("demuxer-readahead-secs", readahead);
+
+        let timeout_secs = if target.is_acestream {
+            s.stream_timeout_secs.max(25)
+        } else {
+            s.stream_timeout_secs
+        };
+        mpv.set("network-timeout", &timeout_secs.to_string());
+
+        let reconnect_opts = if s.auto_reconnect {
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
+        } else {
+            ""
+        };
+        mpv.set("stream-lavf-o", reconnect_opts);
+
+        // Resolve multicast (with optional UDPxy) or SOCKS5 local HTTP proxy bridge.
+        let udpxy = (!s.udpxy_url.trim().is_empty()).then_some(s.udpxy_url.as_str());
+        let mut play_url = resolve_multicast_url(&target.url, udpxy);
+
+        if let Some(proxy_str) = store::proxy_setting() {
+            let is_http_stream = play_url.starts_with("http://") || play_url.starts_with("https://");
+            if !target.is_acestream && is_http_stream && proxy::needs_socks_bridge(&proxy_str) {
+                mpv.set("http-proxy", "");
+                if let Some(bridged) = proxy::local_url(&play_url, &target.headers) {
+                    play_url = bridged;
+                }
+            } else if !target.is_acestream && store::mpv_http_proxy(&proxy_str) {
+                mpv.set("http-proxy", &proxy_str);
+            } else {
+                mpv.set("http-proxy", "");
+            }
         } else {
             mpv.set("http-proxy", "");
         }
-        mpv.set("network-timeout", &s.stream_timeout_secs.to_string());
+
+        mpv.set("vid", "auto");
+        mpv.set("aid", "auto");
         mpv.set_flag("pause", false);
 
-        let play_url = crate::iptv::m3u::normalize_multicast_for_mpv(&target.url);
+        self.arm_watchdog(serial, timeout_secs, cx);
+
         if let Err(e) = mpv.command(&["loadfile", &play_url, "replace"]) {
-            self.loading = false;
-            self.error = Some(e.to_string());
-            toast(cx, tf!("Stream error: {0}", e));
+            self.handle_stream_failure(e.to_string(), cx);
+            return;
         }
         self.refresh_idle_guard(cx);
         cx.notify();
     }
 
-    /// Convenience helper for playing a bare IPTV stream URL (used by quick test input).
+    /// Plays a direct IPTV URL (not backed by a SQLite channel record).
     pub fn play_url(&mut self, url: String, title: Option<String>, cx: &mut Context<Self>) {
+        self.stop_active_ace();
+        self.active_channel = None;
+        self.streams.clear();
+        self.active_stream_idx = 0;
+        self.tried_streams.clear();
+        self.failover_notice = None;
+
         let trimmed = url.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -446,70 +751,189 @@ impl Player {
                 headers: StreamHeaders::default(),
                 decryption_key: None,
                 network_caching_ms: None,
+                is_acestream: false,
             },
             cx,
         );
     }
 
-    /// Plays a channel stored in SQLite, preferring its `LastPlay` mirror stream when available.
-    pub fn play_channel_record(
+    /// Opens an IPTV channel from SQLite, starting from `stream_idx` or its saved `LastPlay` source,
+    /// with automatic failover across backup mirror streams on timeout or error.
+    pub fn play_channel(
         &mut self,
-        ch: &crate::iptv::store::ChannelRecord,
+        ch: ChannelRecord,
+        stream_idx: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let streams = crate::iptv::store::channel_streams(ch.id);
+        let streams = iptv_store::channel_streams(ch.id);
         if streams.is_empty() {
             toast(cx, translate("No streams available for this channel"));
             return;
         }
-        let idx =
-            crate::iptv::store::preferred_stream_index(&streams, ch.last_stream_key.as_deref());
-        let st = &streams[idx];
-        if st.kind == crate::iptv::m3u::StreamKind::AceStream {
-            toast(
-                cx,
-                translate("AceStream channel detected (AceStream Engine bridge arrives in Phase 2)"),
-            );
+        let start_idx = stream_idx
+            .filter(|&i| i < streams.len())
+            .unwrap_or_else(|| preferred_stream_index(&streams, ch.last_stream_key.as_deref()));
+
+        self.active_channel = Some(ch);
+        self.streams = streams;
+        self.tried_streams.clear();
+        self.failover_notice = None;
+        self.start_channel_stream(start_idx, true, cx);
+    }
+
+    /// Switches manually to mirror index `idx` of the active channel.
+    pub fn switch_stream(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.streams.len() {
             return;
         }
+        self.tried_streams.clear();
+        self.failover_notice = None;
+        self.start_channel_stream(idx, true, cx);
+    }
+
+    /// Cycles to the next mirror source of the active channel (`N` shortcut).
+    pub fn next_stream(&mut self, cx: &mut Context<Self>) {
+        if self.streams.len() <= 1 {
+            return;
+        }
+        let next = (self.active_stream_idx + 1) % self.streams.len();
+        self.switch_stream(next, cx);
+        toast(
+            cx,
+            tf!("Source {0}/{1}", next + 1, self.streams.len()),
+        );
+    }
+
+    fn start_channel_stream(
+        &mut self,
+        idx: usize,
+        reset_tried: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_active_ace();
+        if reset_tried {
+            self.tried_streams.clear();
+        }
+        if !self.tried_streams.contains(&idx) {
+            self.tried_streams.push(idx);
+        }
+        self.active_stream_idx = idx;
+
+        let Some(ch) = self.active_channel.clone() else {
+            return;
+        };
+        let Some(st) = self.streams.get(idx).cloned() else {
+            return;
+        };
+
         if st
             .options
             .drm_scheme
-            .is_some_and(crate::iptv::m3u::DrmScheme::is_unsupported_hardware_drm)
+            .is_some_and(DrmScheme::is_unsupported_hardware_drm)
         {
-            toast(
+            self.handle_stream_failure(
+                translate("This channel uses DRM (Widevine/PlayReady) which is not supported")
+                    .to_string(),
                 cx,
-                translate("This channel uses DRM (Widevine/PlayReady) which is not supported"),
             );
             return;
         }
-        let _ = crate::iptv::store::record_last_play(&ch.channel_key, &st.stream_key);
-        self.play_target(
-            StreamTarget {
+
+        if st.kind == StreamKind::AceStream {
+            self.load_serial = self.load_serial.wrapping_add(1);
+            let serial = self.load_serial;
+            self.current = Some(StreamTarget {
                 id: ch.channel_key.clone(),
                 title: ch.name.clone(),
                 group: ch.group_name.clone(),
                 url: st.url.clone(),
                 logo: ch.logo.clone(),
                 headers: st.options.headers.clone(),
-                decryption_key: st.options.decryption_key.clone(),
+                decryption_key: None,
                 network_caching_ms: st.options.network_caching_ms,
+                is_acestream: true,
+            });
+            self.loading = true;
+            self.error = None;
+            self.failover_notice = Some(translate("Starting AceStream Engine…").to_string());
+            cx.notify();
+
+            let content_id = st.url.clone();
+            self.ace_task = Some(cx.spawn(async move |this, cx| {
+                let res = blocking(move || acestream::prepare_session(&content_id)).await;
+                let _ = this.update(cx, |p, cx| {
+                    if p.load_serial != serial {
+                        if let Ok(sess) = res {
+                            acestream::stop_session_async(sess);
+                        }
+                        return;
+                    }
+                    match res {
+                        Ok(session) => {
+                            let url = session.stream_url.clone();
+                            p.active_ace = Some(session);
+                            p.failover_notice = None;
+                            p.play_target(
+                                StreamTarget {
+                                    id: ch.channel_key,
+                                    title: ch.name,
+                                    group: ch.group_name,
+                                    url,
+                                    logo: ch.logo,
+                                    headers: StreamHeaders::default(),
+                                    decryption_key: None,
+                                    network_caching_ms: st.options.network_caching_ms,
+                                    is_acestream: true,
+                                },
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            p.handle_stream_failure(e.to_string(), cx);
+                        }
+                    }
+                });
+            }));
+            return;
+        }
+
+        self.play_target(
+            StreamTarget {
+                id: ch.channel_key,
+                title: ch.name,
+                group: ch.group_name,
+                url: st.url,
+                logo: ch.logo,
+                headers: st.options.headers,
+                decryption_key: st.options.decryption_key,
+                network_caching_ms: st.options.network_caching_ms,
+                is_acestream: false,
             },
             cx,
         );
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if let Some(target) = self.current.clone() {
+        if self.active_channel.is_some() && !self.streams.is_empty() {
+            let idx = self.active_stream_idx.min(self.streams.len() - 1);
+            self.start_channel_stream(idx, true, cx);
+        } else if let Some(target) = self.current.clone() {
             self.play_target(target, cx);
         }
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.load_serial = self.load_serial.wrapping_add(1);
+        self.watchdog = None;
+        self.stop_active_ace();
         if let Some(mpv) = &self.mpv {
             let _ = mpv.command(&["stop"]);
         }
         self.current = None;
+        self.active_channel = None;
+        self.streams.clear();
+        self.tracks.clear();
+        self.failover_notice = None;
         self.loading = false;
         self.buffering = false;
         self.paused = false;
@@ -591,18 +1015,71 @@ impl Player {
         }
     }
 
+    /// Cycles through HLS video variants (`vid`: Auto → variant 1 → variant 2 …).
+    pub fn cycle_video_quality(&mut self, cx: &mut Context<Self>) {
+        self.refresh_tracks();
+        let vids: Vec<TrackInfo> = self.video_tracks().into_iter().cloned().collect();
+        if vids.len() <= 1 {
+            toast(cx, translate("Single video quality"));
+            return;
+        }
+        let cur_idx = vids.iter().position(|t| t.selected);
+        let next = match cur_idx {
+            Some(i) if i + 1 < vids.len() => Some(&vids[i + 1]),
+            _ => Some(&vids[0]),
+        };
+        if let Some(t) = next
+            && let Some(mpv) = &self.mpv
+        {
+            mpv.set("vid", &t.id.to_string());
+            self.refresh_tracks();
+            toast(cx, tf!("Quality: {0}", t.display_label()));
+            cx.notify();
+        }
+    }
+
     pub fn cycle_audio_track(&mut self, cx: &mut Context<Self>) {
+        self.refresh_tracks();
+        let auds: Vec<TrackInfo> = self.audio_tracks().into_iter().cloned().collect();
+        if auds.is_empty() {
+            toast(cx, translate("No audio tracks"));
+            return;
+        }
+        let cur_idx = auds.iter().position(|t| t.selected).unwrap_or(0);
+        let next = &auds[(cur_idx + 1) % auds.len()];
         if let Some(mpv) = &self.mpv {
-            let _ = mpv.command(&["cycle", "audio"]);
-            toast(cx, translate("Cycle audio track"));
+            mpv.set("aid", &next.id.to_string());
+            self.refresh_tracks();
+            toast(cx, tf!("Audio: {0}", next.display_label()));
+            cx.notify();
         }
     }
 
     pub fn cycle_subtitles(&mut self, cx: &mut Context<Self>) {
-        if let Some(mpv) = &self.mpv {
-            let _ = mpv.command(&["cycle", "sub"]);
-            toast(cx, translate("Cycle subtitles"));
+        self.refresh_tracks();
+        let subs: Vec<TrackInfo> = self.sub_tracks().into_iter().cloned().collect();
+        if subs.is_empty() {
+            toast(cx, translate("No subtitles available"));
+            return;
         }
+        let cur_idx = subs.iter().position(|t| t.selected);
+        let Some(mpv) = &self.mpv else { return };
+        match cur_idx {
+            None => {
+                mpv.set("sid", &subs[0].id.to_string());
+                toast(cx, tf!("Subtitles: {0}", subs[0].display_label()));
+            }
+            Some(i) if i + 1 < subs.len() => {
+                mpv.set("sid", &subs[i + 1].id.to_string());
+                toast(cx, tf!("Subtitles: {0}", subs[i + 1].display_label()));
+            }
+            Some(_) => {
+                mpv.set("sid", "no");
+                toast(cx, translate("Subtitles: Off"));
+            }
+        }
+        self.refresh_tracks();
+        cx.notify();
     }
 
     pub fn screenshot(&mut self, cx: &mut Context<Self>) {
@@ -636,3 +1113,55 @@ impl Player {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iptv::m3u::StreamOptions;
+
+    #[::core::prelude::v1::test]
+    fn parses_mpv_track_list_json_variants_audio_and_subtitles() {
+        let json = r#"[
+            {"id":1,"type":"video","codec":"h264","demux-w":1920,"demux-h":1080,"selected":true},
+            {"id":2,"type":"video","codec":"h264","demux-w":1280,"demux-h":720,"selected":false},
+            {"id":1,"type":"audio","lang":"vie","title":"Thuyết minh","codec":"aac","selected":true},
+            {"id":2,"type":"audio","lang":"eng","codec":"aac","selected":false},
+            {"id":1,"type":"sub","lang":"vie","title":"Tiếng Việt","selected":false}
+        ]"#;
+        let tracks = parse_track_list(json);
+        assert_eq!(tracks.len(), 5);
+        assert_eq!(tracks[0].display_label(), "1080p (h264)");
+        assert_eq!(tracks[1].display_label(), "720p (h264)");
+        assert_eq!(tracks[2].display_label(), "Thuyết minh · vie");
+        assert_eq!(tracks[3].display_label(), "eng");
+        assert_eq!(tracks[4].display_label(), "Tiếng Việt · vie");
+    }
+
+    #[::core::prelude::v1::test]
+    fn selects_next_failover_candidate_skipping_tried_and_drm() {
+        let make = |id: i64, drm: Option<DrmScheme>| ChannelStreamRecord {
+            id,
+            channel_id: 1,
+            source_id: id,
+            source_name: format!("S{id}"),
+            stream_key: format!("k{id}"),
+            url: format!("https://s{id}.example/live.m3u8"),
+            kind: StreamKind::Http,
+            options: StreamOptions {
+                drm_scheme: drm,
+                ..Default::default()
+            },
+        };
+        let streams = vec![
+            make(1, None),
+            make(2, Some(DrmScheme::Widevine)),
+            make(3, None),
+            make(4, Some(DrmScheme::ClearKey)),
+        ];
+        // From index 0, index 1 is Widevine (skipped), so index 2 is chosen.
+        assert_eq!(next_failover_index(&streams, &[0], 0), Some(2));
+        // ClearKey is playable, so after 0 and 2 fail, index 3 is chosen.
+        assert_eq!(next_failover_index(&streams, &[0, 2], 2), Some(3));
+        // Once all playable mirrors are tried, returns None.
+        assert_eq!(next_failover_index(&streams, &[0, 2, 3], 3), None);
+    }
+}
