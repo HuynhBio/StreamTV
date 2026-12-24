@@ -234,6 +234,16 @@ fn lib() -> Result<&'static (Library, Fns)> {
         {
             if let Some(d) = &exe_dir {
                 candidates.extend(LIBRARY_NAMES.iter().map(|name| d.join(name)));
+                // Also probe `third_party/mpv/` relative to the executable (e.g. `target/release/`
+                // or `target/<triple>/release/`) without embedding build-machine paths in release builds.
+                for rel in [
+                    "third_party/mpv",
+                    "../../third_party/mpv",
+                    "../../../third_party/mpv",
+                ] {
+                    let dir = d.join(rel);
+                    candidates.extend(LIBRARY_NAMES.iter().map(|name| dir.join(name)));
+                }
             }
             #[cfg(debug_assertions)]
             candidates.push(PathBuf::from(concat!(
@@ -342,7 +352,13 @@ unsafe fn preload_vulkan_loader() {
     else {
         return;
     };
-    let mut candidates = vec![dir.join("vulkan").join("vulkan-1.dll")];
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    let mut candidates = vec![
+        dir.join("vulkan").join("vulkan-1.dll"),
+        dir.join("third_party").join("vulkan").join("vulkan-1.dll"),
+        dir.join("../../third_party/vulkan/vulkan-1.dll"),
+        dir.join("../../../third_party/vulkan/vulkan-1.dll"),
+    ];
     #[cfg(debug_assertions)]
     candidates.push(PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),

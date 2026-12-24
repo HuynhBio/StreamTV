@@ -1575,18 +1575,24 @@ impl Render for SettingsPage {
                     .gap_2p5()
                     .px_3()
                     .py_2()
-                    .rounded_lg()
+                    .rounded(px(8.))
+                    .border_1()
                     .cursor_pointer()
-                    .text_sm()
+                    .text_size(px(12.5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .when(active, |d| d.bg(p.hover).text_color(p.text))
+                    .when(active, |d| {
+                        d.bg(p.surface2)
+                            .border_color(p.border_active)
+                            .text_color(white())
+                    })
                     .when(!active, |d| {
-                        d.text_color(p.text2)
-                            .hover(move |st| st.bg(p.surface).text_color(p.text))
+                        d.border_color(transparent_black())
+                            .text_color(p.text2)
+                            .hover(move |st| st.bg(p.hover).text_color(p.text))
                     })
                     .child(icon(ic).size_4().text_color(if active { p.accent } else { p.text2 }))
                     .child(t(title).to_string())
@@ -1655,7 +1661,7 @@ fn setting_row(
     let p = pal(cx);
     div()
         .p_4()
-        .rounded_xl()
+        .rounded(px(8.))
         .bg(p.surface)
         .border_1()
         .border_color(p.border)
@@ -1671,13 +1677,18 @@ fn setting_row(
                 .min_w_0()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
                         .child(title.to_string()),
                 )
                 .when_some(subtitle, |d, sub| {
-                    d.child(div().text_xs().text_color(p.text2).child(sub.to_string()))
+                    d.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text2)
+                            .child(sub.to_string()),
+                    )
                 }),
         )
         .child(control)
@@ -1715,17 +1726,27 @@ fn choice_btn(
     let p = pal(cx);
     div()
         .id(id.into())
-        .px_3()
-        .py_1p5()
-        .rounded_lg()
-        .text_xs()
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(6.))
+        .border_1()
+        .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .when(active, |d| d.bg(p.accent).text_color(white()))
+        .when(active, |d| {
+            d.bg(p.accent.opacity(0.15))
+                .border_color(p.border_active)
+                .text_color(p.accent)
+        })
         .when(!active, |d| {
-            d.bg(p.chip)
-                .text_color(p.text)
-                .hover(move |st| st.bg(p.hover))
+            d.bg(p.surface2)
+                .border_color(p.border)
+                .text_color(p.text2)
+                .hover(move |st| {
+                    st.bg(p.hover)
+                        .border_color(p.border_strong)
+                        .text_color(p.text)
+                })
         })
         .child(label.to_string())
         .on_click(move |_, window, cx| on_click(window, cx))
@@ -1740,12 +1761,14 @@ fn small_btn(
     let p = pal(cx);
     div()
         .id(id.into())
-        .px_2p5()
-        .py_1()
-        .rounded_md()
-        .bg(p.chip)
-        .hover(move |st| st.bg(p.hover))
-        .text_xs()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .bg(p.surface2)
+        .border_1()
+        .border_color(p.border)
+        .hover(move |st| st.bg(p.hover).border_color(p.border_strong))
+        .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text)
         .cursor_pointer()

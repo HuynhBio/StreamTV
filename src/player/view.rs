@@ -163,11 +163,15 @@ impl Render for PlayerView {
         let active_key = active_channel.as_ref().map(|c| c.channel_key.as_str());
         let cat_gen = crate::ui::app::catalog_generation();
         if self.fav_cache_key.as_deref() != active_key || self.fav_cache_gen != cat_gen {
+            let gen_changed = self.fav_cache_gen != cat_gen;
             self.fav_cache_key = active_key.map(str::to_string);
             self.fav_cache_gen = cat_gen;
             self.active_fav = active_key
                 .and_then(crate::iptv::store::find_channel_by_key)
                 .is_some_and(|c| c.favorite);
+            if gen_changed && !self.pip && !self.preview && pl.current.is_some() {
+                self.refresh_epg(pl);
+            }
         }
         let active_fav = self.active_fav;
         let channel_number = active_channel.as_ref().map(|c| c.number).filter(|&n| n > 0);
@@ -344,21 +348,21 @@ impl Render for PlayerView {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_3()
+                    .gap(px(12.))
                     .px_8()
                     .child(logo(px(56.)))
                     .child(
                         div()
-                            .text_xl()
+                            .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(white())
+                            .text_color(p.text)
                             .child("StreamTV"),
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(hsla(0., 0., 1., 0.65))
-                            .max_w(px(460.))
+                            .text_size(px(12.5))
+                            .text_color(p.text2)
+                            .max_w(px(440.))
                             .text_center()
                             .child(
                                 translate(
@@ -369,20 +373,25 @@ impl Render for PlayerView {
                     )
                     .child(
                         div()
-                            .mt_2()
+                            .mt_1()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_1()
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .py(px(4.))
                             .rounded_full()
-                            .bg(hsla(0., 0., 1., 0.08))
-                            .text_xs()
-                            .text_color(if mpv_ok {
-                                rgb(0x4ade80)
-                            } else {
-                                rgb(0xf87171)
-                            })
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .text_color(if mpv_ok { p.status_live } else { p.status_rec })
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if mpv_ok { p.status_live } else { p.status_rec }),
+                            )
                             .child(format!(
                                 "libmpv: {}",
                                 if mpv_ok {
@@ -413,16 +422,20 @@ impl Render for PlayerView {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_2()
+                    .gap(px(10.))
                     .child(spinner(cx))
                     .child(
                         div()
-                            .px_3()
-                            .py_1()
+                            .px(px(12.))
+                            .py(px(5.))
                             .rounded_full()
-                            .bg(hsla(0., 0., 0., 0.65))
-                            .text_xs()
-                            .text_color(hsla(0., 0., 1., 0.9))
+                            .bg(p.hud)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .shadow_md()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .text_color(p.text)
                             .child(status_text),
                     ),
             );
@@ -440,60 +453,289 @@ impl Render for PlayerView {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_3()
                     .px_6()
-                    .child(icon("circle-alert").size_10().text_color(rgb(0xf87171)))
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(white())
-                            .max_w(px(460.))
-                            .text_center()
-                            .child(err),
-                    )
-                    .child(
-                        div()
-                            .id("retry-stream")
-                            .px_4()
-                            .py_1p5()
-                            .rounded_full()
-                            .bg(p.accent)
-                            .text_color(white())
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .child(translate("Reload").to_string())
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                player_reload.update(cx, |pl, cx| pl.reload(cx));
-                            }),
+                            .max_w(px(440.))
+                            .p(px(20.))
+                            .rounded(px(10.))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .shadow_2xl()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(icon("circle-alert").size_8().text_color(p.status_rec))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.text)
+                                    .text_center()
+                                    .child(err),
+                            )
+                            .child(
+                                div()
+                                    .id("retry-stream")
+                                    .h(px(30.))
+                                    .px(px(14.))
+                                    .rounded(px(6.))
+                                    .bg(p.accent.opacity(0.16))
+                                    .border_1()
+                                    .border_color(p.border_active)
+                                    .hover(move |s| s.bg(p.accent.opacity(0.24)))
+                                    .flex()
+                                    .items_center()
+                                    .text_color(p.accent)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .child(translate("Reload").to_string())
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        player_reload.update(cx, |pl, cx| pl.reload(cx));
+                                    }),
+                            ),
                     ),
             );
         }
 
-        // Persistent recording indicator pill (visible even when OSD auto-hides)
+        let show_main_hud = show_controls && !compact_chrome && !mini && current.is_some();
+
+        // Top & Bottom Edge Vignettes (opacity 0.7) revealed with HUD for legibility over bright frames
+        if show_main_hud {
+            root = root
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(96.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(hsla(0., 0., 0., 0.70), 0.),
+                            linear_color_stop(hsla(0., 0., 0., 0.), 1.),
+                        )),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(156.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(hsla(0., 0., 0., 0.), 0.),
+                            linear_color_stop(hsla(0., 0., 0., 0.72), 1.),
+                        )),
+                );
+        }
+
+        // Top-Left Frosted Status Pill (12px inset): LIVE dot + LIVE + Channel Name + Quality Badge + Mirror Switcher
+        if show_main_hud
+            && let Some(cur) = &current
+        {
+            let pl_src = self.player.clone();
+            let qual_badge = if vsize.1 >= 2000.0 {
+                Some(("4K", true))
+            } else if vsize.1 >= 1000.0 {
+                Some(("FHD", false))
+            } else if vsize.1 >= 700.0 {
+                Some(("HD", false))
+            } else {
+                crate::ui::pages::tv::detect_quality_badge(&cur.title)
+            };
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded_full()
+                            .bg(p.hud)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .shadow_md()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(is_live, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .flex_none()
+                                        .child(
+                                            div()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(p.status_live),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.status_live)
+                                                .child(translate("LIVE").to_string()),
+                                        ),
+                                )
+                            })
+                            .when_some(channel_number, |d, num| {
+                                d.child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text3)
+                                        .child(format!("#{num}")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .max_w(px(280.))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(cur.title.clone()),
+                            )
+                            .when_some(qual_badge, |d, (tag, is_4k)| {
+                                let col = if is_4k { p.accent_4k } else { p.accent };
+                                d.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(col.opacity(0.16))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(col)
+                                        .child(tag),
+                                )
+                            }),
+                    )
+                    // Compact mirror source switcher pills when channel has multiple backup streams
+                    .when(stream_count > 1, |row| {
+                        row.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(4.))
+                                .rounded_full()
+                                .bg(p.hud)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .shadow_md()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .children((0..stream_count.min(6)).map(|idx| {
+                                    let active = idx == active_stream_idx;
+                                    let pl_s = pl_src.clone();
+                                    let dot: Option<Hsla> = stream_healths
+                                        .get(idx)
+                                        .copied()
+                                        .flatten()
+                                        .map(|st| match st {
+                                            crate::iptv::health::HealthStatus::Ok => p.status_live,
+                                            crate::iptv::health::HealthStatus::Slow => p.accent_4k,
+                                            crate::iptv::health::HealthStatus::Dead => p.status_rec,
+                                        });
+                                    div()
+                                        .id(SharedString::from(format!("osd-src-{idx}")))
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .when(active, |b| {
+                                            b.bg(p.accent.opacity(0.18))
+                                                .border_1()
+                                                .border_color(p.border_active)
+                                                .text_color(p.accent)
+                                        })
+                                        .when(!active, |b| {
+                                            b.border_1()
+                                                .border_color(transparent_black())
+                                                .text_color(p.text2)
+                                                .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                        })
+                                        .when_some(dot, |b, col| {
+                                            b.child(div().size(px(5.)).rounded_full().bg(col))
+                                        })
+                                        .child(format!("S{}", idx + 1))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            pl_s.update(cx, |pl, cx| pl.switch_stream(idx, cx));
+                                        })
+                                })),
+                        )
+                    }),
+            );
+        }
+
+        // Top-Right Persistent Recording Pill (12px inset, tinted red pill + REC + HH:MM:SS mono timer)
         if is_recording {
-            let rec_label = format!("REC {:02}:{:02}", rec_secs / 60, rec_secs % 60);
+            let rec_time = format!(
+                "{:02}:{:02}:{:02}",
+                rec_secs / 3600,
+                (rec_secs % 3600) / 60,
+                rec_secs % 60
+            );
             let pl_stop_rec = self.player.clone();
             root = root.child(
                 div()
                     .id("rec-pill")
                     .absolute()
-                    .top_4()
-                    .right_4()
-                    .px_3()
-                    .py_1()
+                    .top(px(12.))
+                    .right(px(12.))
+                    .px(px(10.))
+                    .py(px(5.))
                     .rounded_full()
-                    .bg(rgb(0xdc2626))
+                    .bg(p.status_rec.opacity(0.20))
+                    .border_1()
+                    .border_color(p.status_rec.opacity(0.50))
+                    .shadow_md()
                     .cursor_pointer()
+                    .hover(move |s| s.bg(p.status_rec.opacity(0.32)))
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(white())
-                    .child(div().size_2().rounded_full().bg(white()))
-                    .child(rec_label)
+                    .gap(px(6.))
+                    .child(div().size(px(7.)).rounded_full().bg(p.status_rec))
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.status_rec)
+                            .child("REC"),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(white())
+                            .child(rec_time),
+                    )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
@@ -502,51 +744,151 @@ impl Render for PlayerView {
             );
         }
 
-        // Stream stats overlay (Shift+I)
+        // Floating Stats Overlay (Top-Left below status pill, 280px width, 2-col JetBrains Mono + Buffer Health bar)
         if show_stats
             && let Some(cur) = &current
         {
+            let stats_top = if show_main_hud { px(54.) } else { px(12.) };
+            let res_str = if vsize.0 > 0.0 && vsize.1 > 0.0 {
+                format!("{:.0}×{:.0}", vsize.0, vsize.1)
+            } else {
+                "—".into()
+            };
+            let fps_str = if fps > 0.5 {
+                format!("{fps:.2} fps")
+            } else {
+                "—".into()
+            };
+            let buf_pct: f32 = if loading {
+                0.08
+            } else if buffering {
+                0.38
+            } else {
+                0.96
+            };
+            let buf_col = if loading {
+                p.status_rec
+            } else if buffering {
+                p.accent_4k
+            } else {
+                p.status_live
+            };
+            let buf_label = format!("{:.0}%", buf_pct * 100.0);
+
             root = root.child(
                 div()
                     .absolute()
-                    .top_4()
-                    .left_4()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(hsla(0., 0., 0., 0.75))
-                    .text_xs()
-                    .text_color(white())
+                    .top(stats_top)
+                    .left(px(12.))
+                    .w(px(280.))
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(p.hud)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(format!("{} — {}", cur.title, cur.group))
-                    .child(format!(
-                        "Video: {:.0}×{:.0} @ {:.2} fps{} | Aspect: {}",
-                        vsize.0,
-                        vsize.1,
-                        fps,
-                        if codec_summary.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" [{codec_summary}]")
-                        },
-                        aspect::label(&settings.aspect_mode)
-                    ))
-                    .when(stream_count > 0, |d| {
-                        d.child(format!(
-                            "Source: {}/{} {}",
-                            active_stream_idx + 1,
-                            stream_count,
-                            source_name.as_deref().unwrap_or("")
-                        ))
+                    .gap(px(6.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .pb(px(6.))
+                            .border_b_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(cur.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(p.accent)
+                                    .flex_none()
+                                    .child("STATS"),
+                            ),
+                    )
+                    .child(stats_kv("Resolution", res_str, p))
+                    .child(stats_kv("Frame Rate", fps_str, p))
+                    .when(!codec_summary.is_empty(), |d| {
+                        d.child(stats_kv("Codec", codec_summary.clone(), p))
                     })
-                    .child(format!(
-                        "Volume: {:.0}%{} | hwdec: {} | deinterlace: {}",
-                        volume,
-                        if muted { " (muted)" } else { "" },
-                        if settings.hwdec { "on" } else { "off" },
-                        if settings.deinterlace { "on" } else { "off" },
-                    )),
+                    .when(stream_count > 0, |d| {
+                        let src_val = match source_name.as_deref() {
+                            Some(n) if !n.is_empty() => {
+                                format!("{}/{stream_count} · {n}", active_stream_idx + 1)
+                            }
+                            _ => format!("{}/{stream_count}", active_stream_idx + 1),
+                        };
+                        d.child(stats_kv("Source", src_val, p))
+                    })
+                    .child(stats_kv(
+                        "Aspect",
+                        translate(aspect::label(&settings.aspect_mode)).to_string(),
+                        p,
+                    ))
+                    .child(stats_kv(
+                        "Audio",
+                        format!("{volume:.0}%{}", if muted { " (mute)" } else { "" }),
+                        p,
+                    ))
+                    .child(stats_kv(
+                        "Decode",
+                        format!(
+                            "hw:{} · deint:{}",
+                            if settings.hwdec { "on" } else { "off" },
+                            if settings.deinterlace { "on" } else { "off" }
+                        ),
+                        p,
+                    ))
+                    // Buffer Health progress bar (status_live Emerald)
+                    .child(
+                        div()
+                            .pt(px(6.))
+                            .border_t_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.text3)
+                                            .child(translate("Buffer Health").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(buf_col)
+                                            .child(buf_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(4.))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(p.bg)
+                                    .overflow_hidden()
+                                    .child(div().h_full().w(relative(buf_pct)).bg(buf_col)),
+                            ),
+                    ),
             );
         }
 
@@ -562,29 +904,31 @@ impl Render for PlayerView {
             root = root.child(
                 div()
                     .absolute()
-                    .top_6()
+                    .top(px(20.))
                     .left_0()
                     .right_0()
                     .flex()
                     .justify_center()
                     .child(
                         div()
-                            .px_4()
-                            .py_1p5()
+                            .px(px(14.))
+                            .py(px(6.))
                             .rounded_full()
-                            .bg(hsla(0., 0., 0., 0.72))
-                            .text_sm()
+                            .bg(p.hud)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .shadow_lg()
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(white())
+                            .text_color(p.text)
                             .child(label),
                     ),
             );
         }
 
-        // Bottom IPTV OSD controls
-        if show_controls
-            && !compact_chrome
-            && !mini
+        // Bottom Floating HUD (12px inset, 10px radius, bg_hud, border_strong, 10px 14px padding)
+        if show_main_hud
             && let Some(cur) = current
         {
             let now_next = self.now_next.clone();
@@ -594,8 +938,8 @@ impl Render for PlayerView {
             let pl_fwd = self.player.clone();
             let pl_live = self.player.clone();
             let pl_reload = self.player.clone();
-            let pl_stop = self.player.clone();
             let pl_mute = self.player.clone();
+            let pl_vol = self.player.clone();
             let pl_rec = self.player.clone();
             let pl_qual = self.player.clone();
             let pl_aud = self.player.clone();
@@ -604,370 +948,474 @@ impl Render for PlayerView {
             let pl_shot = self.player.clone();
             let ext_url = cur.url.clone();
             let ext_title = cur.title.clone();
-            let tech_meta = if vsize.0 > 0.0 && vsize.1 > 0.0 {
-                let mut parts = vec![format!("{:.0}p", vsize.1)];
+            let cur_aspect = settings.aspect_mode.clone();
+
+            let (prog_title, prog_time, prog_frac) = if let Some(np) = &now_next.now {
+                let range = format!(
+                    "{} – {}",
+                    crate::ui::pages::epg::format_hm(np.start_ts),
+                    crate::ui::pages::epg::format_hm(np.stop_ts)
+                );
+                (np.title.clone(), range, np.progress_at(now_ts))
+            } else {
+                let sub = if !cur.group.is_empty() {
+                    cur.group.clone()
+                } else {
+                    String::new()
+                };
+                (cur.title.clone(), sub, if is_live { 1.0 } else { 0.0 })
+            };
+
+            let next_prog_hint = now_next.next.as_ref().map(|nx| {
+                format!(
+                    "{} {} · {}",
+                    translate("Next"),
+                    crate::ui::pages::epg::format_hm(nx.start_ts),
+                    nx.title
+                )
+            });
+
+            let quality_pill_text = if vsize.0 > 0.0 && vsize.1 > 0.0 {
                 if fps > 1.0 {
-                    parts.push(format!("{fps:.0}fps"));
+                    Some(format!("{:.0}p{:.0}", vsize.1, fps))
+                } else {
+                    Some(format!("{:.0}p", vsize.1))
                 }
-                if !codec_summary.is_empty() {
-                    parts.push(codec_summary.clone());
-                }
-                Some(parts.join(" · "))
+            } else if video_track_count > 1 {
+                Some("HD".into())
             } else {
                 None
+            };
+            let quality_is_4k = vsize.1 >= 2000.0;
+            let aspect_short = aspect_short_label(&cur_aspect);
+            let vol_frac: f32 = if muted {
+                0.0
+            } else {
+                ((volume / 100.0) as f32).clamp(0.0, 1.0)
             };
 
             root = root.child(
                 div()
                     .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .pt_10()
-                    .pb_3()
-                    .px_4()
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(hsla(0., 0., 0., 0.), 0.),
-                        linear_color_stop(hsla(0., 0., 0., 0.88), 1.),
-                    ))
+                    .left(px(12.))
+                    .right(px(12.))
+                    .bottom(px(12.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .bg(p.hud)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    // EPG Now / Next strip on OSD
-                    .when(now_next.now.is_some() || now_next.next.is_some(), |d| {
-                        let now_p = now_next.now.clone();
-                        let next_p = now_next.next.clone();
-                        d.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_lg()
-                                .bg(hsla(0., 0., 0., 0.48))
-                                .border_1()
-                                .border_color(hsla(0., 0., 1., 0.12))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .when_some(now_p, |box_d, np| {
-                                    let prog = np.progress_at(now_ts);
-                                    let t_range = format!(
-                                        "{}–{}",
-                                        crate::ui::pages::epg::format_hm(np.start_ts),
-                                        crate::ui::pages::epg::format_hm(np.stop_ts)
-                                    );
-                                    box_d
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .min_w_0()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(p.accent)
-                                                                .child(translate("NOW").to_string()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(white())
-                                                                .truncate()
-                                                                .child(np.title),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .flex_none()
-                                                        .text_color(hsla(0., 0., 1., 0.72))
-                                                        .child(t_range),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(2.5))
-                                                .w_full()
-                                                .rounded_full()
-                                                .bg(hsla(0., 0., 1., 0.18))
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .h_full()
-                                                        .w(relative(prog))
-                                                        .bg(p.accent),
-                                                ),
-                                        )
-                                })
-                                .when_some(next_p, |box_d, nx| {
-                                    let start_s = crate::ui::pages::epg::format_hm(nx.start_ts);
-                                    box_d.child(
+                    .gap(px(10.))
+                    // Top Row: Current Program Title (left) + Monospace Time Range (right) + 4px Gradient Progress Bar
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap(px(8.))
                                             .min_w_0()
+                                            .flex_1()
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(hsla(0., 0., 1., 0.6))
-                                                    .child(format!(
-                                                        "{} {}:",
-                                                        translate("Next"),
-                                                        start_s
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(hsla(0., 0., 1., 0.8))
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
                                                     .truncate()
-                                                    .child(nx.title),
-                                            ),
+                                                    .child(prog_title),
+                                            )
+                                            .when_some(next_prog_hint, |row, hint| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.text3)
+                                                        .truncate()
+                                                        .child(hint),
+                                                )
+                                            }),
                                     )
-                                }),
-                        )
-                    })
-                    // Top OSD strip: mirror source selector pills + stream tech metadata
-                    .when(stream_count > 1 || tech_meta.is_some(), |d| {
-                        let pl_src = self.player.clone();
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .when(stream_count > 1, |row| {
-                                            row.children((0..stream_count.min(8)).map(|idx| {
-                                                let active = idx == active_stream_idx;
-                                                let pl_s = pl_src.clone();
-                                                let dot = stream_healths
-                                                    .get(idx)
-                                                    .copied()
-                                                    .flatten()
-                                                    .map(|st| match st {
-                                                        crate::iptv::health::HealthStatus::Ok => {
-                                                            rgb(0x22c55e)
-                                                        }
-                                                        crate::iptv::health::HealthStatus::Slow => {
-                                                            rgb(0xeab308)
-                                                        }
-                                                        crate::iptv::health::HealthStatus::Dead => {
-                                                            rgb(0xef4444)
-                                                        }
-                                                    });
-                                                div()
-                                                    .id(SharedString::from(format!("osd-src-{idx}")))
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .when(active, |b| b.bg(p.accent).text_color(white()))
-                                                    .when(!active, |b| {
-                                                        b.bg(hsla(0., 0., 1., 0.14))
-                                                            .text_color(hsla(0., 0., 1., 0.85))
-                                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.24)))
-                                                    })
-                                                    .when_some(dot, |b, col| {
-                                                        b.child(
-                                                            div()
-                                                                .size(px(6.))
-                                                                .rounded_full()
-                                                                .bg(col),
-                                                        )
-                                                    })
-                                                    .child(tf!("Source {0}", idx + 1))
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        pl_s.update(cx, |pl, cx| {
-                                                            pl.switch_stream(idx, cx);
-                                                        });
-                                                    })
-                                            }))
-                                        }),
-                                )
-                                .when_some(tech_meta, |row, meta| {
-                                    row.child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(hsla(0., 0., 1., 0.12))
-                                            .text_xs()
-                                            .text_color(hsla(0., 0., 1., 0.85))
-                                            .child(meta),
-                                    )
-                                }),
-                        )
-                    })
+                                    .when(!prog_time.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text2)
+                                                .child(prog_time),
+                                        )
+                                    }),
+                            )
+                            // 4px gradient progress bar (#6366F1 -> #38BDF8)
+                            .child(
+                                div()
+                                    .h(px(4.))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(p.bg)
+                                    .overflow_hidden()
+                                    .child(div().h_full().w(relative(prog_frac)).bg(
+                                        linear_gradient(
+                                            90.,
+                                            linear_color_stop(p.accent_secondary, 0.),
+                                            linear_color_stop(p.accent, 1.),
+                                        ),
+                                    )),
+                            ),
+                    )
+                    // Bottom Controls Row
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_3()
+                            .gap(px(8.))
+                            // Left Controls: Play/Pause, Prev/Next Channel, -30/+30, LIVE sync pill, Volume group
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(px(6.))
                                     .min_w_0()
-                                    .child(osd_btn(
-                                        "osd-play",
-                                        if paused { "play-fill" } else { "pause-fill" },
-                                        move |_, _, cx| {
-                                            pl_play.update(cx, |p, cx| p.toggle_pause(cx));
-                                        },
-                                    ))
+                                    // Prominent Play/Pause (bg_elevated, border_subtle)
+                                    .child(
+                                        div()
+                                            .id("osd-play")
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(32.))
+                                            .rounded(px(6.))
+                                            .bg(p.surface2)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .hover(move |s| {
+                                                s.bg(p.hover).border_color(p.border_strong)
+                                            })
+                                            .cursor_pointer()
+                                            .child(
+                                                icon(if paused {
+                                                    "play-fill"
+                                                } else {
+                                                    "pause-fill"
+                                                })
+                                                .size(px(15.))
+                                                .text_color(p.text),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                pl_play.update(cx, |pl, cx| pl.toggle_pause(cx));
+                                            }),
+                                    )
+                                    // Prev / Next channel
+                                    .child(osd_btn("osd-prev-ch", "skip-back", p, |_, _, cx| {
+                                        crate::ui::app::step_channel(-1, cx);
+                                    }))
+                                    .child(osd_btn("osd-next-ch", "skip-forward", p, |_, _, cx| {
+                                        crate::ui::app::step_channel(1, cx);
+                                    }))
+                                    // Timeshift -30s / +30s
                                     .child(
                                         div()
                                             .id("osd-ts-back")
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_md()
+                                            .h(px(26.))
+                                            .px(px(6.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
                                             .cursor_pointer()
-                                            .text_xs()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(hsla(0., 0., 1., 0.85))
-                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                            .text_color(p.text2)
+                                            .hover(move |s| s.bg(p.hover).text_color(p.text))
                                             .child("-30s")
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
-                                                pl_back.update(cx, |p, cx| p.seek_relative(-30.0, cx));
+                                                pl_back.update(cx, |pl, cx| {
+                                                    pl.seek_relative(-30.0, cx);
+                                                });
                                             }),
                                     )
                                     .child(
                                         div()
                                             .id("osd-ts-fwd")
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_md()
+                                            .h(px(26.))
+                                            .px(px(6.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
                                             .cursor_pointer()
-                                            .text_xs()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(hsla(0., 0., 1., 0.85))
-                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                            .text_color(p.text2)
+                                            .hover(move |s| s.bg(p.hover).text_color(p.text))
                                             .child("+30s")
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
-                                                pl_fwd.update(cx, |p, cx| p.seek_relative(30.0, cx));
+                                                pl_fwd.update(cx, |pl, cx| {
+                                                    pl.seek_relative(30.0, cx);
+                                                });
                                             }),
                                     )
-                                    .child(osd_btn("osd-reload", "refresh-cw", move |_, _, cx| {
-                                        pl_reload.update(cx, |p, cx| p.reload(cx));
-                                    }))
-                                    .child(osd_btn("osd-stop", "square", move |_, _, cx| {
-                                        pl_stop.update(cx, |p, cx| p.stop(cx));
-                                    }))
-                                    .child(osd_btn(
-                                        "osd-mute",
-                                        if muted || volume <= 0.0 {
-                                            "volume-x"
-                                        } else {
-                                            "volume-2"
-                                        },
-                                        move |_, _, cx| {
-                                            pl_mute
-                                                .update(cx, |p, cx| p.toggle_mute_with_feedback(cx));
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(hsla(0., 0., 1., 0.85))
-                                            .w(px(36.))
-                                            .child(format!("{volume:.0}%")),
-                                    )
+                                    // LIVE sync pill (status_live Emerald tint)
                                     .when(is_live, |d| {
                                         d.child(
                                             div()
                                                 .id("osd-live-jump")
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(rgb(0xef4444))
+                                                .h(px(24.))
+                                                .px(px(8.))
+                                                .rounded_full()
+                                                .bg(p.status_live.opacity(0.16))
+                                                .border_1()
+                                                .border_color(p.status_live.opacity(0.42))
+                                                .hover(move |s| s.bg(p.status_live.opacity(0.26)))
                                                 .cursor_pointer()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(white())
-                                                .child(translate("LIVE").to_string())
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(p.status_live),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.status_live)
+                                                        .child(translate("LIVE").to_string()),
+                                                )
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
-                                                    pl_live.update(cx, |p, cx| p.jump_to_live(cx));
+                                                    pl_live.update(cx, |pl, cx| pl.jump_to_live(cx));
                                                 }),
                                         )
                                     })
-                                    .when_some(cur.logo.clone(), |d, logo_url| {
-                                        let cache = cx
-                                            .try_global::<crate::ui::image_cache::Images>()
-                                            .map(|i| i.0.clone());
-                                        let logo_el = div().size(px(24.)).flex_none().child(
-                                            img(SharedString::from(logo_url))
-                                                .size(px(24.))
-                                                .rounded_sm()
-                                                .object_fit(ObjectFit::Contain),
-                                        );
-                                        if let Some(cache) = cache {
-                                            d.child(logo_el.image_cache(cache))
-                                        } else {
-                                            d.child(logo_el)
-                                        }
-                                    })
-                                    .when_some(channel_number, |d, num| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(hsla(0., 0., 1., 0.16))
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(white())
-                                                .child(format!("#{num}")),
-                                        )
-                                    })
+                                    // Volume Group: Mute icon + 4px slim slider with Cyan circular thumb + % mono label
                                     .child(
                                         div()
-                                            .ml_1()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(white())
-                                            .truncate()
-                                            .child(cur.title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(hsla(0., 0., 1., 0.65))
-                                            .truncate()
-                                            .child(cur.group),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .ml(px(2.))
+                                            .child(
+                                                div()
+                                                    .id("osd-mute")
+                                                    .flex()
+                                                    .flex_none()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size(px(28.))
+                                                    .rounded(px(6.))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(p.hover))
+                                                    .child(
+                                                        icon(if muted || volume <= 0.0 {
+                                                            "volume-x"
+                                                        } else {
+                                                            "volume-2"
+                                                        })
+                                                        .size(px(15.))
+                                                        .text_color(if muted || volume <= 0.0 {
+                                                            p.status_rec
+                                                        } else {
+                                                            p.text
+                                                        }),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        pl_mute.update(cx, |pl, cx| {
+                                                            pl.toggle_mute_with_feedback(cx);
+                                                        });
+                                                    }),
+                                            )
+                                            // 4px slim interactive volume track with Cyan thumb
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w(px(76.))
+                                                    .h(px(18.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .child(
+                                                        div()
+                                                            .h(px(4.))
+                                                            .w_full()
+                                                            .rounded_full()
+                                                            .bg(p.bg)
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(relative(vol_frac))
+                                                                    .bg(p.accent),
+                                                            ),
+                                                    )
+                                                    // Cyan circular thumb
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .left(px((vol_frac * 66.0).clamp(0.0, 66.0)))
+                                                            .size(px(10.))
+                                                            .rounded_full()
+                                                            .bg(p.accent)
+                                                            .border_1()
+                                                            .border_color(white()),
+                                                    )
+                                                    // 10-step clickable overlay segments (10%..100%)
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .flex()
+                                                            .children((1..=10).map(|step| {
+                                                                let target_vol = (step * 10) as f64;
+                                                                let pl_v = pl_vol.clone();
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "osd-vol-{step}"
+                                                                    )))
+                                                                    .flex_1()
+                                                                    .h_full()
+                                                                    .cursor_pointer()
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        pl_v.update(cx, |pl, cx| {
+                                                                            pl.set_volume(
+                                                                                target_vol,
+                                                                            );
+                                                                            cx.notify();
+                                                                        });
+                                                                    })
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(34.))
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text2)
+                                                    .child(format!("{volume:.0}%")),
+                                            ),
                                     ),
                             )
+                            // Right Controls: Aspect, Quality, Audio, Sub, Fav, Reload, REC, Shot, Rot, Ext, PiP, Fullscreen
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap(px(4.))
+                                    .flex_none()
+                                    // Aspect ratio mono pill
+                                    .child(
+                                        div()
+                                            .id("osd-aspect")
+                                            .h(px(26.))
+                                            .px(px(7.))
+                                            .rounded(px(6.))
+                                            .bg(p.surface2)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .hover(move |s| {
+                                                s.bg(p.hover).border_color(p.border_strong)
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text2)
+                                            .child(aspect_short)
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let next = aspect::next_mode(&cur_aspect);
+                                                store::update_settings(|s| {
+                                                    s.aspect_mode = next.into();
+                                                });
+                                                toast(
+                                                    cx,
+                                                    format!(
+                                                        "{}: {}",
+                                                        translate("Aspect ratio"),
+                                                        translate(aspect::label(next))
+                                                    ),
+                                                );
+                                                cx.refresh_windows();
+                                            }),
+                                    )
+                                    // Quality pill (e.g. 1080p60)
+                                    .when_some(quality_pill_text, |d, qtxt| {
+                                        let qcol = if quality_is_4k {
+                                            p.accent_4k
+                                        } else {
+                                            p.accent
+                                        };
+                                        d.child(
+                                            div()
+                                                .id("osd-qual")
+                                                .h(px(26.))
+                                                .px(px(7.))
+                                                .rounded(px(6.))
+                                                .bg(qcol.opacity(0.14))
+                                                .border_1()
+                                                .border_color(qcol.opacity(0.35))
+                                                .hover(move |s| s.bg(qcol.opacity(0.22)))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(qcol)
+                                                .child(qtxt)
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    pl_qual.update(cx, |pl, cx| {
+                                                        pl.cycle_video_quality(cx);
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                    .when(audio_track_count > 1, |d| {
+                                        d.child(osd_btn(
+                                            "osd-audio",
+                                            "audio-lines",
+                                            p,
+                                            move |_, _, cx| {
+                                                pl_aud.update(cx, |pl, cx| {
+                                                    pl.cycle_audio_track(cx);
+                                                });
+                                            },
+                                        ))
+                                    })
+                                    .when(sub_track_count > 0, |d| {
+                                        d.child(osd_btn("osd-sub", "captions", p, move |_, _, cx| {
+                                            pl_sub.update(cx, |pl, cx| pl.cycle_subtitles(cx));
+                                        }))
+                                    })
                                     .when_some(active_channel.clone(), |d, ch| {
                                         let fav_key = ch.channel_key.clone();
                                         d.child(
@@ -977,123 +1425,94 @@ impl Render for PlayerView {
                                                 .flex_none()
                                                 .items_center()
                                                 .justify_center()
-                                                .size_8()
-                                                .rounded_full()
+                                                .size(px(28.))
+                                                .rounded(px(6.))
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                                .hover(move |s| s.bg(p.hover))
                                                 .child(
                                                     icon(if active_fav {
                                                         "star-fill"
                                                     } else {
                                                         "star"
                                                     })
-                                                    .size_4()
+                                                    .size(px(14.))
                                                     .text_color(if active_fav {
-                                                        rgb(0xfacc15)
+                                                        p.accent_4k
                                                     } else {
-                                                        rgb(0xffffff)
+                                                        p.text2
                                                     }),
                                                 )
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
-                                                    let _ =
-                                                        crate::iptv::store::toggle_favorite(&fav_key);
+                                                    let _ = crate::iptv::store::toggle_favorite(
+                                                        &fav_key,
+                                                    );
                                                     crate::ui::app::notify_catalog_changed(cx);
                                                     cx.refresh_windows();
                                                 }),
                                         )
                                     })
-                                    .child(
-                                        div()
-                                            .id("osd-epg")
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .justify_center()
-                                            .size_8()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .when(ui.epg_panel_open, |d| {
-                                                d.bg(hsla(0., 0., 1., 0.18))
-                                            })
-                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
-                                            .child(
-                                                icon("calendar").size_4().text_color(
-                                                    if ui.epg_panel_open {
-                                                        p.accent
-                                                    } else {
-                                                        rgb(0xffffff).into()
-                                                    },
-                                                ),
-                                            )
-                                            .on_click(|_, _, cx| {
-                                                cx.stop_propagation();
-                                                crate::ui::app::toggle_epg_panel(cx);
-                                            }),
-                                    )
+                                    .child(osd_btn("osd-reload", "refresh-cw", p, move |_, _, cx| {
+                                        pl_reload.update(cx, |pl, cx| pl.reload(cx));
+                                    }))
+                                    // REC button with red dot
                                     .child(
                                         div()
                                             .id("osd-rec")
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .justify_center()
-                                            .size_8()
-                                            .rounded_full()
+                                            .h(px(26.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(if is_recording {
+                                                p.status_rec.opacity(0.24)
+                                            } else {
+                                                p.surface2
+                                            })
+                                            .border_1()
+                                            .border_color(if is_recording {
+                                                p.status_rec.opacity(0.60)
+                                            } else {
+                                                p.border
+                                            })
+                                            .hover(move |s| {
+                                                s.bg(p.status_rec.opacity(0.22))
+                                                    .border_color(p.status_rec.opacity(0.50))
+                                            })
                                             .cursor_pointer()
-                                            .when(is_recording, |d| d.bg(rgb(0xdc2626)))
-                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(div().size(px(7.)).rounded_full().bg(p.status_rec))
                                             .child(
-                                                icon("circle-dot").size_4().text_color(
-                                                    if is_recording {
-                                                        rgb(0xffffff)
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(if is_recording {
+                                                        white()
                                                     } else {
-                                                        rgb(0xf87171)
-                                                    },
-                                                ),
+                                                        p.text
+                                                    })
+                                                    .child("REC"),
                                             )
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
-                                                pl_rec.update(cx, |p, cx| p.toggle_recording(cx));
+                                                pl_rec
+                                                    .update(cx, |pl, cx| pl.toggle_recording(cx));
                                             }),
                                     )
-                                    .when(video_track_count > 1, |d| {
-                                        d.child(osd_btn(
-                                            "osd-qual",
-                                            "sliders-horizontal",
-                                            move |_, _, cx| {
-                                                pl_qual.update(cx, |p, cx| {
-                                                    p.cycle_video_quality(cx);
-                                                });
-                                            },
-                                        ))
-                                    })
-                                    .when(audio_track_count > 1, |d| {
-                                        d.child(osd_btn(
-                                            "osd-audio",
-                                            "audio-lines",
-                                            move |_, _, cx| {
-                                                pl_aud.update(cx, |p, cx| p.cycle_audio_track(cx));
-                                            },
-                                        ))
-                                    })
-                                    .when(sub_track_count > 0, |d| {
-                                        d.child(osd_btn("osd-sub", "captions", move |_, _, cx| {
-                                            pl_sub.update(cx, |p, cx| p.cycle_subtitles(cx));
-                                        }))
-                                    })
-                                    .child(osd_btn("osd-rot", "rotate-cw", move |_, _, cx| {
-                                        pl_rot.update(cx, |p, cx| {
-                                            p.cycle_rotation();
+                                    .child(osd_btn("osd-shot", "camera", p, move |_, _, cx| {
+                                        pl_shot.update(cx, |pl, cx| pl.screenshot(cx));
+                                    }))
+                                    .child(osd_btn("osd-rot", "rotate-cw", p, move |_, _, cx| {
+                                        pl_rot.update(cx, |pl, cx| {
+                                            pl.cycle_rotation();
                                             cx.notify();
                                         });
-                                    }))
-                                    .child(osd_btn("osd-shot", "camera", move |_, _, cx| {
-                                        pl_shot.update(cx, |p, cx| p.screenshot(cx));
                                     }))
                                     .child(osd_btn(
                                         "osd-external",
                                         "external-link",
+                                        p,
                                         move |_, _, cx| match crate::external::launch_external(
                                             &ext_url, &ext_title,
                                         ) {
@@ -1103,12 +1522,14 @@ impl Render for PlayerView {
                                             }
                                         },
                                     ))
-                                    .child(osd_btn("osd-compact", "panel-left", |_, _, cx| {
-                                        crate::ui::app::toggle_compact(cx);
-                                    }))
-                                    .child(osd_btn("osd-pip", "picture-in-picture", |_, _, cx| {
-                                        crate::ui::pip::toggle(cx);
-                                    }))
+                                    .child(osd_btn(
+                                        "osd-pip",
+                                        "picture-in-picture",
+                                        p,
+                                        |_, _, cx| {
+                                            crate::ui::pip::toggle(cx);
+                                        },
+                                    ))
                                     .child(osd_btn(
                                         "osd-fs",
                                         if ui.fullscreen {
@@ -1116,6 +1537,7 @@ impl Render for PlayerView {
                                         } else {
                                             "maximize"
                                         },
+                                        p,
                                         |_, window, cx| {
                                             crate::ui::app::toggle_fullscreen(window, cx);
                                         },
@@ -1129,9 +1551,32 @@ impl Render for PlayerView {
     }
 }
 
+fn stats_kv(label: &'static str, value: String, p: Pal) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(div().text_color(p.text3).flex_none().child(label))
+        .child(div().text_color(p.text).truncate().child(value))
+}
+
+fn aspect_short_label(mode: &str) -> &'static str {
+    match mode {
+        "auto" => "AUTO",
+        "fill" => "FILL",
+        "stretch" => "FULL",
+        "21:9" => "21:9",
+        "18:9" => "18:9",
+        "32:9" => "32:9",
+        _ => "16:9",
+    }
+}
+
 fn osd_btn(
     id: &'static str,
     icon_name: &'static str,
+    p: Pal,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     div()
@@ -1140,11 +1585,11 @@ fn osd_btn(
         .flex_none()
         .items_center()
         .justify_center()
-        .size_8()
-        .rounded_full()
+        .size(px(28.))
+        .rounded(px(6.))
         .cursor_pointer()
-        .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
-        .child(icon(icon_name).size_4().text_color(white()))
+        .hover(move |s| s.bg(p.hover))
+        .child(icon(icon_name).size(px(14.)).text_color(p.text))
         .on_click(move |ev, window, cx| {
             cx.stop_propagation();
             on_click(ev, window, cx);

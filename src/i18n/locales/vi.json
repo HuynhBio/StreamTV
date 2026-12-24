@@ -397,6 +397,19 @@
   "Deleted channel \"{0}\"": "Đã xóa kênh \"{0}\"",
   "Open in main player": "Mở ở trình chính",
   "Import cancelled": "Đã hủy quá trình nhập nguồn",
-  "{0}m left": "còn {0}p"
+  "{0}m left": "còn {0}p",
+  "Search channels or commands…": "Tìm kênh hoặc lệnh…",
+  "Add playlist": "Thêm nguồn",
+  "Commands": "Lệnh nhanh",
+  "Channels": "Kênh",
+  "No matching channels or commands": "Không tìm thấy kênh hoặc lệnh phù hợp",
+  "Toggle EPG drawer": "Bật / tắt lịch phát sóng",
+  "Toggle stream statistics": "Bật / tắt thông số luồng",
+  "Buffer Health": "Độ ổn định đệm",
+  "Reminder": "Hẹn ghi",
+  "No active programme": "Chưa có chương trình đang phát",
+  "Jump to live": "Về trực tiếp",
+  "No catch-up available for this channel": "Kênh này chưa hỗ trợ xem lại",
+  "Now": "Hiện tại"
 }
 

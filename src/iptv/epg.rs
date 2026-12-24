@@ -830,6 +830,80 @@ pub fn sync_epg_urls_from_playlists() -> usize {
     added
 }
 
+/// Age threshold (3 hours) after which an enabled EPG source is considered stale for auto-fetch
+/// when opening a channel that has no active schedule data.
+pub const AUTO_FETCH_STALE_SECS: i64 = 3 * 3600;
+
+/// Returns `true` if there is any enabled EPG source that has never been fetched, has 0
+/// programmes, or is older than `AUTO_FETCH_STALE_SECS`, OR if an enabled playlist declares
+/// an un-imported `url-tvg`.
+pub fn has_auto_fetch_candidates() -> bool {
+    let now = now_unix();
+    let conn = db().lock();
+
+    let has_stale_epg = list_epg_sources_in(&conn).into_iter().any(|s| {
+        s.enabled
+            && (s.updated_at == 0
+                || s.programme_count == 0
+                || now.saturating_sub(s.updated_at) >= AUTO_FETCH_STALE_SECS)
+    });
+    if has_stale_epg {
+        return true;
+    }
+
+    let Ok(mut st) = conn.prepare(
+        "SELECT epg_url FROM sources WHERE enabled = 1 AND epg_url IS NOT NULL AND TRIM(epg_url) != ''",
+    ) else {
+        return false;
+    };
+    let urls: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(0))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    urls.into_iter().any(|u| {
+        let u = u.trim();
+        if !crate::http::is_non_loopback_http_url(u) {
+            return false;
+        }
+        let exists: bool = conn
+            .query_row("SELECT 1 FROM epg_sources WHERE location = ?1", [u], |_| {
+                Ok(true)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        !exists
+    })
+}
+
+/// Automatically syncs any un-imported playlist `url-tvg` links and refreshes stale or empty
+/// enabled EPG sources. Blocking — call on a background worker thread.
+/// Returns `(updated_sources, total_programmes)`.
+pub fn auto_fetch_missing_epg() -> (usize, usize) {
+    let now = now_unix();
+    let stale_sources: Vec<EpgSourceRecord> = list_epg_sources()
+        .into_iter()
+        .filter(|s| {
+            s.enabled
+                && (s.updated_at == 0
+                    || s.programme_count == 0
+                    || now.saturating_sub(s.updated_at) >= AUTO_FETCH_STALE_SECS)
+        })
+        .collect();
+
+    let mut updated = 0usize;
+    let mut progs = 0usize;
+    for src in stale_sources {
+        if let Ok(sum) = refresh_epg_source(&src) {
+            updated += 1;
+            progs += sum.programme_count;
+        }
+    }
+    let synced = sync_epg_urls_from_playlists();
+    (updated + synced, progs)
+}
+
 pub fn set_epg_source_offset(id: i64, offset_hours: i32) -> Result<()> {
     let conn = db().lock();
     conn.execute(

@@ -160,6 +160,7 @@ impl Render for TvSidebar {
         let now_ts = chrono::Utc::now().timestamp();
         let count = channels.len();
         let sidebar_entity = cx.entity().downgrade();
+        let mpv_ok = crate::player::mpv::available();
 
         let filter_tabs = [
             (ChannelFilter::All, "All"),
@@ -168,283 +169,236 @@ impl Render for TvSidebar {
         ];
 
         div()
-            .w(px(330.))
+            .w(px(290.))
             .flex_none()
             .h_full()
             .bg(p.surface)
             .when(!side_right, |d| d.border_r_1().border_color(p.border))
             .when(side_right, |d| d.border_l_1().border_color(p.border))
-            .p_3()
             .flex()
             .flex_col()
-            .gap_2p5()
-            // Header row: title + count + M3U Manager button
+            // Quick Filter Input (8px container padding)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child(t("Channel list").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(p.chip)
-                                    .text_color(p.text2)
-                                    .child(format!("{count}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("open-sources-mgr")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(p.chip)
-                            .hover(move |s| s.bg(p.hover))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .child(icon("plus").size_3p5().text_color(p.accent))
-                            .child(t("Playlists").to_string())
-                            .on_click(|_, window, cx| {
-                                crate::ui::app::go_to(
-                                    crate::ui::app::Route::Sources,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    ),
-            )
-            // Quick search (supports Vietnamese accent-insensitive + channel number)
-            .child(Input::new(&search_input))
-            // Quick filter segmented control: All / Favorites / Recent
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
-                    .p_0p5()
-                    .rounded_lg()
-                    .bg(p.bg)
-                    .border_1()
+                    .p(px(8.))
+                    .border_b_1()
                     .border_color(p.border)
-                    .children(filter_tabs.into_iter().map(|(f, label)| {
-                        let active = self.selected_fav_list.is_none() && self.filter == f;
-                        div()
-                            .id(SharedString::from(format!("flt-{label}")))
-                            .flex_1()
-                            .py_1()
-                            .rounded_md()
-                            .text_center()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .cursor_pointer()
-                            .when(active, |d| d.bg(p.accent).text_color(white()))
-                            .when(!active, |d| {
-                                d.text_color(p.text2)
-                                    .hover(move |s| s.bg(p.surface).text_color(p.text))
-                            })
-                            .child(t(label).to_string())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_fav_list = None;
-                                this.filter = f;
-                                this.reload(cx);
-                            }))
-                    })),
+                    .child(Input::new(&search_input)),
             )
-            // Custom favorite lists strip (when user created any)
-            .when(!self.fav_lists.is_empty(), |d| {
-                let sel_lid = self.selected_fav_list;
-                d.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(self.fav_lists.iter().map(|fl| {
-                            let lid = fl.id;
-                            let active = sel_lid == Some(lid);
-                            group_chip(
-                                SharedString::from(format!("sb-fl-{lid}")),
-                                format!("★ {} ({})", fl.name, fl.item_count),
-                                active,
-                                cx,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.selected_fav_list = if this.selected_fav_list == Some(lid)
-                                    {
-                                        None
-                                    } else {
-                                        Some(lid)
-                                    };
-                                    this.reload(cx);
-                                }),
-                            )
-                        })),
-                )
-            })
-            // Compact collapsible group selector (keeps sidebar uncluttered by default)
-            .when(!self.groups.is_empty(), |d| {
-                let selected = self.selected_group.clone();
-                let open = self.show_groups;
-                let group_label = match &selected {
-                    Some(g) => {
-                        let cnt = self
-                            .groups
-                            .iter()
-                            .find(|(name, _)| name == g)
-                            .map(|(_, n)| *n)
-                            .unwrap_or(0);
-                        format!("{g} ({cnt})")
-                    }
-                    None => format!("{} ({})", t("All groups"), self.groups.len()),
-                };
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("sb-group-toggle")
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded_lg()
-                                .bg(p.bg)
-                                .border_1()
-                                .border_color(if selected.is_some() || open {
-                                    p.accent
-                                } else {
-                                    p.border
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .hover(move |s| s.bg(p.surface2))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text3)
-                                                .flex_none()
-                                                .child(t("Group:").to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.text)
-                                                .truncate()
-                                                .child(group_label),
-                                        ),
+            // Category Pills Row + Collapsible Group Filter
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    // Horizontal category pills (6px gap)
+                    .child(
+                        div()
+                            .id("sb-cat-pills")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .overflow_x_scroll()
+                            .children(filter_tabs.into_iter().map(|(f, label)| {
+                                let active = self.selected_fav_list.is_none() && self.filter == f;
+                                category_pill(
+                                    SharedString::from(format!("flt-{label}")),
+                                    t(label).to_string(),
+                                    active,
+                                    cx,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.selected_fav_list = None;
+                                        this.filter = f;
+                                        this.reload(cx);
+                                    }),
                                 )
+                            }))
+                            .children(self.fav_lists.iter().map(|fl| {
+                                let lid = fl.id;
+                                let active = self.selected_fav_list == Some(lid);
+                                category_pill(
+                                    SharedString::from(format!("sb-fl-{lid}")),
+                                    format!("★ {}", fl.name),
+                                    active,
+                                    cx,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.selected_fav_list =
+                                            if this.selected_fav_list == Some(lid) {
+                                                None
+                                            } else {
+                                                Some(lid)
+                                            };
+                                        this.reload(cx);
+                                    }),
+                                )
+                            })),
+                    )
+                    // Compact collapsible group selector
+                    .when(!self.groups.is_empty(), |d| {
+                        let selected = self.selected_group.clone();
+                        let open = self.show_groups;
+                        let group_label = match &selected {
+                            Some(g) => {
+                                let cnt = self
+                                    .groups
+                                    .iter()
+                                    .find(|(name, _)| name == g)
+                                    .map(|(_, n)| *n)
+                                    .unwrap_or(0);
+                                format!("{g} ({cnt})")
+                            }
+                            None => format!("{} ({})", t("All groups"), self.groups.len()),
+                        };
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
                                 .child(
                                     div()
+                                        .id("sb-group-toggle")
+                                        .h(px(28.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(p.bg)
+                                        .border_1()
+                                        .border_color(if selected.is_some() || open {
+                                            p.border_active
+                                        } else {
+                                            p.border
+                                        })
+                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .gap_1()
-                                        .flex_none()
-                                        .when(selected.is_some(), |r| {
-                                            r.child(
-                                                div()
-                                                    .id("sb-group-clear")
-                                                    .size_5()
-                                                    .rounded_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .hover(move |s| s.bg(p.hover))
-                                                    .child(icon("x").size_3().text_color(p.text2))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.selected_group = None;
-                                                        this.reload(cx);
-                                                    })),
-                                            )
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .hover(move |s| {
+                                            s.bg(p.surface2).border_color(p.border_strong)
                                         })
                                         .child(
-                                            icon(if open { "chevron-up" } else { "chevron-down" })
-                                                .size_3p5()
-                                                .text_color(p.text2),
-                                        ),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_groups = !this.show_groups;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(open, |box_d| {
-                            box_d.child(
-                                div()
-                                    .id("group-chips-strip")
-                                    .max_h(px(140.))
-                                    .overflow_y_scroll()
-                                    .p_2()
-                                    .rounded_lg()
-                                    .bg(p.bg)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(group_chip(
-                                        "grp-all",
-                                        t("All groups").to_string(),
-                                        selected.is_none(),
-                                        cx,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.selected_group = None;
-                                            this.show_groups = false;
-                                            this.reload(cx);
-                                        }),
-                                    ))
-                                    .children(self.groups.iter().enumerate().map(|(i, (g, n))| {
-                                        let is_sel = selected.as_deref() == Some(g.as_str());
-                                        let g_name = g.clone();
-                                        group_chip(
-                                            SharedString::from(format!("grp-{i}")),
-                                            format!("{g} ({n})"),
-                                            is_sel,
-                                            cx,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.selected_group = Some(g_name.clone());
-                                                this.show_groups = false;
-                                                this.reload(cx);
-                                            }),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.text3)
+                                                        .flex_none()
+                                                        .child(t("Group:").to_string()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if selected.is_some() {
+                                                            p.accent
+                                                        } else {
+                                                            p.text
+                                                        })
+                                                        .truncate()
+                                                        .child(group_label),
+                                                ),
                                         )
-                                    })),
-                            )
-                        }),
-                )
-            })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .flex_none()
+                                                .when(selected.is_some(), |r| {
+                                                    r.child(
+                                                        div()
+                                                            .id("sb-group-clear")
+                                                            .size(px(18.))
+                                                            .rounded(px(4.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(move |s| s.bg(p.hover))
+                                                            .child(
+                                                                icon("x")
+                                                                    .size(px(11.))
+                                                                    .text_color(p.text2),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.selected_group = None;
+                                                                    this.reload(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    icon(if open {
+                                                        "chevron-up"
+                                                    } else {
+                                                        "chevron-down"
+                                                    })
+                                                    .size(px(12.))
+                                                    .text_color(p.text3),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_groups = !this.show_groups;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(open, |box_d| {
+                                    box_d.child(
+                                        div()
+                                            .id("group-chips-strip")
+                                            .max_h(px(140.))
+                                            .overflow_y_scroll()
+                                            .p(px(6.))
+                                            .rounded(px(6.))
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.))
+                                            .child(category_pill(
+                                                "grp-all",
+                                                t("All groups").to_string(),
+                                                selected.is_none(),
+                                                cx,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.selected_group = None;
+                                                    this.show_groups = false;
+                                                    this.reload(cx);
+                                                }),
+                                            ))
+                                            .children(self.groups.iter().enumerate().map(
+                                                |(i, (g, n))| {
+                                                    let is_sel =
+                                                        selected.as_deref() == Some(g.as_str());
+                                                    let g_name = g.clone();
+                                                    category_pill(
+                                                        SharedString::from(format!("grp-{i}")),
+                                                        format!("{g} ({n})"),
+                                                        is_sel,
+                                                        cx,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.selected_group =
+                                                                Some(g_name.clone());
+                                                            this.show_groups = false;
+                                                            this.reload(cx);
+                                                        }),
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                }),
+                        )
+                    }),
+            )
             // Virtualized channel list or empty state
             .child(if count == 0 {
                 let (title, sub) = if !self.has_sources {
@@ -460,7 +414,9 @@ impl Render for TvSidebar {
                 };
                 div()
                     .flex_1()
-                    .rounded_xl()
+                    .m(px(8.))
+                    .rounded(px(8.))
+                    .bg(p.bg)
                     .border_1()
                     .border_color(p.border)
                     .p_4()
@@ -468,19 +424,19 @@ impl Render for TvSidebar {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_2p5()
+                    .gap(px(10.))
                     .child(icon("tv").size_8().text_color(p.text3))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
                             .text_center()
                             .child(title.to_string()),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .text_color(p.text2)
                             .text_center()
                             .child(sub.to_string()),
@@ -490,12 +446,17 @@ impl Render for TvSidebar {
                             div()
                                 .id("empty-open-sources")
                                 .mt_1()
-                                .px_3p5()
-                                .py_1p5()
-                                .rounded_full()
-                                .bg(p.accent)
-                                .text_color(white())
-                                .text_xs()
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(6.))
+                                .bg(p.accent.opacity(0.15))
+                                .border_1()
+                                .border_color(p.border_active)
+                                .hover(move |s| s.bg(p.accent.opacity(0.24)))
+                                .flex()
+                                .items_center()
+                                .text_color(p.accent)
+                                .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .cursor_pointer()
                                 .child(t("Manage playlists").to_string())
@@ -524,87 +485,159 @@ impl Render for TvSidebar {
                             let sb_weak = sidebar_entity.clone();
                             let now_prog =
                                 epg::lookup_in_map(&epg_now, ch.tvg_id.as_deref(), &ch.name);
-                            let health_dot = ch.health_status.map(|st| match st {
-                                HealthStatus::Ok => rgb(0x22c55e),
-                                HealthStatus::Slow => rgb(0xeab308),
-                                HealthStatus::Dead => rgb(0xef4444),
+                            let health_dot: Option<Hsla> = ch.health_status.map(|st| match st {
+                                HealthStatus::Ok => p.status_live,
+                                HealthStatus::Slow => p.accent_4k,
+                                HealthStatus::Dead => p.status_rec,
                             });
+                            let brand_accent = match ch.health_status {
+                                Some(HealthStatus::Dead) => p.status_rec,
+                                _ => channel_brand_color(&ch.name, &ch.group_name),
+                            };
+                            let qual_badge = detect_quality_badge(&ch.name);
+                            let grp_id = SharedString::from(format!("ch-grp-{}", ch.id));
+                            let grp_hover_id = grp_id.clone();
 
                             div()
-                                .id(SharedString::from(format!("ch-row-{}", ch.id)))
-                                .h(px(58.))
+                                .h(px(64.))
                                 .w_full()
-                                .px_2()
-                                .rounded_lg()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .when(is_active, |d| d.bg(p.hover))
-                                .when(!is_active, |d| d.hover(move |s| s.bg(p.surface2)))
+                                .px(px(8.))
+                                .py(px(2.))
                                 .child(
                                     div()
+                                        .id(SharedString::from(format!("ch-row-{}", ch.id)))
+                                        .group(grp_id)
+                                        .size_full()
+                                        .p(px(8.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .w(px(30.))
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .when_some(health_dot, |d, col| {
-                                                    d.child(
-                                                        div()
-                                                            .size(px(6.))
-                                                            .flex_none()
-                                                            .rounded_full()
-                                                            .bg(col),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(if is_active {
-                                                            p.accent
-                                                        } else {
-                                                            p.text3
-                                                        })
-                                                        .font_weight(if is_active {
-                                                            FontWeight::BOLD
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .child(format!("{}", ch.number)),
-                                                ),
-                                        )
-                                        .child(channel_logo(ch.logo.as_deref(), &ch.name, p))
+                                        .gap(px(10.))
+                                        .when(is_active, |d| {
+                                            d.bg(p.surface2).border_color(p.border_active)
+                                        })
+                                        .when(!is_active, |d| {
+                                            d.border_color(transparent_black())
+                                                .hover(move |s| s.bg(p.hover))
+                                        })
+                                        // 36x36 Logo / Badge with 2.5px vertical left brand bar
+                                        .child(channel_logo_badge(
+                                            ch.logo.as_deref(),
+                                            &ch.name,
+                                            brand_accent,
+                                            health_dot,
+                                            p,
+                                        ))
+                                        // Middle Info Stack
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_col()
                                                 .min_w_0()
                                                 .flex_1()
-                                                .gap_0p5()
+                                                .gap(px(2.))
+                                                // Row 1: Channel Name + Quality/Type Badge
                                                 .child(
                                                     div()
-                                                        .text_sm()
-                                                        .font_weight(if is_active {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(p.text)
-                                                        .truncate()
-                                                        .child(ch.name.clone()),
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.))
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(if is_active {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(if is_active {
+                                                                    white()
+                                                                } else {
+                                                                    p.text
+                                                                })
+                                                                .truncate()
+                                                                .child(ch.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.))
+                                                                .flex_none()
+                                                                .when_some(
+                                                                    qual_badge,
+                                                                    |b, (tag, is_4k)| {
+                                                                        let col = if is_4k {
+                                                                            p.accent_4k
+                                                                        } else {
+                                                                            p.accent
+                                                                        };
+                                                                        b.child(
+                                                                            div()
+                                                                                .px(px(4.))
+                                                                                .py(px(1.))
+                                                                                .rounded(px(4.))
+                                                                                .bg(col.opacity(0.15))
+                                                                                .font_family(
+                                                                                    MONO_FONT,
+                                                                                )
+                                                                                .text_size(px(9.5))
+                                                                                .font_weight(
+                                                                                    FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(col)
+                                                                                .child(tag),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .when(ch.is_drm, |b| {
+                                                                    b.child(
+                                                                        div()
+                                                                            .px(px(4.))
+                                                                            .py(px(1.))
+                                                                            .rounded(px(4.))
+                                                                            .bg(p.status_rec
+                                                                                .opacity(0.18))
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_size(px(9.5))
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(
+                                                                                p.status_rec,
+                                                                            )
+                                                                            .child("DRM"),
+                                                                    )
+                                                                })
+                                                                .when(ch.is_acestream, |b| {
+                                                                    b.child(
+                                                                        div()
+                                                                            .px(px(4.))
+                                                                            .py(px(1.))
+                                                                            .rounded(px(4.))
+                                                                            .bg(p.accent_secondary
+                                                                                .opacity(0.20))
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_size(px(9.5))
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(
+                                                                                p.accent_secondary,
+                                                                            )
+                                                                            .child("ACE"),
+                                                                    )
+                                                                }),
+                                                        ),
                                                 )
+                                                // Row 2: Current Program Title (or #number · group)
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(11.))
                                                         .text_color(if now_prog.is_some() {
                                                             p.text2
                                                         } else {
@@ -615,88 +648,78 @@ impl Render for TvSidebar {
                                                             now_prog
                                                                 .map(|pr| pr.title.clone())
                                                                 .unwrap_or_else(|| {
-                                                                    ch.group_name.clone()
+                                                                    if ch.stream_count > 1 {
+                                                                        format!(
+                                                                            "#{} · {} · {}",
+                                                                            ch.number,
+                                                                            ch.group_name,
+                                                                            tf!(
+                                                                                "{0} src",
+                                                                                ch.stream_count
+                                                                            )
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "#{} · {}",
+                                                                            ch.number,
+                                                                            ch.group_name
+                                                                        )
+                                                                    }
                                                                 }),
                                                         ),
                                                 )
+                                                // Row 3: Ultra-thin 2px progress bar
                                                 .when_some(now_prog, |d, pr| {
                                                     let prog = pr.progress_at(now_ts);
+                                                    let fill_col: Hsla = if is_active {
+                                                        p.accent
+                                                    } else {
+                                                        rgb(0x475569).into()
+                                                    };
                                                     d.child(
                                                         div()
+                                                            .mt(px(2.))
                                                             .h(px(2.))
                                                             .w_full()
                                                             .rounded_full()
-                                                            .bg(p.chip)
+                                                            .bg(p.bg)
                                                             .overflow_hidden()
                                                             .child(
                                                                 div()
                                                                     .h_full()
                                                                     .w(relative(prog))
-                                                                    .bg(p.accent),
+                                                                    .bg(fill_col),
                                                             ),
                                                     )
                                                 }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_none()
-                                        .when(ch.stream_count > 1, |d| {
-                                            d.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(p.chip)
-                                                    .text_xs()
-                                                    .text_color(p.text2)
-                                                    .child(tf!("{0} src", ch.stream_count)),
-                                            )
-                                        })
-                                        .when(ch.is_drm, |d| {
-                                            d.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x991b1b))
-                                                    .text_xs()
-                                                    .text_color(white())
-                                                    .child("DRM"),
-                                            )
-                                        })
-                                        .when(ch.is_acestream, |d| {
-                                            d.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x1e40af))
-                                                    .text_xs()
-                                                    .text_color(white())
-                                                    .child("ACE"),
-                                            )
-                                        })
+                                        )
+                                        // Right-aligned Favorite Star (hidden by default, shown on hover or when favorited)
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!("fav-{}", ch.id)))
-                                                .size_6()
-                                                .rounded_full()
+                                                .size(px(24.))
+                                                .flex_none()
+                                                .rounded(px(6.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .hover(move |s| s.bg(p.hover))
+                                                .when(!is_fav, |s| {
+                                                    s.invisible()
+                                                        .group_hover(grp_hover_id, |h| h.visible())
+                                                })
+                                                .hover(move |s| s.bg(p.surface2))
                                                 .child(
-                                                    icon(if is_fav { "star-fill" } else { "star" })
-                                                        .size_3p5()
-                                                        .text_color(if is_fav {
-                                                            rgb(0xfacc15).into()
-                                                        } else {
-                                                            p.text3
-                                                        }),
+                                                    icon(if is_fav {
+                                                        "star-fill"
+                                                    } else {
+                                                        "star"
+                                                    })
+                                                    .size(px(13.))
+                                                    .text_color(if is_fav {
+                                                        p.accent_4k
+                                                    } else {
+                                                        p.text3
+                                                    }),
                                                 )
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
@@ -705,84 +728,177 @@ impl Render for TvSidebar {
                                                         sb.update(cx, |s, cx| s.reload(cx));
                                                     }
                                                 }),
-                                        ),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            let rec = ch_play.clone();
+                                            crate::ui::app::play_channel_with_history(rec, cx);
+                                        }),
                                 )
-                                .on_click(move |_, _, cx| {
-                                    let rec = ch_play.clone();
-                                    crate::ui::app::play_channel_with_history(rec, cx);
-                                })
                         })
                         .collect()
                 })
                 .track_scroll(&self.list_scroll)
                 .size_full();
 
-                let container = div().flex_1().min_h_0().w_full().overflow_hidden().child(list);
+                let container = div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .py(px(4.))
+                    .overflow_hidden()
+                    .child(list);
                 if let Some(cache) = images {
                     container.image_cache(cache).into_any_element()
                 } else {
                     container.into_any_element()
                 }
             })
+            // Sidebar Footer (28px height, bg_base, 10px JetBrains Mono text_muted)
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex_none()
+                    .px(px(10.))
+                    .bg(p.bg)
+                    .border_t_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .font_family(MONO_FONT)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text3)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if mpv_ok { p.status_live } else { p.status_rec }),
+                            )
+                            .child(format!("libmpv · v{}", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(format!("{count} ch")),
+            )
     }
 }
 
-fn channel_logo(url: Option<&str>, name: &str, p: Pal) -> AnyElement {
+fn channel_brand_color(name: &str, group: &str) -> Hsla {
+    const PALETTE: &[u32] = &[
+        0x38bdf8, // Cyan
+        0x6366f1, // Indigo
+        0x10b981, // Emerald
+        0xf59e0b, // Amber
+        0xa855f7, // Purple
+        0xf43f5e, // Rose
+        0x0ea5e9, // Sky
+        0x14b8a6, // Teal
+    ];
+    let mut hash: u32 = 2166136261;
+    let seed = if !group.is_empty() { group } else { name };
+    for b in seed.bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(16777619);
+    }
+    rgb(PALETTE[(hash as usize) % PALETTE.len()]).into()
+}
+
+pub(crate) fn detect_quality_badge(name: &str) -> Option<(&'static str, bool)> {
+    let upper = name.to_ascii_uppercase();
+    if upper.contains("4K") || upper.contains("UHD") || upper.contains("2160") {
+        Some(("4K", true))
+    } else if upper.contains("FHD") || upper.contains("1080") {
+        Some(("FHD", false))
+    } else if upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| tok == "HD" || tok == "720P") {
+        Some(("HD", false))
+    } else {
+        None
+    }
+}
+
+fn channel_logo_badge(
+    url: Option<&str>,
+    name: &str,
+    brand_accent: Hsla,
+    health_dot: Option<Hsla>,
+    p: Pal,
+) -> AnyElement {
     let initial = name
         .chars()
         .find(|c| c.is_alphanumeric())
         .unwrap_or('?')
         .to_uppercase()
         .to_string();
-    let fallback_bg = p.chip;
+    let fallback_bg = p.bg;
     let fallback_fg = p.text2;
-    match url {
-        Some(u) if !u.is_empty() => div()
-            .size(px(28.))
-            .flex_none()
-            .rounded_md()
-            .overflow_hidden()
-            .bg(p.surface2)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                img(SharedString::from(u.to_string()))
-                    .size(px(26.))
-                    .object_fit(ObjectFit::Contain)
-                    .with_fallback(move || {
-                        div()
-                            .size_full()
-                            .rounded_md()
-                            .bg(fallback_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fallback_fg)
-                            .child(initial.clone())
-                            .into_any_element()
-                    }),
-            )
+    let content: AnyElement = match url {
+        Some(u) if !u.is_empty() => img(SharedString::from(u.to_string()))
+            .size(px(26.))
+            .object_fit(ObjectFit::Contain)
+            .with_fallback(move || {
+                div()
+                    .size_full()
+                    .bg(fallback_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fallback_fg)
+                    .child(initial.clone())
+                    .into_any_element()
+            })
             .into_any_element(),
         _ => div()
-            .size(px(28.))
-            .flex_none()
-            .rounded_md()
-            .bg(fallback_bg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_xs()
+            .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(fallback_fg)
             .child(initial)
             .into_any_element(),
-    }
+    };
+
+    div()
+        .relative()
+        .size(px(36.))
+        .flex_none()
+        .rounded(px(6.))
+        .overflow_hidden()
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .pl(px(2.))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(2.5))
+                .bg(brand_accent),
+        )
+        .child(content)
+        .when_some(health_dot, |d, col| {
+            d.child(
+                div()
+                    .absolute()
+                    .right(px(2.))
+                    .bottom(px(2.))
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(col),
+            )
+        })
+        .into_any_element()
 }
 
-fn group_chip(
+fn category_pill(
     id: impl Into<ElementId>,
     label: String,
     active: bool,
@@ -792,20 +908,24 @@ fn group_chip(
     let p = pal(cx);
     div()
         .id(id.into())
-        .px_2()
-        .py_0p5()
-        .rounded_md()
+        .flex_none()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .border_1()
         .cursor_pointer()
-        .text_xs()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
         .when(active, |d| {
-            d.bg(p.chip_active_bg)
-                .text_color(p.chip_active_fg)
-                .font_weight(FontWeight::MEDIUM)
+            d.bg(p.accent.opacity(0.15))
+                .border_color(p.border_active)
+                .text_color(p.accent)
         })
         .when(!active, |d| {
-            d.bg(p.chip)
+            d.bg(p.bg)
+                .border_color(p.border)
                 .text_color(p.text2)
-                .hover(move |s| s.bg(p.hover).text_color(p.text))
+                .hover(move |s| s.bg(p.hover).border_color(p.border_strong).text_color(p.text))
         })
         .child(label)
         .on_click(on_click)

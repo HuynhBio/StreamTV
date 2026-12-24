@@ -7,12 +7,14 @@ use super::pages::sources::SourcesPage;
 use super::pages::tv::TvSidebar;
 use super::*;
 use crate::i18n::{t, tf};
+use crate::iptv::merge::fold_vietnamese;
 use crate::iptv::store::{self as iptv_store, ChannelRecord};
 use crate::player::aspect;
 use crate::player::controller::{KeyboardFeedback, player};
 use crate::player::view::PlayerView;
 use crate::shortcuts::{self, Action};
 use crate::store;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -94,7 +96,10 @@ pub fn notify_catalog_changed(cx: &mut App) {
         if let Some(sp) = sources_page {
             sp.update(cx, |p, cx| p.reload(cx));
         }
-        app.update(cx, |_, cx| cx.notify());
+        app.update(cx, |a, cx| {
+            a.refresh_playlist_summary();
+            cx.notify();
+        });
     });
 }
 
@@ -172,35 +177,6 @@ pub fn toggle_fullscreen(window: &mut Window, cx: &mut App) {
     });
 }
 
-pub fn toggle_compact(cx: &mut App) {
-    let next = {
-        let ui = cx.default_global::<UiState>();
-        ui.compact = !ui.compact;
-        ui.compact
-    };
-    toast(
-        cx,
-        t(if next {
-            "Compact mode enabled (press T or Esc to exit)"
-        } else {
-            "Compact mode disabled"
-        }),
-    );
-    cx.defer(move |cx| {
-        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-            app.update(cx, |a, cx| {
-                if next {
-                    if a.route != Route::Tv {
-                        a.route = Route::Tv;
-                    }
-                    a.epg_panel.read(cx).scroll_to_live();
-                }
-                cx.notify();
-            });
-        }
-    });
-}
-
 pub fn toggle_always_on_top(window: &mut Window, cx: &mut App) {
     let next = {
         let ui = cx.default_global::<UiState>();
@@ -268,8 +244,10 @@ pub struct Shell {
     player_view: Entity<PlayerView>,
     mini_flag: std::rc::Rc<std::cell::Cell<bool>>,
     last_mini_sig: (Option<String>, bool),
+    last_overlay_sig: (Route, bool, usize, String, String),
     mini_width: f32,
     mini_drag: Option<MiniResizeDrag>,
+    _app_sub: Subscription,
     _player_sub: Subscription,
     _bounds: Subscription,
     _activation: Subscription,
@@ -314,6 +292,32 @@ impl Shell {
             };
             if sig != this.last_mini_sig {
                 this.last_mini_sig = sig;
+                cx.notify();
+            }
+        });
+        let init_overlay_sig = {
+            let a = app.read(cx);
+            (
+                a.route,
+                a.palette_open,
+                a.palette_selected,
+                a.palette_query(cx),
+                a.digit_buffer.clone(),
+            )
+        };
+        let _app_sub = cx.observe(&app, |this: &mut Shell, app, cx| {
+            let sig = {
+                let a = app.read(cx);
+                (
+                    a.route,
+                    a.palette_open,
+                    a.palette_selected,
+                    a.palette_query(cx),
+                    a.digit_buffer.clone(),
+                )
+            };
+            if sig != this.last_overlay_sig {
+                this.last_overlay_sig = sig;
                 cx.notify();
             }
         });
@@ -377,8 +381,10 @@ impl Shell {
             player_view,
             mini_flag,
             last_mini_sig: init_mini_sig,
+            last_overlay_sig: init_overlay_sig,
             mini_width,
             mini_drag: None,
+            _app_sub,
             _player_sub,
             _bounds,
             _activation,
@@ -390,9 +396,9 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::display::mark_drawn();
-        let (route, digit_buf) = {
+        let (route, digit_buf, palette_open) = {
             let a = self.app.read(cx);
-            (a.route, a.digit_buffer.clone())
+            (a.route, a.digit_buffer.clone(), a.palette_open)
         };
         let toasts = cx.default_global::<Toasts>().items.clone();
         let p = pal(cx);
@@ -439,6 +445,7 @@ impl Render for Shell {
         div()
             .relative()
             .size_full()
+            .font_family(UI_FONT)
             .bg(p.bg)
             .text_color(p.text)
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
@@ -505,11 +512,15 @@ impl Render for Shell {
                         .right(px(MINI_MARGIN))
                         .bottom(px(MINI_MARGIN))
                         .w(px(mw))
-                        .rounded_xl()
+                        .rounded(px(10.))
                         .overflow_hidden()
                         .bg(p.surface)
                         .border_1()
-                        .border_color(if mini_resizing { p.accent } else { p.border })
+                        .border_color(if mini_resizing {
+                            p.accent
+                        } else {
+                            p.border_strong
+                        })
                         .shadow_xl()
                         .flex()
                         .flex_col()
@@ -551,12 +562,12 @@ impl Render for Shell {
                                                             .size(px(6.))
                                                             .flex_none()
                                                             .rounded_full()
-                                                            .bg(rgb(0xef4444)),
+                                                            .bg(p.status_live),
                                                     )
                                                 })
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(12.))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(p.text)
                                                         .truncate()
@@ -568,7 +579,7 @@ impl Render for Shell {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(11.))
                                                 .text_color(p.text2)
                                                 .truncate()
                                                 .child(group),
@@ -690,14 +701,14 @@ impl Render for Shell {
                 d.child(
                     div()
                         .absolute()
-                        .top(px(58.))
-                        .right_6()
+                        .top(px(52.))
+                        .right(px(20.))
                         .px_4()
                         .py_2p5()
-                        .rounded_xl()
-                        .bg(hsla(0., 0., 0., 0.82))
+                        .rounded(px(10.))
+                        .bg(p.hud)
                         .border_1()
-                        .border_color(hsla(0., 0., 1., 0.18))
+                        .border_color(p.border_strong)
                         .shadow_lg()
                         .flex()
                         .flex_col()
@@ -705,50 +716,104 @@ impl Render for Shell {
                         .gap_0p5()
                         .child(
                             div()
+                                .font_family(MONO_FONT)
                                 .text_2xl()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(white())
+                                .text_color(p.accent)
                                 .child(format!("#{digits}")),
                         )
                         .when_some(name, |box_d, ch_name| {
                             box_d.child(
                                 div()
-                                    .text_xs()
-                                    .text_color(hsla(0., 0., 1., 0.85))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
                                     .child(ch_name),
                             )
                         }),
                 )
             })
+            // Command Palette modal (Ctrl+K) layered above the video surface
+            .when(palette_open, |d| {
+                let app_handle = self.app.clone();
+                let modal = self.app.read(cx).render_command_palette(app_handle, cx);
+                d.child(modal)
+            })
+            // Toast notifications anchored bottom-right (above the player HUD or miniplayer)
             .when(!toasts.is_empty(), |d| {
+                let toast_bottom = if show_mini {
+                    px(MINI_MARGIN + mini_total_h + 12.0)
+                } else if route == Route::Tv {
+                    px(108.)
+                } else {
+                    px(16.)
+                };
                 d.child(
                     div()
                         .absolute()
-                        .left_4()
-                        .bottom_4()
+                        .right(px(16.))
+                        .bottom(toast_bottom)
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .items_end()
+                        .gap(px(8.))
                         .children(toasts.into_iter().map(|t_item| {
                             motion::toast_in(
                                 SharedString::from(format!("toast-{}", t_item.id)),
                                 div()
-                                    .px_4()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .bg(p.surface2)
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(p.surface)
                                     .border_1()
-                                    .border_color(p.border)
-                                    .shadow_md()
-                                    .text_sm()
-                                    .text_color(p.text)
-                                    .child(t_item.text),
+                                    .border_color(p.border_strong)
+                                    .shadow_lg()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(p.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child(t_item.text),
+                                    ),
                             )
                         })),
                 )
             })
     }
 }
+
+#[derive(Clone)]
+enum PaletteEntry {
+    Channel(Box<ChannelRecord>),
+    Command {
+        id: &'static str,
+        icon: &'static str,
+        title: &'static str,
+        shortcut: &'static str,
+    },
+}
+
+const PALETTE_COMMANDS: &[(&str, &str, &str, &str)] = &[
+    ("cmd-tv", "tv", "TV", ""),
+    ("cmd-sources", "plus", "Playlists", ""),
+    ("cmd-epg", "sliders-horizontal", "Channel Manager", ""),
+    ("cmd-settings", "settings", "Settings", "Ctrl+,"),
+    ("cmd-epg-drawer", "panel-right", "Toggle EPG drawer", "E"),
+    ("cmd-sidebar", "panel-left", "Toggle channel sidebar", "Ctrl+B"),
+    ("cmd-stats", "activity", "Toggle stream statistics", "Shift+I"),
+    ("cmd-compact", "monitor", "Compact / frameless mode", "T"),
+    ("cmd-pip", "picture-in-picture", "Picture-in-picture", "Ctrl+P"),
+];
 
 pub struct AppView {
     pub route: Route,
@@ -761,6 +826,14 @@ pub struct AppView {
     previous_channel_key: Option<String>,
     digit_buffer: String,
     digit_timer: Option<Task<()>>,
+    palette_open: bool,
+    palette_input: Entity<InputState>,
+    palette_selected: usize,
+    playlist_label: String,
+    has_enabled_playlist: bool,
+    last_show_stats: bool,
+    _palette_sub: Subscription,
+    _player_sub: Subscription,
     _sched_task: Task<()>,
 }
 
@@ -771,6 +844,32 @@ impl AppView {
 
         let tv_sidebar = cx.new(|cx| TvSidebar::new(window, cx));
         let epg_panel = cx.new(TvEpgPanel::new);
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("Search channels or commands…"))
+        });
+        let _palette_sub = cx.subscribe_in(
+            &palette_input,
+            window,
+            |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.palette_selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if this.palette_open => {
+                    this.execute_selected_palette_item(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let pl = player(cx);
+        let init_show_stats = pl.read(cx).show_stats;
+        let _player_sub = cx.observe(&pl, |this: &mut Self, pl, cx| {
+            let show_stats = pl.read(cx).show_stats;
+            if show_stats != this.last_show_stats {
+                this.last_show_stats = show_stats;
+                cx.notify();
+            }
+        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -799,7 +898,7 @@ impl AppView {
             }
         });
 
-        Self {
+        let mut app = Self {
             route: Route::Tv,
             focus,
             tv_sidebar,
@@ -810,8 +909,383 @@ impl AppView {
             previous_channel_key: None,
             digit_buffer: String::new(),
             digit_timer: None,
+            palette_open: false,
+            palette_input,
+            palette_selected: 0,
+            playlist_label: String::new(),
+            has_enabled_playlist: false,
+            last_show_stats: init_show_stats,
+            _palette_sub,
+            _player_sub,
             _sched_task,
+        };
+        app.refresh_playlist_summary();
+        app
+    }
+
+    pub(crate) fn refresh_playlist_summary(&mut self) {
+        let enabled: Vec<_> = iptv_store::list_sources()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect();
+        self.has_enabled_playlist = !enabled.is_empty();
+        self.playlist_label = match enabled.len() {
+            0 => String::new(),
+            1 => enabled[0].name.clone(),
+            n => format!("{} +{}", enabled[0].name, n - 1),
+        };
+    }
+
+    pub(crate) fn palette_query(&self, cx: &App) -> String {
+        if !self.palette_open {
+            return String::new();
         }
+        self.palette_input.read(cx).value().to_string()
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_selected = 0;
+        self.palette_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        let fh = self.palette_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette_open {
+            return;
+        }
+        self.palette_open = false;
+        self.palette_selected = 0;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn palette_entries(&self, cx: &App) -> Vec<PaletteEntry> {
+        let raw_q = self.palette_input.read(cx).value();
+        let q = fold_vietnamese(raw_q.trim());
+        let channels = self.tv_sidebar.read(cx).channels();
+        let mut entries = Vec::with_capacity(12);
+
+        let max_channels = if q.is_empty() { 6 } else { 9 };
+        for ch in channels {
+            if entries.len() >= max_channels {
+                break;
+            }
+            if q.is_empty()
+                || fold_vietnamese(&ch.name).contains(&q)
+                || fold_vietnamese(&ch.group_name).contains(&q)
+                || ch.number.to_string().contains(&q)
+            {
+                entries.push(PaletteEntry::Channel(Box::new(ch.clone())));
+            }
+        }
+
+        for &(id, icon, title, shortcut) in PALETTE_COMMANDS {
+            if entries.len() >= 12 {
+                break;
+            }
+            let localized = t(title);
+            if q.is_empty()
+                || fold_vietnamese(title).contains(&q)
+                || fold_vietnamese(localized).contains(&q)
+            {
+                entries.push(PaletteEntry::Command {
+                    id,
+                    icon,
+                    title,
+                    shortcut,
+                });
+            }
+        }
+        entries
+    }
+
+    fn execute_palette_entry(
+        &mut self,
+        entry: PaletteEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        match entry {
+            PaletteEntry::Channel(ch) => {
+                if self.route != Route::Tv {
+                    self.go(Route::Tv, window, cx);
+                }
+                play_channel_with_history(*ch, cx);
+            }
+            PaletteEntry::Command { id, .. } => match id {
+                "cmd-tv" => self.go(Route::Tv, window, cx),
+                "cmd-sources" => self.go(Route::Sources, window, cx),
+                "cmd-epg" => self.go(Route::Epg, window, cx),
+                "cmd-settings" => self.go(Route::Settings, window, cx),
+                "cmd-epg-drawer" => {
+                    let next = {
+                        let ui = cx.default_global::<UiState>();
+                        ui.epg_panel_open = !ui.epg_panel_open;
+                        ui.epg_panel_open
+                    };
+                    store::update_settings(|s| s.show_epg_panel = next);
+                    if next {
+                        if self.route != Route::Tv {
+                            self.go(Route::Tv, window, cx);
+                        }
+                        self.epg_panel.read(cx).scroll_to_live();
+                    }
+                    cx.notify();
+                }
+                "cmd-sidebar" => {
+                    let ui = cx.default_global::<UiState>();
+                    ui.sidebar_open = !ui.sidebar_open;
+                    if ui.sidebar_open && self.route != Route::Tv {
+                        self.go(Route::Tv, window, cx);
+                    }
+                    cx.notify();
+                }
+                "cmd-stats" => {
+                    if self.route != Route::Tv {
+                        self.go(Route::Tv, window, cx);
+                    }
+                    player(cx).update(cx, |pl, cx| {
+                        pl.show_stats = !pl.show_stats;
+                        cx.notify();
+                    });
+                }
+                "cmd-compact" => self.toggle_compact_self(cx),
+                "cmd-pip" => pip::toggle(cx),
+                _ => {}
+            },
+        }
+    }
+
+    fn execute_selected_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.palette_entries(cx);
+        if entries.is_empty() {
+            self.close_palette(window, cx);
+            return;
+        }
+        let idx = self.palette_selected.min(entries.len() - 1);
+        self.execute_palette_entry(entries[idx].clone(), window, cx);
+    }
+
+    pub(crate) fn render_command_palette(
+        &self,
+        app_entity: Entity<AppView>,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let p = pal(cx);
+        let entries = self.palette_entries(cx);
+        let selected = if entries.is_empty() {
+            0
+        } else {
+            self.palette_selected.min(entries.len() - 1)
+        };
+        let app_close = app_entity.clone();
+        let input = self.palette_input.clone();
+
+        div()
+            .id("cmd-palette-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.70))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(84.))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                app_close.update(cx, |a, cx| a.close_palette(window, cx));
+            })
+            .child(
+                div()
+                    .id("cmd-palette-modal")
+                    .w(px(560.))
+                    .max_w(relative(0.92))
+                    .rounded(px(10.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Search header
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .border_b_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("search").size(px(15.)).text_color(p.accent))
+                            .child(div().flex_1().min_w_0().child(Input::new(&input)))
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(p.surface2)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(p.text3)
+                                    .child("ESC"),
+                            ),
+                    )
+                    // Results list
+                    .child(if entries.is_empty() {
+                        div()
+                            .py(px(28.))
+                            .px(px(16.))
+                            .text_center()
+                            .text_size(px(12.5))
+                            .text_color(p.text3)
+                            .child(t("No matching channels or commands").to_string())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("cmd-palette-list")
+                            .max_h(px(380.))
+                            .overflow_y_scroll()
+                            .p(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(entries.into_iter().enumerate().map(|(i, entry)| {
+                                let is_sel = i == selected;
+                                let app_exec = app_entity.clone();
+                                let entry_exec = entry.clone();
+                                let row = div()
+                                    .id(SharedString::from(format!("pal-item-{i}")))
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .when(is_sel, |d| {
+                                        d.bg(p.accent.opacity(0.15))
+                                            .border_color(p.border_active)
+                                    })
+                                    .when(!is_sel, |d| {
+                                        d.border_color(transparent_black())
+                                            .hover(move |s| s.bg(p.hover))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .on_click(move |_, window, cx| {
+                                        let chosen = entry_exec.clone();
+                                        app_exec.update(cx, |a, cx| {
+                                            a.execute_palette_entry(chosen, window, cx);
+                                        });
+                                    });
+
+                                match entry {
+                                    PaletteEntry::Channel(ch) => row
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(4.))
+                                                        .bg(p.bg)
+                                                        .border_1()
+                                                        .border_color(p.border)
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(10.))
+                                                        .text_color(if is_sel {
+                                                            p.accent
+                                                        } else {
+                                                            p.text3
+                                                        })
+                                                        .child(format!("#{}", ch.number)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if is_sel {
+                                                            white()
+                                                        } else {
+                                                            p.text
+                                                        })
+                                                        .truncate()
+                                                        .child(ch.name),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(p.text3)
+                                                .truncate()
+                                                .max_w(px(140.))
+                                                .child(ch.group_name),
+                                        ),
+                                    PaletteEntry::Command {
+                                        icon: ic,
+                                        title,
+                                        shortcut,
+                                        ..
+                                    } => row
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .min_w_0()
+                                                .child(
+                                                    icon(ic).size(px(14.)).text_color(if is_sel {
+                                                        p.accent
+                                                    } else {
+                                                        p.text2
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if is_sel {
+                                                            white()
+                                                        } else {
+                                                            p.text
+                                                        })
+                                                        .child(t(title).to_string()),
+                                                ),
+                                        )
+                                        .when(!shortcut.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(p.bg)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(10.))
+                                                    .text_color(p.text3)
+                                                    .child(shortcut),
+                                            )
+                                        }),
+                                }
+                            }))
+                            .into_any_element()
+                    }),
+            )
     }
 
     fn go(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
@@ -905,6 +1379,53 @@ impl AppView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        // Global Command Palette toggle (Ctrl+K / Cmd+K) on every route
+        if (m.control || m.platform)
+            && !m.alt
+            && !m.shift
+            && ev.keystroke.key.eq_ignore_ascii_case("k")
+        {
+            if self.palette_open {
+                self.close_palette(window, cx);
+            } else {
+                self.open_palette(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.palette_open {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                self.close_palette(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            let len = self.palette_entries(cx).len();
+            if len > 0 {
+                if ev.keystroke.key.eq_ignore_ascii_case("down") {
+                    self.palette_selected = (self.palette_selected + 1) % len;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if ev.keystroke.key.eq_ignore_ascii_case("up") {
+                    self.palette_selected = (self.palette_selected + len - 1) % len;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if ev.keystroke.key.eq_ignore_ascii_case("enter")
+                    || ev.keystroke.key.eq_ignore_ascii_case("return")
+                {
+                    self.execute_selected_palette_item(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            return;
+        }
+
         if self.route != Route::Tv || self.tv_sidebar.read(cx).is_search_focused(window, cx) {
             if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                 if self.route != Route::Tv {
@@ -1181,191 +1702,296 @@ impl AppView {
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
         let ui = *cx.global::<UiState>();
+        let show_stats = player(cx).read(cx).show_stats;
+        let playlist_text = if self.playlist_label.is_empty() {
+            t("Playlists").to_string()
+        } else {
+            self.playlist_label.clone()
+        };
 
         let bar = div()
             .id("titlebar")
-            .h(px(44.))
+            .h(px(40.))
             .w_full()
-            .px_3()
+            .px(px(8.))
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap(px(8.))
+            // Left Cluster: Brand Mark + StreamTV GPUI + Sidebar Toggle + Playlist Selector
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        icon_button("toggle-sidebar", "panel-left", cx).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let ui = cx.default_global::<UiState>();
-                                ui.sidebar_open = !ui.sidebar_open;
-                                if this.route != Route::Tv {
-                                    this.route = Route::Tv;
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    )
+                    .gap(px(6.))
+                    .flex_none()
                     .child(
                         div()
                             .id("brand-home")
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(8.))
+                            .px(px(4.))
                             .cursor_pointer()
-                            .child(logo(px(22.)))
+                            .child(brand_mark(cx))
                             .child(wordmark(cx))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.go(Route::Tv, window, cx);
                             })),
+                    )
+                    .child(
+                        titlebar_toggle(
+                            "toggle-sidebar",
+                            "panel-left",
+                            ui.sidebar_open && self.route == Route::Tv,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let ui = cx.default_global::<UiState>();
+                            ui.sidebar_open = !ui.sidebar_open;
+                            if this.route != Route::Tv {
+                                this.route = Route::Tv;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .id("playlist-selector")
+                            .h(px(28.))
+                            .max_w(px(185.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .bg(p.surface2)
+                            .border_1()
+                            .border_color(if self.route == Route::Sources {
+                                p.border_active
+                            } else {
+                                p.border
+                            })
+                            .hover(move |s| s.bg(p.hover).border_color(p.border_strong))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(if self.has_enabled_playlist {
+                                        p.status_live
+                                    } else {
+                                        p.text3
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(playlist_text),
+                            )
+                            .child(icon("chevron-down").size(px(12.)).text_color(p.text3))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let next = if this.route == Route::Sources {
+                                    Route::Tv
+                                } else {
+                                    Route::Sources
+                                };
+                                this.go(next, window, cx);
+                            })),
                     ),
             )
+            // Center Cluster: Command Palette Trigger (max-w 420px, h 28px)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("cmd-palette-trigger")
+                            .w_full()
+                            .max_w(px(420.))
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(if self.palette_open {
+                                p.border_active
+                            } else {
+                                p.border
+                            })
+                            .hover(move |s| s.border_color(p.border_strong))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(icon("search").size(px(13.)).text_color(p.text3))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.text3)
+                                            .truncate()
+                                            .child(t("Search channels or commands…").to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.surface2)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text3)
+                                    .child("Ctrl+K"),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_palette(window, cx);
+                            })),
+                    ),
+            )
+            // Right Cluster: Add Playlist Cyan Pill + Utility Toggles + Divider + Window Controls
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_0p5()
-                    .p_0p5()
-                    .rounded_lg()
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.border)
+                    .gap(px(4.))
+                    .flex_none()
                     .child(
-                        nav_tab("nav-tv", "tv", t("TV"), self.route == Route::Tv, cx).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.go(Route::Tv, window, cx);
-                            }),
-                        ),
+                        div()
+                            .id("btn-add-playlist")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(p.accent.opacity(0.12))
+                            .border_1()
+                            .border_color(p.accent.opacity(0.30))
+                            .hover(move |s| {
+                                s.bg(p.accent.opacity(0.20))
+                                    .border_color(p.accent.opacity(0.50))
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(icon("plus").size(px(13.)).text_color(p.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .child(t("Add playlist").to_string()),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.go(Route::Sources, window, cx);
+                            })),
                     )
                     .child(
-                        nav_tab(
+                        titlebar_toggle(
                             "nav-epg",
                             "sliders-horizontal",
-                            t("Channel Manager"),
                             self.route == Route::Epg,
                             cx,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.go(Route::Epg, window, cx);
+                            let next = if this.route == Route::Epg {
+                                Route::Tv
+                            } else {
+                                Route::Epg
+                            };
+                            this.go(next, window, cx);
                         })),
                     )
                     .child(
-                        nav_tab(
-                            "nav-sources",
-                            "list",
-                            t("Playlists"),
-                            self.route == Route::Sources,
+                        titlebar_toggle(
+                            "toggle-stats",
+                            "activity",
+                            show_stats && self.route == Route::Tv,
                             cx,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.go(Route::Sources, window, cx);
-                        })),
-                    )
-                    .child(
-                        nav_tab(
-                            "nav-settings",
-                            "settings",
-                            t("Settings"),
-                            self.route == Route::Settings,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.go(Route::Settings, window, cx);
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .id("toggle-epg-panel")
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size_8()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .when(ui.epg_panel_open && self.route == Route::Tv, |d| d.bg(p.hover))
-                            .hover(move |s| s.bg(p.hover))
-                            .child(
-                                icon("panel-right").size_4().text_color(
-                                    if ui.epg_panel_open && self.route == Route::Tv {
-                                        p.accent
-                                    } else {
-                                        p.text2
-                                    },
-                                ),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = {
-                                    let ui = cx.default_global::<UiState>();
-                                    ui.epg_panel_open = !ui.epg_panel_open;
-                                    ui.epg_panel_open
-                                };
-                                store::update_settings(|s| s.show_epg_panel = next);
-                                if next {
-                                    if this.route != Route::Tv {
-                                        this.route = Route::Tv;
-                                    }
-                                    this.epg_panel.read(cx).scroll_to_live();
-                                }
+                            if this.route != Route::Tv {
+                                this.go(Route::Tv, window, cx);
+                            }
+                            player(cx).update(cx, |pl, cx| {
+                                pl.show_stats = !pl.show_stats;
                                 cx.notify();
-                            })),
+                            });
+                        })),
                     )
                     .child(
-                        div()
-                            .id("win-pin")
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size_8()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .when(ui.always_on_top, |d| d.bg(p.hover))
-                            .hover(move |s| s.bg(p.hover))
-                            .child(
-                                icon("pin")
-                                    .size_4()
-                                    .text_color(if ui.always_on_top { p.accent } else { p.text2 }),
-                            )
-                            .on_click(|_, window, cx| {
+                        titlebar_toggle(
+                            "toggle-epg-panel",
+                            "panel-right",
+                            ui.epg_panel_open && self.route == Route::Tv,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = {
+                                let ui = cx.default_global::<UiState>();
+                                ui.epg_panel_open = !ui.epg_panel_open;
+                                ui.epg_panel_open
+                            };
+                            store::update_settings(|s| s.show_epg_panel = next);
+                            if next {
+                                if this.route != Route::Tv {
+                                    this.route = Route::Tv;
+                                }
+                                this.epg_panel.read(cx).scroll_to_live();
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        titlebar_toggle("win-pin", "pin", ui.always_on_top, cx).on_click(
+                            |_, window, cx| {
                                 toggle_always_on_top(window, cx);
-                            }),
+                            },
+                        ),
                     )
                     .child(
-                        div()
-                            .id("win-pip")
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size_8()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .when(pip::is_open(cx), |d| d.bg(p.hover))
-                            .hover(move |s| s.bg(p.hover))
-                            .child(icon("picture-in-picture").size_4().text_color(
-                                if pip::is_open(cx) {
-                                    p.accent
-                                } else {
-                                    p.text2
-                                },
-                            ))
+                        titlebar_toggle("win-pip", "picture-in-picture", pip::is_open(cx), cx)
                             .on_click(|_, _, cx| {
                                 pip::toggle(cx);
                             }),
                     )
-                    .child(div().w(px(1.)).h(px(18.)).bg(p.border).mx_1p5())
+                    .child(
+                        titlebar_toggle(
+                            "nav-settings",
+                            "settings",
+                            self.route == Route::Settings,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let next = if this.route == Route::Settings {
+                                Route::Tv
+                            } else {
+                                Route::Settings
+                            };
+                            this.go(next, window, cx);
+                        })),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(p.border).mx(px(4.)))
                     .child(
                         icon_button("win-min", "minus", cx).on_click(|_, window, cx| {
                             pip::main_window_minimized(true, cx);
@@ -1385,14 +2011,21 @@ impl AppView {
                     .child(
                         div()
                             .id("win-close")
+                            .group("win-close-btn")
                             .flex()
+                            .flex_none()
                             .items_center()
                             .justify_center()
-                            .size_9()
-                            .rounded_full()
+                            .size(px(28.))
+                            .rounded(px(6.))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0xdc2626)))
-                            .child(icon("x").size_4().text_color(p.text))
+                            .hover(move |s| s.bg(p.status_rec))
+                            .child(
+                                icon("x")
+                                    .size(px(14.))
+                                    .text_color(p.text2)
+                                    .group_hover("win-close-btn", |s| s.text_color(white())),
+                            )
                             .on_click(|_, window, _| {
                                 window.remove_window();
                             }),
@@ -1494,38 +2127,26 @@ impl Render for AppView {
     }
 }
 
-fn nav_tab(
-    id: &'static str,
-    icon_name: &'static str,
-    label: &str,
-    active: bool,
-    cx: &App,
-) -> Stateful<Div> {
+fn titlebar_toggle(id: &'static str, icon_name: &'static str, active: bool, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
-        .gap_1p5()
-        .h(px(28.))
-        .px_3()
-        .rounded_md()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(6.))
         .cursor_pointer()
-        .text_xs()
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .when(active, |d| d.bg(p.surface2).text_color(p.text))
+        .border_1()
+        .when(active, |d| d.bg(p.surface2).border_color(p.border))
         .when(!active, |d| {
-            d.text_color(p.text2)
-                .hover(move |st| st.bg(p.surface).text_color(p.text))
+            d.border_color(transparent_black())
+                .hover(move |s| s.bg(p.hover))
         })
         .child(
             icon(icon_name)
-                .size_3p5()
+                .size(px(14.))
                 .text_color(if active { p.accent } else { p.text2 }),
         )
-        .child(label.to_string())
 }

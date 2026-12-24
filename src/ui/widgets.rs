@@ -70,8 +70,8 @@ impl RenderOnce for PageScroll {
 pub fn section_title(text: impl Into<SharedString>, cx: &App) -> Div {
     let p = pal(cx);
     div()
-        .text_xl()
-        .font_weight(FontWeight::BOLD)
+        .text_size(px(16.))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.text)
         .child(text.into())
 }

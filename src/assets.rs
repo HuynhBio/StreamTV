@@ -37,6 +37,11 @@ const EXTRA: &[(&str, &str)] = &[
     ("icons/chevron-right.svg", r#"<path d="m9 18 6-6-6-6"/>"#),
     ("icons/chevron-down.svg", r#"<path d="m6 9 6 6 6-6"/>"#),
     ("icons/chevron-up.svg", r#"<path d="m18 15-6-6-6 6"/>"#),
+    ("icons/search.svg", r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#),
+    ("icons/bell.svg", r#"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>"#),
+    ("icons/skip-back.svg", r#"<polygon points="19 20 9 12 19 4 19 20"/><line x1="5" x2="5" y1="19" y2="5"/>"#),
+    ("icons/skip-forward.svg", r#"<polygon points="5 4 15 12 5 20 5 4"/><line x1="19" x2="19" y1="5" y2="19"/>"#),
+    ("icons/monitor.svg", r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#),
 ];
 
 pub struct Assets;

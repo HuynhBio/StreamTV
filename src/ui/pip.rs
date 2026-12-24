@@ -763,9 +763,10 @@ impl Render for PipView {
         root
             .relative()
             .size_full()
+            .font_family(UI_FONT)
             .bg(black())
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.16))
+            .border_color(p.border_strong)
             .child(self.view.clone())
             // Top hover bar: channel title + size cycle + pin + expand + close
             .child(
@@ -799,20 +800,27 @@ impl Render for PipView {
                             .gap_1p5()
                             .window_control_area(WindowControlArea::Drag)
                             .when(is_live, |d| {
-                                d.child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(0xef4444)))
+                                d.child(
+                                    div()
+                                        .size(px(6.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(p.status_live),
+                                )
                             })
                             .when_some(ch_num, |d, num| {
                                 d.child(
                                     div()
-                                        .text_xs()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.5))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(hsla(0., 0., 1., 0.85))
+                                        .text_color(p.accent)
                                         .child(format!("#{num}")),
                                 )
                             })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(white())
                                     .truncate()
@@ -843,10 +851,10 @@ impl Render for PipView {
                                     .items_center()
                                     .justify_center()
                                     .size(px(28.))
-                                    .rounded_md()
+                                    .rounded(px(6.))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0xdc2626)))
-                                    .child(icon("x").size_4().text_color(white()))
+                                    .hover(move |s| s.bg(p.status_rec))
+                                    .child(icon("x").size(px(14.)).text_color(white()))
                                     .on_click(|_, window, cx| {
                                         cx.stop_propagation();
                                         close(window, cx);
@@ -939,9 +947,10 @@ impl Render for PipView {
                             ))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(hsla(0., 0., 1., 0.85))
-                                    .w(px(32.))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .text_color(p.text2)
+                                    .w(px(34.))
                                     .child(format!("{volume:.0}%")),
                             ),
                     ),
