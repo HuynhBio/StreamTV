@@ -29,7 +29,7 @@ Priority: optional
 Architecture: ${ARCH}
 Depends: libmpv2 | libmpv1, libvulkan1, libxkbcommon0
 Recommends: ffmpeg
-Maintainer: StreamTV Contributors
+Maintainer: Nguyễn Nhật Huỳnh
 Description: Standalone GPU-accelerated IPTV desktop player
  Fast native IPTV player built with Rust, GPUI, and libmpv supporting
  M3U/M3U8/TXT playlists, failover mirrors, XMLTV EPG, Catch-up, Xtream Codes,

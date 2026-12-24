@@ -13,7 +13,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/Nền_tảng-Windows_%7C_Linux_(Wayland_%2F_X11)-2563EB?style=flat-square" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-F97316?style=flat-square" />
   <img alt="Language" src="https://img.shields.io/badge/Ngôn_ngữ-Tiếng_Việt_%7C_English-10B981?style=flat-square" />
-  <img alt="License" src="https://img.shields.io/badge/Giấy_phép-MIT-6366F1?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/badge/Giấy_phép-GPL--3.0-6366F1?style=flat-square" />
 </p>
 
 ---
@@ -235,5 +235,9 @@ src/
 
 ## Giấy phép
 
-Phát hành theo giấy phép **MIT**.
+Bản quyền © 2026 **Nguyễn Nhật Huỳnh**.
+
+StreamTV được phát hành theo giấy phép **GNU General Public License v3.0 (GPL-3.0-or-later)** — xem toàn văn tại [`LICENSE`](LICENSE).
+
+Thông tin bản quyền các thành phần mã nguồn mở và thư viện bên thứ ba (`gpui-pre`, `libmpv`, mã nền MIT ban đầu…) được ghi nhận đầy đủ tại [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 

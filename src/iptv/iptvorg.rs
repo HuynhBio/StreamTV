@@ -476,14 +476,18 @@ pub fn saved_channel_ids() -> HashSet<String> {
         .collect()
 }
 
+fn playlist_lock() -> &'static Mutex<()> {
+    static PLAYLIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    PLAYLIST_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Appends `ch` (all of its streams + metadata/headers) to StreamTV's managed `IPTV-Org` playlist
 /// and refreshes SQLite. Returns `Ok(true)` if newly added, `Ok(false)` if already present.
 pub fn add_channel_to_library(ch: &IptvOrgChannel, mode: SourceMode) -> Result<bool> {
     if ch.streams.is_empty() {
         bail!("channel has no playable streams");
     }
-    static PLAYLIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = PLAYLIST_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let _guard = playlist_lock().lock();
 
     let path = saved_playlist_path();
     let existing = std::fs::read_to_string(&path).unwrap_or_else(|_| "#EXTM3U\n".to_string());
@@ -573,6 +577,98 @@ pub fn add_channel_to_library(ch: &IptvOrgChannel, mode: SourceMode) -> Result<b
     Ok(true)
 }
 
+/// Removes `ch` (by `tvg-id` or stream URLs) from StreamTV's managed `IPTV-Org` playlist
+/// and refreshes SQLite. If the playlist becomes empty, removes the file and its SQLite source.
+/// Returns `Ok(true)` if removed, `Ok(false)` if it was not present.
+pub fn remove_channel_from_library(ch: &IptvOrgChannel, mode: SourceMode) -> Result<bool> {
+    let _guard = playlist_lock().lock();
+    let path = saved_playlist_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+
+    let parsed = crate::iptv::m3u::parse(
+        &raw,
+        crate::iptv::m3u::ParseConfig {
+            is_remote: false,
+            allow_multicast: false,
+        },
+    );
+    let target_urls: HashSet<&str> = ch.streams.iter().map(|s| s.url.trim()).collect();
+    let original_len = parsed.entries.len();
+    let remaining: Vec<_> = parsed
+        .entries
+        .into_iter()
+        .filter(|e| {
+            e.tvg_id.as_deref() != Some(ch.id.as_str())
+                && !target_urls.contains(e.url.trim())
+        })
+        .collect();
+    if remaining.len() == original_len {
+        return Ok(false);
+    }
+
+    let path_str = path.to_string_lossy().into_owned();
+    let existing_source = crate::iptv::store::list_sources()
+        .into_iter()
+        .find(|s| s.location == path_str || s.stored_path.as_deref() == Some(path_str.as_str()));
+
+    if remaining.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        if let Some(src) = existing_source {
+            let _ = crate::iptv::store::delete_source(src.id);
+        }
+        return Ok(true);
+    }
+
+    let mut content = String::from("#EXTM3U\n");
+    for entry in remaining {
+        let clean_url = sanitize_m3u_line(entry.url.trim());
+        if clean_url.is_empty() {
+            continue;
+        }
+        let mut extinf = String::from("#EXTINF:-1");
+        if let Some(tvg_id) = &entry.tvg_id {
+            extinf.push_str(&format!(" tvg-id=\"{}\"", sanitize_m3u_attr(tvg_id)));
+        }
+        if let Some(logo) = &entry.logo {
+            extinf.push_str(&format!(" tvg-logo=\"{}\"", sanitize_m3u_attr(logo)));
+        }
+        extinf.push_str(&format!(
+            " group-title=\"{}\",{}",
+            sanitize_m3u_attr(&entry.group),
+            sanitize_m3u_line(&entry.name)
+        ));
+        content.push_str(&extinf);
+        content.push('\n');
+        if let Some(ua) = entry
+            .options
+            .headers
+            .user_agent
+            .as_deref()
+            .and_then(m3u::sanitize_header_value)
+        {
+            content.push_str(&format!("#EXTVLCOPT:http-user-agent={ua}\n"));
+        }
+        if let Some(rf) = entry
+            .options
+            .headers
+            .referrer
+            .as_deref()
+            .and_then(m3u::sanitize_header_value)
+        {
+            content.push_str(&format!("#EXTVLCOPT:http-referrer={rf}\n"));
+        }
+        content.push_str(&clean_url);
+        content.push('\n');
+    }
+
+    store::atomic_write_file(&path, content.as_bytes())?;
+    let effective_mode = existing_source.map(|s| s.mode).unwrap_or(mode);
+    loader::import_local_file(&path, Some(CUSTOM_PLAYLIST_NAME), effective_mode)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,11 +723,23 @@ mod tests {
         assert_eq!(vn_found.len(), 1);
         assert_eq!(vn_found[0].id, "VTV1.vn");
 
-        // Adding channel to managed playlist deduplicates on second call
+        // Adding channel to managed playlist deduplicates on second call,
+        // and removing removes only that channel (cleaning up when empty).
+        let cnn = cat.channels.iter().find(|c| c.id == "CNN.us").unwrap();
         let _ = std::fs::remove_file(saved_playlist_path());
         assert!(add_channel_to_library(&cat.channels[0], SourceMode::Merge).unwrap());
         assert!(!add_channel_to_library(&cat.channels[0], SourceMode::Merge).unwrap());
+        assert!(add_channel_to_library(cnn, SourceMode::Merge).unwrap());
         assert!(saved_channel_ids().contains("VTV1.vn"));
+        assert!(saved_channel_ids().contains("CNN.us"));
+
+        assert!(remove_channel_from_library(&cat.channels[0], SourceMode::Merge).unwrap());
+        assert!(!remove_channel_from_library(&cat.channels[0], SourceMode::Merge).unwrap());
+        assert!(!saved_channel_ids().contains("VTV1.vn"));
+        assert!(saved_channel_ids().contains("CNN.us"));
+
+        assert!(remove_channel_from_library(cnn, SourceMode::Merge).unwrap());
+        assert!(saved_channel_ids().is_empty());
         let _ = std::fs::remove_file(saved_playlist_path());
     }
 }

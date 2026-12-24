@@ -211,22 +211,47 @@ impl SourcesPage {
         .detach();
     }
 
-    fn add_iptvorg_channel(&mut self, ch: IptvOrgChannel, cx: &mut Context<Self>) {
+    fn toggle_iptvorg_channel(
+        &mut self,
+        ch: IptvOrgChannel,
+        currently_saved: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mode = self.add_mode;
         let name = ch.name.clone();
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || iptvorg::add_channel_to_library(&ch, mode)).await;
+            let res = blocking(move || {
+                if currently_saved {
+                    iptvorg::remove_channel_from_library(&ch, mode)
+                } else {
+                    iptvorg::add_channel_to_library(&ch, mode)
+                }
+            })
+            .await;
             let _ = this.update(cx, |page, cx| match res {
                 Ok(true) => {
-                    toast(cx, tf!("Added {0} to IPTV-Org playlist", name));
+                    let msg = if currently_saved {
+                        tf!("Removed {0} from IPTV-Org playlist", name)
+                    } else {
+                        tf!("Added {0} to IPTV-Org playlist", name)
+                    };
+                    toast(cx, msg);
                     page.reload(cx);
                     crate::ui::app::notify_catalog_changed(cx);
                 }
                 Ok(false) => {
-                    toast(cx, tf!("{0} is already in your IPTV-Org playlist", name));
+                    if !currently_saved {
+                        toast(cx, tf!("{0} is already in your IPTV-Org playlist", name));
+                    }
+                    page.reload(cx);
                 }
                 Err(e) => {
-                    toast(cx, tf!("Failed to add channel: {0}", e));
+                    let msg = if currently_saved {
+                        tf!("Failed to remove channel: {0}", e)
+                    } else {
+                        tf!("Failed to add channel: {0}", e)
+                    };
+                    toast(cx, msg);
                 }
             });
         })
@@ -1353,7 +1378,8 @@ impl SourcesPage {
                                                         )))
                                                         .px_2p5()
                                                         .py_1()
-                                                        .rounded_md()
+                                                        .rounded(px(6.))
+                                                        .border_1()
                                                         .cursor_pointer()
                                                         .flex()
                                                         .items_center()
@@ -1361,10 +1387,28 @@ impl SourcesPage {
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .when(is_saved, |d| {
-                                                            d.bg(rgb(0x166534)).text_color(white())
+                                                            d.bg(p.status_live.opacity(0.16))
+                                                                .border_color(
+                                                                    p.status_live.opacity(0.45),
+                                                                )
+                                                                .text_color(p.status_live)
+                                                                .hover(move |s| {
+                                                                    s.bg(p.status_rec
+                                                                        .opacity(0.18))
+                                                                        .border_color(
+                                                                            p.status_rec
+                                                                                .opacity(0.50),
+                                                                        )
+                                                                        .text_color(p.status_rec)
+                                                                })
                                                         })
                                                         .when(!is_saved, |d| {
-                                                            d.bg(p.accent).text_color(white())
+                                                            d.bg(p.accent.opacity(0.15))
+                                                                .border_color(p.border_active)
+                                                                .text_color(p.accent)
+                                                                .hover(move |s| {
+                                                                    s.bg(p.accent.opacity(0.24))
+                                                                })
                                                         })
                                                         .child(
                                                             icon(if is_saved {
@@ -1373,7 +1417,11 @@ impl SourcesPage {
                                                                 "plus"
                                                             })
                                                             .size_3()
-                                                            .text_color(white()),
+                                                            .text_color(if is_saved {
+                                                                p.status_live
+                                                            } else {
+                                                                p.accent
+                                                            }),
                                                         )
                                                         .child(
                                                             t(if is_saved { "Added" } else { "Add" })
@@ -1383,7 +1431,9 @@ impl SourcesPage {
                                                             if let Some(pg) = weak.upgrade() {
                                                                 let c = ch_add.clone();
                                                                 pg.update(cx, |this, cx| {
-                                                                    this.add_iptvorg_channel(c, cx);
+                                                                    this.toggle_iptvorg_channel(
+                                                                        c, is_saved, cx,
+                                                                    );
                                                                 });
                                                             }
                                                         }),

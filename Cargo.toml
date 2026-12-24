@@ -2,8 +2,9 @@
 name = "streamtv"
 version = "0.1.0"
 edition = "2024"
+authors = ["Nguyễn Nhật Huỳnh"]
 description = "A lightweight standalone IPTV desktop player in Rust + GPUI + libmpv for Windows and Linux"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 gpui-kit = "0.10"

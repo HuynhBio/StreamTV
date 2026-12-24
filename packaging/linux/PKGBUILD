@@ -1,11 +1,11 @@
-# Maintainer: StreamTV Contributors
+# Maintainer: Nguyễn Nhật Huỳnh
 pkgname=streamtv
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Lightweight GPU-accelerated IPTV desktop player built with Rust, GPUI, and libmpv"
 arch=('x86_64')
-url="https://github.com/streamtv/streamtv"
-license=('MIT')
+url="https://github.com/HuynhBio/StreamTV"
+license=('GPL-3.0-or-later')
 depends=('mpv' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libxcb')
 optdepends=(
   'ffmpeg: scheduled background recording and remuxing'
@@ -26,5 +26,7 @@ package() {
   install -Dm755 "target/release/streamtv" "${pkgdir}/usr/bin/streamtv"
   install -Dm644 "packaging/linux/streamtv.desktop" "${pkgdir}/usr/share/applications/streamtv.desktop"
   install -Dm644 "assets/logo.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/streamtv.svg"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "THIRD_PARTY_NOTICES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
 }
 

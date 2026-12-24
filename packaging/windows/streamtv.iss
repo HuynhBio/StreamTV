@@ -4,7 +4,7 @@
 
 #define MyAppName "StreamTV"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "StreamTV"
+#define MyAppPublisher "Nguyễn Nhật Huỳnh"
 #define MyAppExeName "streamtv.exe"
 
 [Setup]
@@ -23,6 +23,7 @@ WizardStyle=modern
 OutputDir=..\..\dist
 OutputBaseFilename=StreamTV-{#MyAppVersion}-win64-setup
 SetupIconFile=..\..\assets\streamtv.ico
+LicenseFile=..\..\LICENSE
 UninstallDisplayIcon={app}\{#MyAppExeName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -37,6 +38,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\third_party\mpv\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\third_party\vulkan\vulkan-1.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

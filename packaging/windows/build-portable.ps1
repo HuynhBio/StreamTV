@@ -35,6 +35,8 @@ Copy-Item $Mpv $StageDir
 if (Test-Path $Vulkan) {
     Copy-Item $Vulkan $StageDir
 }
+Copy-Item (Join-Path $Root "LICENSE") $StageDir
+Copy-Item (Join-Path $Root "THIRD_PARTY_NOTICES.md") $StageDir
 
 # Portable marker file: keeps settings.json, streamtv.db, and recordings inside this folder.
 Set-Content -Path (Join-Path $StageDir "streamtv.portable") -Value "Portable mode enabled for StreamTV." -Encoding UTF8

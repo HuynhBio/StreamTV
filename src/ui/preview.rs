@@ -211,26 +211,46 @@ impl PreviewView {
         cx.notify();
     }
 
-    fn add_to_library(&mut self, cx: &mut Context<Self>) {
+    fn toggle_library(&mut self, cx: &mut Context<Self>) {
         let ch = self.channel.clone();
         let mode = self.add_mode;
         let name = ch.name.clone();
+        let currently_saved = self.saved;
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || iptvorg::add_channel_to_library(&ch, mode)).await;
+            let res = blocking(move || {
+                if currently_saved {
+                    iptvorg::remove_channel_from_library(&ch, mode)
+                } else {
+                    iptvorg::add_channel_to_library(&ch, mode)
+                }
+            })
+            .await;
             let _ = this.update(cx, |pv, cx| match res {
                 Ok(true) => {
-                    pv.saved = true;
-                    toast(cx, tf!("Added {0} to IPTV-Org playlist", name));
+                    pv.saved = !currently_saved;
+                    let msg = if currently_saved {
+                        tf!("Removed {0} from IPTV-Org playlist", name)
+                    } else {
+                        tf!("Added {0} to IPTV-Org playlist", name)
+                    };
+                    toast(cx, msg);
                     crate::ui::app::notify_catalog_changed(cx);
                     cx.notify();
                 }
                 Ok(false) => {
-                    pv.saved = true;
-                    toast(cx, tf!("{0} is already in your IPTV-Org playlist", name));
+                    pv.saved = !currently_saved;
+                    if !currently_saved {
+                        toast(cx, tf!("{0} is already in your IPTV-Org playlist", name));
+                    }
                     cx.notify();
                 }
                 Err(e) => {
-                    toast(cx, tf!("Failed to add channel: {0}", e));
+                    let msg = if currently_saved {
+                        tf!("Failed to remove channel: {0}", e)
+                    } else {
+                        tf!("Failed to add channel: {0}", e)
+                    };
+                    toast(cx, msg);
                 }
             });
         })
@@ -440,6 +460,11 @@ impl Render for PreviewView {
                                 d.bg(p.status_live.opacity(0.16))
                                     .border_color(p.status_live.opacity(0.45))
                                     .text_color(p.status_live)
+                                    .hover(move |s| {
+                                        s.bg(p.status_rec.opacity(0.18))
+                                            .border_color(p.status_rec.opacity(0.50))
+                                            .text_color(p.status_rec)
+                                    })
                             })
                             .when(!saved, |d| {
                                 d.bg(p.accent.opacity(0.14))
@@ -452,7 +477,7 @@ impl Render for PreviewView {
                             ))
                             .child(t(if saved { "Added" } else { "Add" }).to_string())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_to_library(cx);
+                                this.toggle_library(cx);
                             })),
                     )
                     .child(
