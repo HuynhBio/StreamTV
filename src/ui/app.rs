@@ -812,7 +812,7 @@ const PALETTE_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("cmd-sidebar", "panel-left", "Toggle channel sidebar", "Ctrl+B"),
     ("cmd-stats", "activity", "Toggle stream statistics", "Shift+I"),
     ("cmd-compact", "monitor", "Compact / frameless mode", "T"),
-    ("cmd-pip", "picture-in-picture", "Picture-in-picture", "Ctrl+P"),
+    ("cmd-pip", "picture-in-picture", "Picture-in-picture", "I"),
 ];
 
 pub struct AppView {
