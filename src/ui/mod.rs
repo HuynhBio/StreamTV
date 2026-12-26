@@ -5,6 +5,7 @@ pub mod image_cache;
 pub mod motion;
 pub mod pages;
 pub mod pip;
+pub mod preset;
 pub mod preview;
 pub mod slot;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -13,6 +14,7 @@ pub mod widgets;
 
 use gpui_kit::*;
 pub use gpui_kit::prelude::*;
+pub use preset::{GlassTint, PresetLayout, TilingPalette, UiPreset};
 use std::sync::Arc;
 
 pub const UI_FONT: &str = "Inter";
@@ -24,37 +26,41 @@ pub const MONO_FONT: &str = "JetBrains Mono";
 #[allow(dead_code)]
 pub struct Pal {
     pub dark: bool,
-    /// `bg_base` (`#090B0E`): Deepest background (inputs, scrollbar tracks, progress tracks)
+    pub preset: UiPreset,
+    pub glass_tint: GlassTint,
+    pub tiling_palette: TilingPalette,
+    pub layout: PresetLayout,
+    /// `bg_base`: Deepest background (inputs, scrollbar tracks, progress tracks)
     pub bg: Hsla,
-    /// `bg_surface` (`#11141A`): Primary chrome (Titlebar, Left Sidebar, Right EPG Drawer)
+    /// `bg_surface`: Primary chrome (Titlebar, Left Sidebar, Right EPG Drawer)
     pub surface: Hsla,
-    /// `bg_elevated` (`#171B24`): Active cards, elevated buttons, modal containers
+    /// `bg_elevated`: Active cards, elevated buttons, modal containers
     pub surface2: Hsla,
-    /// `bg_hover` (`#1F2532`): Hover state for channel items, buttons, dropdown rows
+    /// `bg_hover`: Hover state for channel items, buttons, dropdown rows
     pub hover: Hsla,
-    /// `bg_hud` (`rgba(17, 20, 26, 0.82)`): Floating video HUD, top status pills, Stats overlay
+    /// `bg_hud`: Floating video HUD, top status pills, Stats overlay
     pub hud: Hsla,
-    /// `border_subtle` (`#222834`): Panel dividers, default card borders (`1px`)
+    /// `border_subtle`: Panel dividers, default card borders (`1px`)
     pub border: Hsla,
-    /// `border_strong` (`#323B4E`): Hover borders, modal frames, floating HUD borders
+    /// `border_strong`: Hover borders, modal frames, floating HUD borders
     pub border_strong: Hsla,
-    /// `border_active` (`rgba(56, 189, 248, 0.45)`): Active channel card, focused input ring
+    /// `border_active`: Active channel card, focused input ring
     pub border_active: Hsla,
-    /// `text_primary` (`#F8FAFC`): Active channel names, modal headings, primary labels
+    /// `text_primary`: Active channel names, modal headings, primary labels
     pub text: Hsla,
-    /// `text_secondary` (`#94A3B8`): Program titles, descriptions, secondary button labels
+    /// `text_secondary`: Program titles, descriptions, secondary button labels
     pub text2: Hsla,
-    /// `text_muted` (`#64748B`): Timestamps, technical metadata, input placeholders
+    /// `text_muted`: Timestamps, technical metadata, input placeholders
     pub text3: Hsla,
-    /// `accent_primary` (`#38BDF8` Cyan): Active states, `FHD` badges, progress bars, focus highlights
+    /// `accent_primary`: Active states, `FHD` badges, progress bars, focus highlights
     pub accent: Hsla,
-    /// `accent_secondary` (`#6366F1` Indigo): Paired with Cyan for brand/progress gradients
+    /// `accent_secondary`: Paired with primary for brand/progress gradients
     pub accent_secondary: Hsla,
-    /// `accent_4k` (`#F59E0B` Amber): `4K UHD` quality badges, favorite stars
+    /// `accent_4k`: `4K UHD` quality badges, favorite stars
     pub accent_4k: Hsla,
-    /// `status_live` (`#10B981` Emerald): `LIVE` dot, `ONLINE` indicator, healthy buffer bar
+    /// `status_live`: `LIVE` dot, `ONLINE` indicator, healthy buffer bar
     pub status_live: Hsla,
-    /// `status_rec` (`#EF4444` Red): `REC` badge/dot, muted icon, window close hover
+    /// `status_rec`: `REC` badge/dot, muted icon, window close hover
     pub status_rec: Hsla,
     pub link: Hsla,
     pub chip: Hsla,
@@ -67,55 +73,53 @@ impl Global for Pal {}
 impl Pal {
     pub fn pressed(&self) -> Hsla {
         if self.dark {
-            rgb(0x283041).into()
+            match self.preset {
+                UiPreset::Glass => hsla(0., 0., 1., 0.16),
+                UiPreset::Matte => rgb(0x2a2e39).into(),
+                UiPreset::Tiling => match self.tiling_palette {
+                    TilingPalette::Catppuccin => rgb(0x45475a).into(),
+                    TilingPalette::TokyoNight => rgb(0x3b4261).into(),
+                },
+                UiPreset::Obsidian => rgb(0x283041).into(),
+            }
         } else {
             rgb(0xd4dae3).into()
         }
     }
 
-    pub fn new(dark: bool, accent: u32) -> Self {
-        // Align the default brand blue (`0x3EA6FF`) with the Obsidian Dark Native Cyan (`#38BDF8`)
-        // while preserving any custom user-selected accent swatch.
-        let resolved_accent = if accent == app_icon::BRAND {
-            0x38BDF8
-        } else {
-            accent
-        };
-        let accent_hsla: Hsla = rgb(resolved_accent).into();
-        if dark {
-            let surface: Hsla = rgb(0x11141a).into();
-            Self {
-                dark,
-                bg: rgb(0x090b0e).into(),
-                surface,
-                surface2: rgb(0x171b24).into(),
-                hover: rgb(0x1f2532).into(),
-                hud: surface.opacity(0.82),
-                border: rgb(0x222834).into(),
-                border_strong: rgb(0x323b4e).into(),
-                border_active: accent_hsla.opacity(0.45),
-                text: rgb(0xf8fafc).into(),
-                text2: rgb(0x94a3b8).into(),
-                text3: rgb(0x64748b).into(),
-                accent: accent_hsla,
-                accent_secondary: rgb(0x6366f1).into(),
-                accent_4k: rgb(0xf59e0b).into(),
-                status_live: rgb(0x10b981).into(),
-                status_rec: rgb(0xef4444).into(),
-                link: accent_hsla,
-                chip: rgb(0x171b24).into(),
-                chip_active_bg: accent_hsla.opacity(0.15),
-                chip_active_fg: accent_hsla,
-            }
-        } else {
+    pub fn new(
+        dark: bool,
+        accent: u32,
+        preset: UiPreset,
+        glass_tint: GlassTint,
+        tiling_palette: TilingPalette,
+    ) -> Self {
+        let layout = PresetLayout::for_preset(preset);
+        let is_default_accent = accent == app_icon::BRAND;
+
+        if !dark {
+            let resolved_accent = if is_default_accent {
+                match preset {
+                    UiPreset::Matte => 0x5E6AD2,
+                    UiPreset::Tiling => 0x7AA2F7,
+                    _ => 0x0284C7,
+                }
+            } else {
+                accent
+            };
+            let accent_hsla: Hsla = rgb(resolved_accent).into();
             let surface: Hsla = rgb(0xf4f6f9).into();
-            Self {
+            return Self {
                 dark,
+                preset,
+                glass_tint,
+                tiling_palette,
+                layout,
                 bg: rgb(0xffffff).into(),
                 surface,
                 surface2: rgb(0xffffff).into(),
                 hover: rgb(0xe7ecf3).into(),
-                hud: Hsla::from(rgb(0x11141a)).opacity(0.82),
+                hud: Hsla::from(rgb(0x11141a)).opacity(0.84),
                 border: rgb(0xdce2ec).into(),
                 border_strong: rgb(0xb8c4d6).into(),
                 border_active: accent_hsla.opacity(0.55),
@@ -130,8 +134,179 @@ impl Pal {
                 link: rgb(0x0284c7).into(),
                 chip: rgb(0xeef2f6).into(),
                 chip_active_bg: accent_hsla.opacity(0.14),
-                chip_active_fg: rgb(0x0284c7).into(),
+                chip_active_fg: accent_hsla,
+            };
+        }
+
+        match preset {
+            UiPreset::Obsidian => {
+                let resolved_accent = if is_default_accent { 0x38BDF8 } else { accent };
+                let accent_hsla: Hsla = rgb(resolved_accent).into();
+                let surface: Hsla = rgb(0x11141a).into();
+                Self {
+                    dark,
+                    preset,
+                    glass_tint,
+                    tiling_palette,
+                    layout,
+                    bg: rgb(0x090b0e).into(),
+                    surface,
+                    surface2: rgb(0x171b24).into(),
+                    hover: rgb(0x1f2532).into(),
+                    hud: surface.opacity(0.82),
+                    border: rgb(0x222834).into(),
+                    border_strong: rgb(0x323b4e).into(),
+                    border_active: accent_hsla.opacity(0.45),
+                    text: rgb(0xf8fafc).into(),
+                    text2: rgb(0x94a3b8).into(),
+                    text3: rgb(0x64748b).into(),
+                    accent: accent_hsla,
+                    accent_secondary: rgb(0x6366f1).into(),
+                    accent_4k: rgb(0xf59e0b).into(),
+                    status_live: rgb(0x10b981).into(),
+                    status_rec: rgb(0xef4444).into(),
+                    link: accent_hsla,
+                    chip: rgb(0x171b24).into(),
+                    chip_active_bg: accent_hsla.opacity(0.15),
+                    chip_active_fg: accent_hsla,
+                }
             }
+            UiPreset::Glass => {
+                let resolved_accent = if is_default_accent { 0x38BDF8 } else { accent };
+                let accent_hsla: Hsla = rgb(resolved_accent).into();
+                let (bg_hex, surf_hex, surf_alpha, hud_alpha) = match glass_tint {
+                    GlassTint::Obsidian => (0x080a0f_u32, 0x0c0e12_u32, 0.78_f32, 0.88_f32),
+                    GlassTint::Midnight => (0x090e1c_u32, 0x0f172a_u32, 0.72_f32, 0.84_f32),
+                    GlassTint::Adaptive => (0x0b0f18_u32, 0x12161e_u32, 0.68_f32, 0.82_f32),
+                };
+                let surface = Hsla::from(rgb(surf_hex)).opacity(surf_alpha);
+                let hud = Hsla::from(rgb(surf_hex)).opacity(hud_alpha);
+                Self {
+                    dark,
+                    preset,
+                    glass_tint,
+                    tiling_palette,
+                    layout,
+                    bg: rgb(bg_hex).into(),
+                    surface,
+                    surface2: hsla(0., 0., 1., 0.08),
+                    hover: hsla(0., 0., 1., 0.12),
+                    hud,
+                    border: hsla(0., 0., 1., 0.09),
+                    border_strong: hsla(0., 0., 1., 0.16),
+                    border_active: accent_hsla.opacity(0.50),
+                    text: rgb(0xf8fafc).into(),
+                    text2: rgb(0xcbd5e1).into(),
+                    text3: rgb(0x94a3b8).into(),
+                    accent: accent_hsla,
+                    accent_secondary: rgb(0x818cf8).into(),
+                    accent_4k: rgb(0xfbbf24).into(),
+                    status_live: rgb(0x34d399).into(),
+                    status_rec: rgb(0xfb7185).into(),
+                    link: accent_hsla,
+                    chip: hsla(0., 0., 1., 0.07),
+                    chip_active_bg: accent_hsla.opacity(0.18),
+                    chip_active_fg: accent_hsla,
+                }
+            }
+            UiPreset::Matte => {
+                let resolved_accent = if is_default_accent { 0x5E6AD2 } else { accent };
+                let accent_hsla: Hsla = rgb(resolved_accent).into();
+                let surface: Hsla = rgb(0x181a20).into();
+                Self {
+                    dark,
+                    preset,
+                    glass_tint,
+                    tiling_palette,
+                    layout,
+                    bg: rgb(0x111216).into(),
+                    surface,
+                    surface2: rgb(0x1f222a).into(),
+                    hover: rgb(0x252933).into(),
+                    hud: surface.opacity(0.94),
+                    border: hsla(0., 0., 1., 0.06),
+                    border_strong: hsla(0., 0., 1., 0.12),
+                    border_active: accent_hsla.opacity(0.52),
+                    text: rgb(0xf1f5f9).into(),
+                    text2: rgb(0x94a3b8).into(),
+                    text3: rgb(0x64748b).into(),
+                    accent: accent_hsla,
+                    accent_secondary: rgb(0x6e7ae2).into(),
+                    accent_4k: rgb(0xf59e0b).into(),
+                    status_live: rgb(0x10b981).into(),
+                    status_rec: rgb(0xef4444).into(),
+                    link: accent_hsla,
+                    chip: rgb(0x1f222a).into(),
+                    chip_active_bg: accent_hsla.opacity(0.16),
+                    chip_active_fg: accent_hsla,
+                }
+            }
+            UiPreset::Tiling => match tiling_palette {
+                TilingPalette::Catppuccin => {
+                    let resolved_accent = if is_default_accent { 0xCBA6F7 } else { accent };
+                    let accent_hsla: Hsla = rgb(resolved_accent).into();
+                    let surface: Hsla = rgb(0x181825).into();
+                    Self {
+                        dark,
+                        preset,
+                        glass_tint,
+                        tiling_palette,
+                        layout,
+                        bg: rgb(0x11111b).into(),
+                        surface,
+                        surface2: rgb(0x1e1e2e).into(),
+                        hover: rgb(0x313244).into(),
+                        hud: surface.opacity(0.90),
+                        border: rgb(0x313244).into(),
+                        border_strong: rgb(0x45475a).into(),
+                        border_active: accent_hsla.opacity(0.85),
+                        text: rgb(0xcdd6f4).into(),
+                        text2: rgb(0xa6adc8).into(),
+                        text3: rgb(0x7f849c).into(),
+                        accent: accent_hsla,
+                        accent_secondary: rgb(0x89b4fa).into(),
+                        accent_4k: rgb(0xf9e2af).into(),
+                        status_live: rgb(0xa6e3a1).into(),
+                        status_rec: rgb(0xf38ba8).into(),
+                        link: accent_hsla,
+                        chip: rgb(0x1e1e2e).into(),
+                        chip_active_bg: accent_hsla.opacity(0.18),
+                        chip_active_fg: accent_hsla,
+                    }
+                }
+                TilingPalette::TokyoNight => {
+                    let resolved_accent = if is_default_accent { 0x7AA2F7 } else { accent };
+                    let accent_hsla: Hsla = rgb(resolved_accent).into();
+                    let surface: Hsla = rgb(0x16161e).into();
+                    Self {
+                        dark,
+                        preset,
+                        glass_tint,
+                        tiling_palette,
+                        layout,
+                        bg: rgb(0x13141c).into(),
+                        surface,
+                        surface2: rgb(0x1a1b26).into(),
+                        hover: rgb(0x292e42).into(),
+                        hud: surface.opacity(0.90),
+                        border: rgb(0x292e42).into(),
+                        border_strong: rgb(0x3b4261).into(),
+                        border_active: accent_hsla.opacity(0.85),
+                        text: rgb(0xc0caf5).into(),
+                        text2: rgb(0x787c99).into(),
+                        text3: rgb(0x565f89).into(),
+                        accent: accent_hsla,
+                        accent_secondary: rgb(0xbb9af7).into(),
+                        accent_4k: rgb(0xe0af68).into(),
+                        status_live: rgb(0x9ece6a).into(),
+                        status_rec: rgb(0xf7768e).into(),
+                        link: accent_hsla,
+                        chip: rgb(0x1a1b26).into(),
+                        chip_active_bg: accent_hsla.opacity(0.18),
+                        chip_active_fg: accent_hsla,
+                    }
+                }
+            },
         }
     }
 }
@@ -159,7 +334,10 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
             .unwrap_or(true),
         _ => true,
     };
-    let p = Pal::new(dark, s.accent);
+    let preset = UiPreset::from_id(&s.ui_preset);
+    let glass_tint = GlassTint::from_id(&s.glass_tint);
+    let tiling_palette = TilingPalette::from_id(&s.tiling_palette);
+    let p = Pal::new(dark, s.accent, preset, glass_tint, tiling_palette);
     cx.set_global(p);
     let rem = rem_size_for_scale(s.ui_scale);
     gpui_kit::component::Theme::change(
@@ -376,7 +554,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<D
         .items_center()
         .justify_center()
         .size(px(28.))
-        .rounded(px(6.))
+        .rounded(p.layout.btn_radius)
         .cursor_pointer()
         .text_color(p.text2)
         .hover(move |s| s.bg(p.hover).text_color(p.text))

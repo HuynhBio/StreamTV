@@ -994,24 +994,26 @@ impl Render for PlayerView {
                 ((volume / 100.0) as f32).clamp(0.0, 1.0)
             };
 
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(px(12.))
-                    .right(px(12.))
-                    .bottom(px(12.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(10.))
-                    .bg(p.hud)
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    // Top Row: Current Program Title (left) + Monospace Time Range (right) + 4px Gradient Progress Bar
+            let is_glass = p.preset == UiPreset::Glass;
+            let is_matte = p.preset == UiPreset::Matte;
+            let is_tiling = p.preset == UiPreset::Tiling;
+
+            let hud_card = div()
+                .w_full()
+                .when(is_glass, |d| d.max_w(px(896.)).mx_auto())
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(p.layout.hud_radius)
+                .bg(p.hud)
+                .border_1()
+                .border_color(p.border_strong)
+                .shadow_lg()
+                .when(is_tiling, |d| d.font_family(MONO_FONT))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                    // Top Row: Current Program Title (left) + Monospace Time Range (right) + Gradient Progress Bar
                     .child(
                         div()
                             .flex()
@@ -1030,6 +1032,19 @@ impl Render for PlayerView {
                                             .gap(px(8.))
                                             .min_w_0()
                                             .flex_1()
+                                            .when(is_tiling, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(p.status_live.opacity(0.18))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.status_live)
+                                                        .child("[AUDIO]"),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
@@ -1060,10 +1075,10 @@ impl Render for PlayerView {
                                         )
                                     }),
                             )
-                            // 4px gradient progress bar (#6366F1 -> #38BDF8)
+                            // Progress bar (3px in Glass/Matte, 4px in Obsidian/Tiling)
                             .child(
                                 div()
-                                    .h(px(4.))
+                                    .h(px(if is_glass || is_matte { 3. } else { 4. }))
                                     .w_full()
                                     .rounded_full()
                                     .bg(p.bg)
@@ -1091,7 +1106,7 @@ impl Render for PlayerView {
                                     .items_center()
                                     .gap(px(6.))
                                     .min_w_0()
-                                    // Prominent Play/Pause (bg_elevated, border_subtle)
+                                    // Prominent Play/Pause (White circular in Glass, Indigo in Matte, Elevated in Obsidian/Tiling)
                                     .child(
                                         div()
                                             .id("osd-play")
@@ -1099,13 +1114,23 @@ impl Render for PlayerView {
                                             .flex_none()
                                             .items_center()
                                             .justify_center()
-                                            .size(px(32.))
-                                            .rounded(px(6.))
-                                            .bg(p.surface2)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .hover(move |s| {
-                                                s.bg(p.hover).border_color(p.border_strong)
+                                            .size(px(if is_glass { 34. } else { 32. }))
+                                            .rounded(p.layout.btn_radius)
+                                            .when(is_glass, |d| {
+                                                d.bg(white()).hover(|s| s.opacity(0.9))
+                                            })
+                                            .when(is_matte, |d| {
+                                                d.bg(p.accent).hover(move |s| {
+                                                    s.bg(p.accent_secondary)
+                                                })
+                                            })
+                                            .when(!is_glass && !is_matte, |d| {
+                                                d.bg(p.surface2)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .hover(move |s| {
+                                                        s.bg(p.hover).border_color(p.border_strong)
+                                                    })
                                             })
                                             .cursor_pointer()
                                             .child(
@@ -1115,7 +1140,13 @@ impl Render for PlayerView {
                                                     "pause-fill"
                                                 })
                                                 .size(px(15.))
-                                                .text_color(p.text),
+                                                .text_color(if is_glass {
+                                                    rgb(0x090b0e).into()
+                                                } else if is_matte {
+                                                    white()
+                                                } else {
+                                                    p.text
+                                                }),
                                             )
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
@@ -1543,7 +1574,17 @@ impl Render for PlayerView {
                                         },
                                     )),
                             ),
-                    ),
+                    );
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(12.))
+                    .right(px(12.))
+                    .bottom(px(12.))
+                    .flex()
+                    .justify_center()
+                    .child(hud_card),
             );
         }
 
@@ -1586,7 +1627,7 @@ fn osd_btn(
         .items_center()
         .justify_center()
         .size(px(28.))
-        .rounded(px(6.))
+        .rounded(p.layout.btn_radius)
         .cursor_pointer()
         .hover(move |s| s.bg(p.hover))
         .child(icon(icon_name).size(px(14.)).text_color(p.text))

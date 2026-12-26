@@ -29,6 +29,12 @@ pub fn ui_scale_step(cur: f32, steps: i32) -> f32 {
 pub struct Settings {
     // Appearance
     pub theme: String,
+    /// Active UI layout & theme preset: "obsidian" | "glass" | "matte" | "tiling"
+    pub ui_preset: String,
+    /// Concept 2 glass tint mode: "adaptive" | "obsidian" | "midnight"
+    pub glass_tint: String,
+    /// Concept 5 tiling palette: "catppuccin" | "tokyo"
+    pub tiling_palette: String,
     pub app_language: AppLanguage,
     pub accent: u32,
     pub ui_scale: f32,
@@ -97,6 +103,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            ui_preset: "obsidian".into(),
+            glass_tint: "adaptive".into(),
+            tiling_palette: "catppuccin".into(),
             app_language: AppLanguage::default(),
             accent: 0x3EA6FF,
             ui_scale: UI_SCALE_DEFAULT,

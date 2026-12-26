@@ -39,8 +39,29 @@ pub struct UiState {
     pub always_on_top: bool,
     pub sidebar_open: bool,
     pub epg_panel_open: bool,
+    /// Active focused pane in Concept 5 (Tiling Minimal): 0 = Video, 1 = Channels, 2 = EPG
+    pub tiling_focus: u8,
 }
 impl Global for UiState {}
+
+pub fn set_ui_preset(preset: UiPreset, window: &mut Window, cx: &mut App) {
+    store::update_settings(|s| s.ui_preset = preset.id().into());
+    apply_theme(Some(window), cx);
+    toast(cx, tf!("Preset: {0}", preset.label()));
+    cx.refresh_windows();
+}
+
+pub fn set_glass_tint(tint: GlassTint, window: &mut Window, cx: &mut App) {
+    store::update_settings(|s| s.glass_tint = tint.id().into());
+    apply_theme(Some(window), cx);
+    cx.refresh_windows();
+}
+
+pub fn set_tiling_palette(palette: TilingPalette, window: &mut Window, cx: &mut App) {
+    store::update_settings(|s| s.tiling_palette = palette.id().into());
+    apply_theme(Some(window), cx);
+    cx.refresh_windows();
+}
 
 pub fn toggle_epg_panel(cx: &mut App) {
     let next = {
@@ -331,6 +352,7 @@ impl Shell {
             always_on_top: false,
             sidebar_open: true,
             epg_panel_open: store::settings_snapshot().show_epg_panel,
+            tiling_focus: 0,
         });
         crate::idle_inhibit::set_main_window(cx, window);
         crate::ui::pip::set_main_display(window, cx);
@@ -813,6 +835,10 @@ const PALETTE_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("cmd-stats", "activity", "Toggle stream statistics", "Shift+I"),
     ("cmd-compact", "monitor", "Compact / frameless mode", "T"),
     ("cmd-pip", "picture-in-picture", "Picture-in-picture", "I"),
+    ("cmd-preset-obsidian", "monitor", "Obsidian Native", ""),
+    ("cmd-preset-glass", "monitor", "Flat Glass", ""),
+    ("cmd-preset-matte", "monitor", "Soft Matte", ""),
+    ("cmd-preset-tiling", "monitor", "Tiling Minimal", ""),
 ];
 
 pub struct AppView {
@@ -831,7 +857,7 @@ pub struct AppView {
     palette_selected: usize,
     playlist_label: String,
     has_enabled_playlist: bool,
-    last_show_stats: bool,
+    last_titlebar_sig: (bool, Option<String>, bool, bool),
     _palette_sub: Subscription,
     _player_sub: Subscription,
     _sched_task: Task<()>,
@@ -862,11 +888,27 @@ impl AppView {
             },
         );
         let pl = player(cx);
-        let init_show_stats = pl.read(cx).show_stats;
+        let init_tb_sig = {
+            let pr = pl.read(cx);
+            (
+                pr.show_stats,
+                pr.current.as_ref().map(|c| c.id.clone()),
+                pr.paused,
+                pr.is_recording(),
+            )
+        };
         let _player_sub = cx.observe(&pl, |this: &mut Self, pl, cx| {
-            let show_stats = pl.read(cx).show_stats;
-            if show_stats != this.last_show_stats {
-                this.last_show_stats = show_stats;
+            let sig = {
+                let pr = pl.read(cx);
+                (
+                    pr.show_stats,
+                    pr.current.as_ref().map(|c| c.id.clone()),
+                    pr.paused,
+                    pr.is_recording(),
+                )
+            };
+            if sig != this.last_titlebar_sig {
+                this.last_titlebar_sig = sig;
                 cx.notify();
             }
         });
@@ -914,7 +956,7 @@ impl AppView {
             palette_selected: 0,
             playlist_label: String::new(),
             has_enabled_playlist: false,
-            last_show_stats: init_show_stats,
+            last_titlebar_sig: init_tb_sig,
             _palette_sub,
             _player_sub,
             _sched_task,
@@ -1056,6 +1098,10 @@ impl AppView {
                 }
                 "cmd-compact" => self.toggle_compact_self(cx),
                 "cmd-pip" => pip::toggle(cx),
+                "cmd-preset-obsidian" => set_ui_preset(UiPreset::Obsidian, window, cx),
+                "cmd-preset-glass" => set_ui_preset(UiPreset::Glass, window, cx),
+                "cmd-preset-matte" => set_ui_preset(UiPreset::Matte, window, cx),
+                "cmd-preset-tiling" => set_ui_preset(UiPreset::Tiling, window, cx),
                 _ => {}
             },
         }
@@ -1457,6 +1503,27 @@ impl AppView {
         let m = &ev.keystroke.modifiers;
         let plain = !m.control && !m.alt && !m.platform;
 
+        // Concept 5 (Tiling Minimal): Vim j/k channel stepping and Tab pane focus cycling
+        if plain && !m.shift && pal(cx).preset == UiPreset::Tiling {
+            if ev.keystroke.key.eq_ignore_ascii_case("tab") {
+                let ui = cx.default_global::<UiState>();
+                ui.tiling_focus = (ui.tiling_focus + 1) % 3;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if ev.keystroke.key.eq_ignore_ascii_case("j") {
+                self.step_channel(1, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if ev.keystroke.key.eq_ignore_ascii_case("k") {
+                self.step_channel(-1, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         // 0-9 numeric channel zapping
         if plain
             && !m.shift
@@ -1702,158 +1769,277 @@ impl AppView {
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
         let ui = *cx.global::<UiState>();
-        let show_stats = player(cx).read(cx).show_stats;
+        let (show_stats, active_title, active_spec, is_recording, is_paused) = {
+            let pl = player(cx).read(cx);
+            let title = pl.current.as_ref().map(|c| c.title.clone());
+            let spec = if pl.video_size.1 > 0.0 {
+                if pl.fps > 1.0 {
+                    Some(format!("{:.0}p{:.0}", pl.video_size.1, pl.fps))
+                } else {
+                    Some(format!("{:.0}p", pl.video_size.1))
+                }
+            } else {
+                None
+            };
+            (pl.show_stats, title, spec, pl.is_recording(), pl.paused)
+        };
         let playlist_text = if self.playlist_label.is_empty() {
             t("Playlists").to_string()
         } else {
             self.playlist_label.clone()
         };
 
-        let bar = div()
-            .id("titlebar")
-            .h(px(40.))
-            .w_full()
+        let preset_switcher = div()
+            .id("preset-cycle-pill")
+            .h(if p.preset == UiPreset::Tiling {
+                px(22.)
+            } else {
+                px(28.)
+            })
             .px(px(8.))
-            .bg(p.surface)
-            .border_b_1()
+            .rounded(p.layout.btn_radius)
+            .bg(p.surface2)
+            .border_1()
             .border_color(p.border)
+            .hover(move |s| s.bg(p.hover).border_color(p.border_strong))
+            .cursor_pointer()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.))
-            // Left Cluster: Brand Mark + StreamTV GPUI + Sidebar Toggle + Playlist Selector
+            .gap(px(5.))
+            .child(div().size(px(6.)).rounded_full().bg(p.accent))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .flex_none()
-                    .child(
-                        div()
-                            .id("brand-home")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(4.))
-                            .cursor_pointer()
-                            .child(brand_mark(cx))
-                            .child(wordmark(cx))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.go(Route::Tv, window, cx);
-                            })),
-                    )
-                    .child(
-                        titlebar_toggle(
-                            "toggle-sidebar",
-                            "panel-left",
-                            ui.sidebar_open && self.route == Route::Tv,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let ui = cx.default_global::<UiState>();
-                            ui.sidebar_open = !ui.sidebar_open;
-                            if this.route != Route::Tv {
-                                this.route = Route::Tv;
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        div()
-                            .id("playlist-selector")
-                            .h(px(28.))
-                            .max_w(px(185.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .bg(p.surface2)
-                            .border_1()
-                            .border_color(if self.route == Route::Sources {
-                                p.border_active
-                            } else {
-                                p.border
-                            })
-                            .hover(move |s| s.bg(p.hover).border_color(p.border_strong))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(if self.has_enabled_playlist {
-                                        p.status_live
-                                    } else {
-                                        p.text3
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(playlist_text),
-                            )
-                            .child(icon("chevron-down").size(px(12.)).text_color(p.text3))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let next = if this.route == Route::Sources {
-                                    Route::Tv
-                                } else {
-                                    Route::Sources
-                                };
-                                this.go(next, window, cx);
-                            })),
-                    ),
+                    .font_family(MONO_FONT)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .child(p.preset.short_label()),
             )
-            // Center Cluster: Command Palette Trigger (max-w 420px, h 28px)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(140.))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("cmd-palette-trigger")
-                            .w_full()
-                            .max_w(px(420.))
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .bg(p.bg)
-                            .border_1()
-                            .border_color(if self.palette_open {
-                                p.border_active
-                            } else {
-                                p.border
-                            })
-                            .hover(move |s| s.border_color(p.border_strong))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .min_w_0()
-                                    .child(icon("search").size(px(13.)).text_color(p.text3))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(p.text3)
-                                            .truncate()
-                                            .child(t("Search channels or commands…").to_string()),
-                                    ),
+            .on_click(move |_, window, cx| {
+                set_ui_preset(p.preset.next(), window, cx);
+            });
+
+        let bar = match p.preset {
+            // Concept 5: 32px JetBrains Mono Tiling WM Status Strip
+            UiPreset::Tiling => div()
+                .id("titlebar")
+                .h(px(32.))
+                .w_full()
+                .px(px(10.))
+                .bg(p.surface)
+                .border_b_1()
+                .border_color(p.border)
+                .font_family(MONO_FONT)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_none()
+                        .child(
+                            div()
+                                .id("brand-home")
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.accent)
+                                .child("[STREAMTV::WM] ws:1")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.go(Route::Tv, window, cx);
+                                })),
+                        )
+                        .child(wm_route_chip("wm-tv", "[TV]", self.route == Route::Tv, cx).on_click(
+                            cx.listener(|this, _, window, cx| this.go(Route::Tv, window, cx)),
+                        ))
+                        .child(wm_route_chip("wm-mgr", "[MGR]", self.route == Route::Epg, cx).on_click(
+                            cx.listener(|this, _, window, cx| this.go(Route::Epg, window, cx)),
+                        ))
+                        .child(wm_route_chip("wm-src", "[SRC]", self.route == Route::Sources, cx).on_click(
+                            cx.listener(|this, _, window, cx| this.go(Route::Sources, window, cx)),
+                        ))
+                        .child(wm_route_chip("wm-cfg", "[CFG]", self.route == Route::Settings, cx).on_click(
+                            cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx)),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("cmd-palette-trigger")
+                        .flex_1()
+                        .max_w(px(320.))
+                        .h(px(22.))
+                        .px(px(8.))
+                        .rounded(px(4.))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .hover(move |s| s.border_color(p.accent))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .text_color(p.text3)
+                        .child(t("Search channels or commands…").to_string())
+                        .child("Ctrl+K")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_palette(window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_none()
+                        .child(preset_switcher)
+                        // Catppuccin / Tokyo Night quick switcher
+                        .child(
+                            div()
+                                .id("tiling-pal-toggle")
+                                .h(px(22.))
+                                .px(px(7.))
+                                .rounded(px(4.))
+                                .bg(p.surface2)
+                                .border_1()
+                                .border_color(p.border)
+                                .hover(move |s| s.border_color(p.accent))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.))
+                                .text_color(p.accent)
+                                .child(p.tiling_palette.label())
+                                .on_click(move |_, window, cx| {
+                                    let next = match p.tiling_palette {
+                                        TilingPalette::Catppuccin => TilingPalette::TokyoNight,
+                                        TilingPalette::TokyoNight => TilingPalette::Catppuccin,
+                                    };
+                                    set_tiling_palette(next, window, cx);
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("win-min")
+                                .px(px(5.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(p.text2)
+                                .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                .child("—")
+                                .on_click(|_, window, cx| {
+                                    pip::main_window_minimized(true, cx);
+                                    #[cfg(windows)]
+                                    if crate::tray::hide(window) {
+                                        crate::idle_inhibit::set_main_visible(cx, false);
+                                        return;
+                                    }
+                                    window.minimize_window();
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("win-max")
+                                .px(px(5.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(p.text2)
+                                .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                .child("□")
+                                .on_click(|_, window, _| window.zoom_window()),
+                        )
+                        .child(
+                            div()
+                                .id("win-close")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(p.status_rec)
+                                .hover(move |s| s.bg(p.status_rec).text_color(white()))
+                                .child("×")
+                                .on_click(|_, window, _| window.remove_window()),
+                        ),
+                ),
+
+            // Concept 4: 40px Soft Matte / Linear Breadcrumb Header
+            UiPreset::Matte => div()
+                .id("titlebar")
+                .h(px(40.))
+                .w_full()
+                .px(px(10.))
+                .bg(p.surface)
+                .border_b_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(
+                            titlebar_toggle(
+                                "toggle-sidebar",
+                                "panel-left",
+                                ui.sidebar_open && self.route == Route::Tv,
+                                cx,
                             )
-                            .child(
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let ui = cx.default_global::<UiState>();
+                                ui.sidebar_open = !ui.sidebar_open;
+                                if this.route != Route::Tv {
+                                    this.route = Route::Tv;
+                                }
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            div()
+                                .id("brand-home")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .child(brand_mark(cx))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text2)
+                                        .child("StreamTV"),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.go(Route::Tv, window, cx);
+                                })),
+                        )
+                        .when_some(active_title, |row, ch_title| {
+                            row.child(div().text_size(px(12.)).text_color(p.text3).child("/"))
+                                .child(
+                                    div()
+                                        .max_w(px(220.))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(ch_title),
+                                )
+                        })
+                        .when_some(active_spec, |row, spec| {
+                            row.child(
                                 div()
-                                    .flex_none()
-                                    .px(px(5.))
+                                    .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
                                     .bg(p.surface2)
@@ -1861,212 +2047,829 @@ impl AppView {
                                     .border_color(p.border)
                                     .font_family(MONO_FONT)
                                     .text_size(px(10.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text3)
-                                    .child("Ctrl+K"),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_palette(window, cx);
-                            })),
-                    ),
-            )
-            // Right Cluster: Add Playlist Cyan Pill + Utility Toggles + Divider + Window Controls
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .flex_none()
-                    .child(
-                        div()
-                            .id("btn-add-playlist")
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .bg(p.accent.opacity(0.12))
-                            .border_1()
-                            .border_color(p.accent.opacity(0.30))
-                            .hover(move |s| {
-                                s.bg(p.accent.opacity(0.20))
-                                    .border_color(p.accent.opacity(0.50))
-                            })
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(icon("plus").size(px(13.)).text_color(p.accent))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.accent)
-                                    .child(t("Add playlist").to_string()),
+                                    .child(spec),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.go(Route::Sources, window, cx);
-                            })),
-                    )
-                    .child(
-                        titlebar_toggle(
-                            "nav-epg",
-                            "sliders-horizontal",
-                            self.route == Route::Epg,
-                            cx,
+                        }),
+                )
+                .child(
+                    div()
+                        .id("cmd-palette-trigger")
+                        .flex_1()
+                        .max_w(px(300.))
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .hover(move |s| s.border_color(p.border_strong))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(icon("search").size(px(13.)).text_color(p.text3))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.text3)
+                                        .truncate()
+                                        .child(t("Search channels or commands…").to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(10.))
+                                .text_color(p.text3)
+                                .child("Ctrl+K"),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            let next = if this.route == Route::Epg {
-                                Route::Tv
-                            } else {
-                                Route::Epg
-                            };
-                            this.go(next, window, cx);
+                            this.open_palette(window, cx);
                         })),
-                    )
-                    .child(
-                        titlebar_toggle(
-                            "toggle-stats",
-                            "activity",
-                            show_stats && self.route == Route::Tv,
-                            cx,
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .flex_none()
+                        .child(preset_switcher)
+                        // Matte REC pill + Indigo Play/Pause button
+                        .child(
+                            div()
+                                .id("matte-tb-rec")
+                                .h(px(28.))
+                                .px(px(9.))
+                                .rounded(px(6.))
+                                .bg(if is_recording {
+                                    p.status_rec.opacity(0.22)
+                                } else {
+                                    p.surface2
+                                })
+                                .border_1()
+                                .border_color(if is_recording {
+                                    p.status_rec.opacity(0.55)
+                                } else {
+                                    p.border
+                                })
+                                .hover(move |s| s.bg(p.hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(div().size(px(6.)).rounded_full().bg(p.status_rec))
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child("REC"),
+                                )
+                                .on_click(|_, _, cx| {
+                                    player(cx).update(cx, |pl, cx| pl.toggle_recording(cx));
+                                }),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.route != Route::Tv {
-                                this.go(Route::Tv, window, cx);
-                            }
-                            player(cx).update(cx, |pl, cx| {
-                                pl.show_stats = !pl.show_stats;
-                                cx.notify();
-                            });
-                        })),
-                    )
-                    .child(
-                        titlebar_toggle(
-                            "toggle-epg-panel",
-                            "panel-right",
-                            ui.epg_panel_open && self.route == Route::Tv,
-                            cx,
+                        .child(
+                            div()
+                                .id("matte-tb-play")
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .bg(p.accent)
+                                .hover(move |s| s.bg(p.accent_secondary))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    icon(if is_paused { "play-fill" } else { "pause-fill" })
+                                        .size(px(12.))
+                                        .text_color(white()),
+                                )
+                                .on_click(|_, _, cx| {
+                                    player(cx).update(cx, |pl, cx| pl.toggle_pause(cx));
+                                }),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = {
-                                let ui = cx.default_global::<UiState>();
-                                ui.epg_panel_open = !ui.epg_panel_open;
-                                ui.epg_panel_open
-                            };
-                            store::update_settings(|s| s.show_epg_panel = next);
-                            if next {
-                                if this.route != Route::Tv {
+                        .child(
+                            titlebar_toggle("nav-sources", "plus", self.route == Route::Sources, cx)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = if this.route == Route::Sources {
+                                        Route::Tv
+                                    } else {
+                                        Route::Sources
+                                    };
+                                    this.go(next, window, cx);
+                                })),
+                        )
+                        .child(
+                            titlebar_toggle("nav-epg", "sliders-horizontal", self.route == Route::Epg, cx)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = if this.route == Route::Epg {
+                                        Route::Tv
+                                    } else {
+                                        Route::Epg
+                                    };
+                                    this.go(next, window, cx);
+                                })),
+                        )
+                        .child(
+                            titlebar_toggle(
+                                "toggle-epg-panel",
+                                "panel-right",
+                                ui.epg_panel_open && self.route == Route::Tv,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = {
+                                    let ui = cx.default_global::<UiState>();
+                                    ui.epg_panel_open = !ui.epg_panel_open;
+                                    ui.epg_panel_open
+                                };
+                                store::update_settings(|s| s.show_epg_panel = next);
+                                if next && this.route != Route::Tv {
                                     this.route = Route::Tv;
                                 }
-                                this.epg_panel.read(cx).scroll_to_live();
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        titlebar_toggle("win-pin", "pin", ui.always_on_top, cx).on_click(
-                            |_, window, cx| {
-                                toggle_always_on_top(window, cx);
-                            },
-                        ),
-                    )
-                    .child(
-                        titlebar_toggle("win-pip", "picture-in-picture", pip::is_open(cx), cx)
-                            .on_click(|_, _, cx| {
-                                pip::toggle(cx);
-                            }),
-                    )
-                    .child(
-                        titlebar_toggle(
-                            "nav-settings",
-                            "settings",
-                            self.route == Route::Settings,
-                            cx,
+                                cx.notify();
+                            })),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let next = if this.route == Route::Settings {
-                                Route::Tv
-                            } else {
-                                Route::Settings
-                            };
-                            this.go(next, window, cx);
-                        })),
-                    )
-                    .child(div().w(px(1.)).h(px(16.)).bg(p.border).mx(px(4.)))
-                    .child(
-                        icon_button("win-min", "minus", cx).on_click(|_, window, cx| {
-                            pip::main_window_minimized(true, cx);
-                            #[cfg(windows)]
-                            if crate::tray::hide(window) {
-                                crate::idle_inhibit::set_main_visible(cx, false);
-                                return;
-                            }
-                            window.minimize_window();
-                        }),
-                    )
-                    .child(
-                        icon_button("win-max", "square", cx).on_click(|_, window, _| {
-                            window.zoom_window();
-                        }),
-                    )
+                        .child(
+                            titlebar_toggle("nav-settings", "settings", self.route == Route::Settings, cx)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = if this.route == Route::Settings {
+                                        Route::Tv
+                                    } else {
+                                        Route::Settings
+                                    };
+                                    this.go(next, window, cx);
+                                })),
+                        )
+                        .child(div().w(px(1.)).h(px(16.)).bg(p.border).mx(px(2.)))
+                        .child(
+                            icon_button("win-min", "minus", cx).on_click(|_, window, cx| {
+                                pip::main_window_minimized(true, cx);
+                                #[cfg(windows)]
+                                if crate::tray::hide(window) {
+                                    crate::idle_inhibit::set_main_visible(cx, false);
+                                    return;
+                                }
+                                window.minimize_window();
+                            }),
+                        )
+                        .child(
+                            icon_button("win-max", "square", cx).on_click(|_, window, _| {
+                                window.zoom_window();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("win-close")
+                                .group("win-close-btn")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.status_rec))
+                                .child(
+                                    icon("x")
+                                        .size(px(14.))
+                                        .text_color(p.text2)
+                                        .group_hover("win-close-btn", |s| s.text_color(white())),
+                                )
+                                .on_click(|_, window, _| window.remove_window()),
+                        ),
+                ),
+
+            // Concept 1 (Obsidian 40px docked) & Concept 2 (Flat Glassmorphism 48px floating rounded 16px)
+            UiPreset::Obsidian | UiPreset::Glass => {
+                let is_glass = p.preset == UiPreset::Glass;
+                div()
+                    .id("titlebar")
+                    .h(p.layout.titlebar_h)
+                    .w_full()
+                    .px(px(if is_glass { 12. } else { 8. }))
+                    .bg(p.surface)
+                    .when(is_glass, |d| {
+                        d.rounded(px(16.))
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .shadow_lg()
+                    })
+                    .when(!is_glass, |d| d.border_b_1().border_color(p.border))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    // Left Cluster
                     .child(
                         div()
-                            .id("win-close")
-                            .group("win-close-btn")
                             .flex()
-                            .flex_none()
                             .items_center()
-                            .justify_center()
-                            .size(px(28.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.status_rec))
+                            .gap(px(6.))
+                            .flex_none()
                             .child(
-                                icon("x")
-                                    .size(px(14.))
-                                    .text_color(p.text2)
-                                    .group_hover("win-close-btn", |s| s.text_color(white())),
+                                div()
+                                    .id("brand-home")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .px(px(4.))
+                                    .cursor_pointer()
+                                    .child(brand_mark(cx))
+                                    .child(if is_glass {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.text)
+                                                    .child("StreamTV"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(1.))
+                                                    .rounded_full()
+                                                    .bg(p.accent.opacity(0.14))
+                                                    .border_1()
+                                                    .border_color(p.border_active)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .text_color(p.accent)
+                                                    .child("GPUI · Vulkan"),
+                                            )
+                                    } else {
+                                        wordmark(cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.go(Route::Tv, window, cx);
+                                    })),
                             )
-                            .on_click(|_, window, _| {
-                                window.remove_window();
-                            }),
-                    ),
-            );
+                            .child(
+                                titlebar_toggle(
+                                    "toggle-sidebar",
+                                    "panel-left",
+                                    ui.sidebar_open && self.route == Route::Tv,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let ui = cx.default_global::<UiState>();
+                                    ui.sidebar_open = !ui.sidebar_open;
+                                    if this.route != Route::Tv {
+                                        this.route = Route::Tv;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .id("playlist-selector")
+                                    .h(px(28.))
+                                    .max_w(px(175.))
+                                    .px(px(10.))
+                                    .rounded(p.layout.btn_radius)
+                                    .bg(p.surface2)
+                                    .border_1()
+                                    .border_color(if self.route == Route::Sources {
+                                        p.border_active
+                                    } else {
+                                        p.border
+                                    })
+                                    .hover(move |s| s.bg(p.hover).border_color(p.border_strong))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(if self.has_enabled_playlist {
+                                                p.status_live
+                                            } else {
+                                                p.text3
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(playlist_text),
+                                    )
+                                    .child(icon("chevron-down").size(px(12.)).text_color(p.text3))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let next = if this.route == Route::Sources {
+                                            Route::Tv
+                                        } else {
+                                            Route::Sources
+                                        };
+                                        this.go(next, window, cx);
+                                    })),
+                            ),
+                    )
+                    // Center Cluster: Command Palette Trigger
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cmd-palette-trigger")
+                                    .w_full()
+                                    .max_w(px(if is_glass { 360. } else { 400. }))
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .rounded(p.layout.btn_radius)
+                                    .bg(if is_glass { p.surface2 } else { p.bg })
+                                    .border_1()
+                                    .border_color(if self.palette_open {
+                                        p.border_active
+                                    } else {
+                                        p.border
+                                    })
+                                    .hover(move |s| s.border_color(p.border_strong))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(icon("search").size(px(13.)).text_color(p.text3))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(p.text3)
+                                                    .truncate()
+                                                    .child(
+                                                        t("Search channels or commands…")
+                                                            .to_string(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(p.surface2)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text3)
+                                            .child("Ctrl+K"),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_palette(window, cx);
+                                    })),
+                            ),
+                    )
+                    // Right Cluster
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_none()
+                            // Concept 2: Inline Glass Tint switcher (Adaptive / Obsidian / Midnight)
+                            .when(is_glass, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .p(px(2.))
+                                        .rounded_full()
+                                        .bg(p.surface2)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .children(GlassTint::ALL.iter().copied().map(|tint| {
+                                            let active = p.glass_tint == tint;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "glass-tint-{}",
+                                                    tint.id()
+                                                )))
+                                                .px(px(7.))
+                                                .py(px(2.))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(9.5))
+                                                .when(active, |d| {
+                                                    d.bg(p.accent.opacity(0.20))
+                                                        .text_color(p.accent)
+                                                })
+                                                .when(!active, |d| {
+                                                    d.text_color(p.text3)
+                                                        .hover(move |s| s.text_color(p.text))
+                                                })
+                                                .child(tint.label())
+                                                .on_click(move |_, window, cx| {
+                                                    set_glass_tint(tint, window, cx);
+                                                })
+                                        })),
+                                )
+                            })
+                            .child(preset_switcher)
+                            .child(
+                                div()
+                                    .id("btn-add-playlist")
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .rounded(p.layout.btn_radius)
+                                    .bg(p.accent.opacity(0.12))
+                                    .border_1()
+                                    .border_color(p.accent.opacity(0.30))
+                                    .hover(move |s| {
+                                        s.bg(p.accent.opacity(0.20))
+                                            .border_color(p.accent.opacity(0.50))
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(icon("plus").size(px(13.)).text_color(p.accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .child(t("Add playlist").to_string()),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.go(Route::Sources, window, cx);
+                                    })),
+                            )
+                            .child(
+                                titlebar_toggle(
+                                    "nav-epg",
+                                    "sliders-horizontal",
+                                    self.route == Route::Epg,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = if this.route == Route::Epg {
+                                        Route::Tv
+                                    } else {
+                                        Route::Epg
+                                    };
+                                    this.go(next, window, cx);
+                                })),
+                            )
+                            .child(
+                                titlebar_toggle(
+                                    "toggle-stats",
+                                    "activity",
+                                    show_stats && self.route == Route::Tv,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.route != Route::Tv {
+                                        this.go(Route::Tv, window, cx);
+                                    }
+                                    player(cx).update(cx, |pl, cx| {
+                                        pl.show_stats = !pl.show_stats;
+                                        cx.notify();
+                                    });
+                                })),
+                            )
+                            .child(
+                                titlebar_toggle(
+                                    "toggle-epg-panel",
+                                    "panel-right",
+                                    ui.epg_panel_open && self.route == Route::Tv,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = {
+                                        let ui = cx.default_global::<UiState>();
+                                        ui.epg_panel_open = !ui.epg_panel_open;
+                                        ui.epg_panel_open
+                                    };
+                                    store::update_settings(|s| s.show_epg_panel = next);
+                                    if next {
+                                        if this.route != Route::Tv {
+                                            this.route = Route::Tv;
+                                        }
+                                        this.epg_panel.read(cx).scroll_to_live();
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                titlebar_toggle("win-pin", "pin", ui.always_on_top, cx).on_click(
+                                    |_, window, cx| {
+                                        toggle_always_on_top(window, cx);
+                                    },
+                                ),
+                            )
+                            .child(
+                                titlebar_toggle(
+                                    "win-pip",
+                                    "picture-in-picture",
+                                    pip::is_open(cx),
+                                    cx,
+                                )
+                                .on_click(|_, _, cx| {
+                                    pip::toggle(cx);
+                                }),
+                            )
+                            .child(
+                                titlebar_toggle(
+                                    "nav-settings",
+                                    "settings",
+                                    self.route == Route::Settings,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = if this.route == Route::Settings {
+                                        Route::Tv
+                                    } else {
+                                        Route::Settings
+                                    };
+                                    this.go(next, window, cx);
+                                })),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).bg(p.border).mx(px(4.)))
+                            .child(
+                                icon_button("win-min", "minus", cx).on_click(|_, window, cx| {
+                                    pip::main_window_minimized(true, cx);
+                                    #[cfg(windows)]
+                                    if crate::tray::hide(window) {
+                                        crate::idle_inhibit::set_main_visible(cx, false);
+                                        return;
+                                    }
+                                    window.minimize_window();
+                                }),
+                            )
+                            .child(
+                                icon_button("win-max", "square", cx).on_click(|_, window, _| {
+                                    window.zoom_window();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("win-close")
+                                    .group("win-close-btn")
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(28.))
+                                    .rounded(p.layout.btn_radius)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.status_rec))
+                                    .child(
+                                        icon("x")
+                                            .size(px(14.))
+                                            .text_color(p.text2)
+                                            .group_hover("win-close-btn", |s| s.text_color(white())),
+                                    )
+                                    .on_click(|_, window, _| {
+                                        window.remove_window();
+                                    }),
+                            ),
+                    )
+            }
+        };
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            topbar_drag::wrap(bar, window, cx)
-        }
+        let wrapped = topbar_drag::wrap(bar, window, cx);
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            div().child(bar)
+        let wrapped = div().child(bar);
+
+        if p.layout.floating_glass {
+            div()
+                .w_full()
+                .px(px(12.))
+                .pt(px(12.))
+                .bg(p.bg)
+                .child(wrapped)
+        } else {
+            wrapped
         }
     }
 
     fn render_tv_body(&self, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
         let ui = *cx.global::<UiState>();
         let show_sidebar = ui.sidebar_open && !ui.fullscreen && !ui.compact;
         let show_epg = ui.epg_panel_open && !ui.fullscreen && !ui.compact;
         let side_right = store::settings_snapshot().sidebar_side == "right";
 
-        let video_pane = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .bg(black())
-            .child(slot::player_slot(cx));
+        match p.preset {
+            // Concept 5: Tiling Minimal (75% Left Video Pane + 25% Right Stacked Channels 60% / EPG 40%, 8px gaps)
+            UiPreset::Tiling => {
+                let video_pane = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .bg(black())
+                    .border(px(1.5))
+                    .border_color(if ui.tiling_focus == 0 {
+                        p.accent
+                    } else {
+                        p.border
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.default_global::<UiState>().tiling_focus = 0;
+                            cx.notify();
+                        }),
+                    )
+                    .child(slot::player_slot(cx));
 
-        let mut row = div().flex_1().min_h_0().w_full().flex();
-        if show_sidebar && !side_right {
-            row = row.child(self.tv_sidebar.clone()).child(video_pane);
-        } else if show_sidebar && side_right {
-            row = row.child(video_pane).child(self.tv_sidebar.clone());
-        } else {
-            row = row.child(video_pane);
+                let mut row = div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(8.))
+                    .gap(px(8.))
+                    .bg(p.bg)
+                    .flex()
+                    .child(video_pane);
+
+                if show_sidebar || show_epg {
+                    let right_stack = div()
+                        .w(px(290.))
+                        .flex_none()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .when(show_sidebar, |col| {
+                            col.child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .border(px(1.5))
+                                    .border_color(if ui.tiling_focus == 1 {
+                                        p.accent
+                                    } else {
+                                        p.border
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.default_global::<UiState>().tiling_focus = 1;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tv_sidebar.clone()),
+                            )
+                        })
+                        .when(show_epg, |col| {
+                            col.child(
+                                div()
+                                    .h(px(240.))
+                                    .flex_none()
+                                    .w_full()
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .border(px(1.5))
+                                    .border_color(if ui.tiling_focus == 2 {
+                                        p.accent
+                                    } else {
+                                        p.border
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.default_global::<UiState>().tiling_focus = 2;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.epg_panel.clone()),
+                            )
+                        });
+                    row = row.child(right_stack);
+                }
+                row
+            }
+
+            // Concept 4: Soft Matte / Linear (2-Col: Compact Left Sidebar 250px | Right Video + 205px Bottom Horizontal EPG)
+            UiPreset::Matte => {
+                let video_col = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .bg(black())
+                            .child(slot::player_slot(cx)),
+                    )
+                    .when(show_epg, |col| col.child(self.epg_panel.clone()));
+
+                let mut row = div().flex_1().min_h_0().w_full().bg(p.bg).flex();
+                if show_sidebar && !side_right {
+                    row = row.child(self.tv_sidebar.clone()).child(video_col);
+                } else if show_sidebar && side_right {
+                    row = row.child(video_col).child(self.tv_sidebar.clone());
+                } else {
+                    row = row.child(video_col);
+                }
+                row
+            }
+
+            // Concept 2: Flat Glassmorphism (12px inset, 12px gaps, 16px rounded floating panes over ambient backdrop)
+            UiPreset::Glass => {
+                let video_pane = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(16.))
+                    .overflow_hidden()
+                    .bg(black())
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_xl()
+                    .child(slot::player_slot(cx));
+
+                let mut row = div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(12.))
+                    .gap(px(12.))
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(p.bg, 0.),
+                        linear_color_stop(p.accent.opacity(0.08), 1.),
+                    ))
+                    .flex();
+                if show_sidebar && !side_right {
+                    row = row.child(self.tv_sidebar.clone()).child(video_pane);
+                } else if show_sidebar && side_right {
+                    row = row.child(video_pane).child(self.tv_sidebar.clone());
+                } else {
+                    row = row.child(video_pane);
+                }
+                if show_epg {
+                    row = row.child(self.epg_panel.clone());
+                }
+                row
+            }
+
+            // Concept 1: Obsidian Native (docked 290px | Video | 310px)
+            UiPreset::Obsidian => {
+                let video_pane = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(black())
+                    .child(slot::player_slot(cx));
+
+                let mut row = div().flex_1().min_h_0().w_full().flex();
+                if show_sidebar && !side_right {
+                    row = row.child(self.tv_sidebar.clone()).child(video_pane);
+                } else if show_sidebar && side_right {
+                    row = row.child(video_pane).child(self.tv_sidebar.clone());
+                } else {
+                    row = row.child(video_pane);
+                }
+                if show_epg {
+                    row = row.child(self.epg_panel.clone());
+                }
+                row
+            }
         }
-        if show_epg {
-            row = row.child(self.epg_panel.clone());
-        }
-        row
     }
 }
 
@@ -2127,6 +2930,28 @@ impl Render for AppView {
     }
 }
 
+fn wm_route_chip(id: &'static str, label: &'static str, active: bool, cx: &App) -> Stateful<Div> {
+    let p = pal(cx);
+    div()
+        .id(id)
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_size(px(10.5))
+        .font_weight(if active {
+            FontWeight::BOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .when(active, |d| d.bg(p.accent.opacity(0.18)).text_color(p.accent))
+        .when(!active, |d| {
+            d.text_color(p.text3)
+                .hover(move |s| s.bg(p.hover).text_color(p.text))
+        })
+        .child(label)
+}
+
 fn titlebar_toggle(id: &'static str, icon_name: &'static str, active: bool, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
     div()
@@ -2136,7 +2961,7 @@ fn titlebar_toggle(id: &'static str, icon_name: &'static str, active: bool, cx: 
         .items_center()
         .justify_center()
         .size(px(28.))
-        .rounded(px(6.))
+        .rounded(p.layout.btn_radius)
         .cursor_pointer()
         .border_1()
         .when(active, |d| d.bg(p.surface2).border_color(p.border))

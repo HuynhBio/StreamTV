@@ -168,15 +168,59 @@ impl Render for TvSidebar {
             (ChannelFilter::Recent, "Recent"),
         ];
 
+        let is_glass = p.preset == UiPreset::Glass;
+        let is_matte = p.preset == UiPreset::Matte;
+        let is_tiling = p.preset == UiPreset::Tiling;
+
         div()
-            .w(px(290.))
-            .flex_none()
-            .h_full()
+            .when(is_tiling, |d| d.size_full())
+            .when(!is_tiling, |d| {
+                d.w(p.layout.sidebar_w).flex_none().h_full()
+            })
             .bg(p.surface)
-            .when(!side_right, |d| d.border_r_1().border_color(p.border))
-            .when(side_right, |d| d.border_l_1().border_color(p.border))
+            .when(is_glass, |d| {
+                d.rounded(px(16.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+            })
+            .when(!is_glass && !is_tiling && !side_right, |d| {
+                d.border_r_1().border_color(p.border)
+            })
+            .when(!is_glass && !is_tiling && side_right, |d| {
+                d.border_l_1().border_color(p.border)
+            })
             .flex()
             .flex_col()
+            // Concept 5 (Tiling): compact monospace pane header
+            .when(is_tiling, |d| {
+                d.child(
+                    div()
+                        .h(px(28.))
+                        .flex_none()
+                        .px(px(8.))
+                        .border_b_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .font_family(MONO_FONT)
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.accent)
+                                .child("CHANNELS (j/k)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(p.text3)
+                                .child(format!("{count}")),
+                        ),
+                )
+            })
             // Quick Filter Input (8px container padding)
             .child(
                 div()
@@ -498,6 +542,217 @@ impl Render for TvSidebar {
                             let grp_id = SharedString::from(format!("ch-grp-{}", ch.id));
                             let grp_hover_id = grp_id.clone();
 
+                            if is_tiling {
+                                // Concept 5: Tiling Minimal — numbered monospace rows (`01 VTV1 HD`)
+                                return div()
+                                    .h(px(30.))
+                                    .w_full()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("ch-row-{}", ch.id)))
+                                            .size_full()
+                                            .px(px(6.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .font_family(MONO_FONT)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .when(is_active, |d| {
+                                                d.bg(p.accent.opacity(0.18))
+                                                    .border_l_2()
+                                                    .border_color(p.accent)
+                                            })
+                                            .when(!is_active, |d| {
+                                                d.hover(move |s| s.bg(p.hover))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(if is_active {
+                                                                p.accent
+                                                            } else {
+                                                                p.text3
+                                                            })
+                                                            .flex_none()
+                                                            .child(format!("{:02}", ch.number)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(if is_active {
+                                                                FontWeight::BOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(if is_active {
+                                                                p.text
+                                                            } else {
+                                                                p.text2
+                                                            })
+                                                            .truncate()
+                                                            .child(ch.name.clone()),
+                                                    ),
+                                            )
+                                            .when_some(qual_badge, |d, (tag, is_4k)| {
+                                                d.child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(if is_4k {
+                                                            p.accent_4k
+                                                        } else {
+                                                            p.text3
+                                                        })
+                                                        .flex_none()
+                                                        .child(tag),
+                                                )
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let rec = ch_play.clone();
+                                                crate::ui::app::play_channel_with_history(rec, cx);
+                                            }),
+                                    );
+                            }
+
+                            if is_matte {
+                                // Concept 4: Soft Matte / Linear — ultra-dense single-line rows (color dot + name + right res)
+                                return div()
+                                    .h(px(34.))
+                                    .w_full()
+                                    .px(px(8.))
+                                    .py(px(1.))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("ch-row-{}", ch.id)))
+                                            .group(grp_id)
+                                            .size_full()
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .when(is_active, |d| d.bg(p.surface2))
+                                            .when(!is_active, |d| {
+                                                d.hover(move |s| s.bg(p.hover))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.))
+                                                            .flex_none()
+                                                            .rounded_full()
+                                                            .bg(if is_active {
+                                                                p.accent
+                                                            } else {
+                                                                brand_accent
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.))
+                                                            .font_weight(if is_active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(if is_active {
+                                                                white()
+                                                            } else {
+                                                                p.text
+                                                            })
+                                                            .truncate()
+                                                            .child(ch.name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .flex_none()
+                                                    .when_some(qual_badge, |b, (tag, is_4k)| {
+                                                        b.child(
+                                                            div()
+                                                                .font_family(MONO_FONT)
+                                                                .text_size(px(9.5))
+                                                                .text_color(if is_4k {
+                                                                    p.accent_4k
+                                                                } else {
+                                                                    p.text3
+                                                                })
+                                                                .child(tag),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "fav-{}",
+                                                                ch.id
+                                                            )))
+                                                            .size(px(20.))
+                                                            .rounded(px(4.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .when(!is_fav, |s| {
+                                                                s.invisible().group_hover(
+                                                                    grp_hover_id,
+                                                                    |h| h.visible(),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                icon(if is_fav {
+                                                                    "star-fill"
+                                                                } else {
+                                                                    "star"
+                                                                })
+                                                                .size(px(12.))
+                                                                .text_color(if is_fav {
+                                                                    p.accent_4k
+                                                                } else {
+                                                                    p.text3
+                                                                }),
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                                let _ =
+                                                                    iptv_store::toggle_favorite(
+                                                                        &fav_key,
+                                                                    );
+                                                                if let Some(sb) = sb_weak.upgrade()
+                                                                {
+                                                                    sb.update(cx, |s, cx| {
+                                                                        s.reload(cx);
+                                                                    });
+                                                                }
+                                                            }),
+                                                    ),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                let rec = ch_play.clone();
+                                                crate::ui::app::play_channel_with_history(rec, cx);
+                                            }),
+                                    );
+                            }
+
                             div()
                                 .h(px(64.))
                                 .w_full()
@@ -507,15 +762,30 @@ impl Render for TvSidebar {
                                     div()
                                         .id(SharedString::from(format!("ch-row-{}", ch.id)))
                                         .group(grp_id)
+                                        .relative()
                                         .size_full()
                                         .p(px(8.))
-                                        .rounded(px(8.))
+                                        .rounded(p.layout.card_radius)
                                         .border_1()
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap(px(10.))
-                                        .when(is_active, |d| {
+                                        .when(is_active && is_glass, |d| {
+                                            d.bg(hsla(0., 0., 1., 0.11))
+                                                .border_color(p.border_strong)
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .left_0()
+                                                        .top(px(8.))
+                                                        .bottom(px(8.))
+                                                        .w(px(3.))
+                                                        .rounded_full()
+                                                        .bg(p.accent),
+                                                )
+                                        })
+                                        .when(is_active && !is_glass, |d| {
                                             d.bg(p.surface2).border_color(p.border_active)
                                         })
                                         .when(!is_active, |d| {
@@ -753,37 +1023,39 @@ impl Render for TvSidebar {
                     container.into_any_element()
                 }
             })
-            // Sidebar Footer (28px height, bg_base, 10px JetBrains Mono text_muted)
-            .child(
-                div()
-                    .h(px(28.))
-                    .flex_none()
-                    .px(px(10.))
-                    .bg(p.bg)
-                    .border_t_1()
-                    .border_color(p.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .font_family(MONO_FONT)
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text3)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(if mpv_ok { p.status_live } else { p.status_rec }),
-                            )
-                            .child(format!("libmpv · v{}", env!("CARGO_PKG_VERSION"))),
-                    )
-                    .child(format!("{count} ch")),
-            )
+            // Sidebar Footer (28px height, hidden in Tiling mode where top WM strip handles status)
+            .when(!is_tiling, |d| {
+                d.child(
+                    div()
+                        .h(px(28.))
+                        .flex_none()
+                        .px(px(10.))
+                        .bg(if is_glass { p.surface2 } else { p.bg })
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text3)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(if mpv_ok { p.status_live } else { p.status_rec }),
+                                )
+                                .child(format!("libmpv · v{}", env!("CARGO_PKG_VERSION"))),
+                        )
+                        .child(format!("{count} ch")),
+                )
+            })
     }
 }
 
@@ -911,7 +1183,7 @@ fn category_pill(
         .flex_none()
         .px(px(10.))
         .py(px(4.))
-        .rounded(px(6.))
+        .rounded(p.layout.btn_radius)
         .border_1()
         .cursor_pointer()
         .text_size(px(11.5))
@@ -922,10 +1194,14 @@ fn category_pill(
                 .text_color(p.accent)
         })
         .when(!active, |d| {
-            d.bg(p.bg)
-                .border_color(p.border)
-                .text_color(p.text2)
-                .hover(move |s| s.bg(p.hover).border_color(p.border_strong).text_color(p.text))
+            d.bg(if p.preset == UiPreset::Glass {
+                p.surface2
+            } else {
+                p.bg
+            })
+            .border_color(p.border)
+            .text_color(p.text2)
+            .hover(move |s| s.bg(p.hover).border_color(p.border_strong).text_color(p.text))
         })
         .child(label)
         .on_click(on_click)

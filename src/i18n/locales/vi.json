@@ -412,6 +412,11 @@
   "No active programme": "Chưa có chương trình đang phát",
   "Jump to live": "Về trực tiếp",
   "No catch-up available for this channel": "Kênh này chưa hỗ trợ xem lại",
-  "Now": "Hiện tại"
+  "Now": "Hiện tại",
+  "UI Preset": "Bố cục giao diện (Preset)",
+  "Switch between Obsidian Native, Flat Glassmorphism, Soft Matte, and Tiling Minimal": "Chuyển nhanh giữa Obsidian Native, Flat Glassmorphism, Soft Matte và Tiling Minimal",
+  "Glass tint": "Sắc độ kính (Glass)",
+  "Tiling color palette": "Bảng màu Tiling WM",
+  "Preset: {0}": "Giao diện: {0}"
 }
 

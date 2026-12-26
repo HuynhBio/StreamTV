@@ -118,7 +118,14 @@ fn main() {
             perf::mark("gpui running");
             gpui_kit::init(cx);
             i18n::apply_component_locale();
-            cx.set_global(ui::Pal::new(true, store::settings_snapshot().accent));
+            let s = store::settings_snapshot();
+            cx.set_global(ui::Pal::new(
+                true,
+                s.accent,
+                ui::UiPreset::from_id(&s.ui_preset),
+                ui::GlassTint::from_id(&s.glass_tint),
+                ui::TilingPalette::from_id(&s.tiling_palette),
+            ));
             ui::apply_theme(None, cx);
             player::controller::init(cx);
             perf::mark("player init");

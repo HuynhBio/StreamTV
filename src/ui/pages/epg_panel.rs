@@ -232,13 +232,528 @@ impl Render for TvEpgPanel {
             Some((c.clone(), prog.title.clone(), url))
         });
 
+        let is_glass = p.preset == UiPreset::Glass;
+
+        // Concept 5 (Tiling Minimal): stacked EPG & Vim Keybinds pane
+        if p.preset == UiPreset::Tiling {
+            let live_ix = epg::live_or_next_index(&self.schedule, now_ts);
+            let now_prog = live_ix.and_then(|ix| self.schedule.get(ix));
+            let next_prog = live_ix.and_then(|ix| self.schedule.get(ix + 1));
+
+            return div()
+                .size_full()
+                .bg(p.surface)
+                .font_family(MONO_FONT)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(28.))
+                        .flex_none()
+                        .px(px(8.))
+                        .border_b_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.accent)
+                                .child("EPG & KEYBINDS"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    icon_button("epg-panel-refresh", "refresh-cw", cx)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_epg(cx);
+                                        })),
+                                )
+                                .child(
+                                    icon_button("epg-panel-manage", "sliders-horizontal", cx)
+                                        .on_click(|_, window, cx| {
+                                            crate::ui::app::go_to(
+                                                crate::ui::app::Route::Epg,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap(px(8.))
+                        // Current / Next EPG block
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .when_some(now_prog, |box_d, pr| {
+                                    let prog = pr.progress_at(now_ts);
+                                    box_d
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_size(px(10.))
+                                                .child(
+                                                    div()
+                                                        .text_color(p.status_live)
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child("NOW"),
+                                                )
+                                                .child(div().text_color(p.text3).child(format!(
+                                                    "{}-{}",
+                                                    format_hm(pr.start_ts),
+                                                    format_hm(pr.stop_ts)
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .truncate()
+                                                .child(pr.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(3.))
+                                                .w_full()
+                                                .rounded_full()
+                                                .bg(p.bg)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(prog))
+                                                        .bg(p.accent),
+                                                ),
+                                        )
+                                })
+                                .when(now_prog.is_none(), |box_d| {
+                                    box_d.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.text3)
+                                            .child(t("No EPG schedule available for this channel").to_string()),
+                                    )
+                                })
+                                .when_some(next_prog, |box_d, nx| {
+                                    box_d.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.text2)
+                                            .truncate()
+                                            .child(format!(
+                                                "NEXT {} {}",
+                                                format_hm(nx.start_ts),
+                                                nx.title
+                                            )),
+                                    )
+                                }),
+                        )
+                        // Vim Keybind Cheat Sheet
+                        .child(
+                            div()
+                                .pt(px(6.))
+                                .border_t_1()
+                                .border_color(p.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .text_size(px(10.))
+                                .child(tiling_kb_row("j / k", "channel", "Tab", "focus pane", p))
+                                .child(tiling_kb_row("/", "filter", "Ctrl+K", "palette", p))
+                                .child(tiling_kb_row("Space", "pause", "F / R", "full / rec", p)),
+                        ),
+                );
+        }
+
+        // Concept 4 (Soft Matte / Linear): 205px Horizontal EPG Timeline directly below the video
+        if p.preset == UiPreset::Matte {
+            let live_ix = epg::live_or_next_index(&self.schedule, now_ts).unwrap_or(0);
+            let start_ix = live_ix.saturating_sub(2);
+            let visible_slots: Vec<(usize, &EpgProgramme)> = self
+                .schedule
+                .iter()
+                .enumerate()
+                .skip(start_ix)
+                .take(14)
+                .collect();
+            let ch_ref = ch_opt.as_ref();
+            let live_url = self.preferred_live_url.as_deref();
+            let now_hour = (now_ts / 3600) * 3600;
+            let time_ticks = [now_hour - 3600, now_hour, now_hour + 3600, now_hour + 7200];
+
+            return div()
+                .h(px(205.))
+                .w_full()
+                .flex_none()
+                .bg(p.surface)
+                .border_t_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                // Header bar with time ticks & Indigo Live indicator
+                .child(
+                    div()
+                        .h(px(34.))
+                        .flex_none()
+                        .px(px(12.))
+                        .border_b_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(div().w(px(2.)).h(px(12.)).bg(p.accent))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .child(t("EPG Schedule").to_string()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(16.))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.5))
+                                        .children(time_ticks.into_iter().enumerate().map(
+                                            |(ti, ts)| {
+                                                let is_now_tick = ti == 1;
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .text_color(if is_now_tick {
+                                                        p.accent
+                                                    } else {
+                                                        p.text3
+                                                    })
+                                                    .when(is_now_tick, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .size(px(5.))
+                                                                .rounded_full()
+                                                                .bg(p.accent),
+                                                        )
+                                                    })
+                                                    .child(format_hm(ts))
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    icon_button("epg-panel-refresh", "refresh-cw", cx).on_click(
+                                        cx.listener(|this, _, _, cx| this.refresh_epg(cx)),
+                                    ),
+                                )
+                                .child(
+                                    icon_button("epg-panel-manage", "sliders-horizontal", cx)
+                                        .on_click(|_, window, cx| {
+                                            crate::ui::app::go_to(
+                                                crate::ui::app::Route::Epg,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .child(icon_button("epg-panel-close", "x", cx).on_click(
+                                    |_, _, cx| crate::ui::app::toggle_epg_panel(cx),
+                                )),
+                        ),
+                )
+                // Horizontal program cards strip
+                .child(if visible_slots.is_empty() {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .text_size(px(12.))
+                        .text_color(p.text3)
+                        .child(t("No EPG schedule available for this channel").to_string())
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("matte-epg-horiz")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_x_scroll()
+                        .p(px(10.))
+                        .flex()
+                        .items_stretch()
+                        .gap(px(8.))
+                        .children(visible_slots.into_iter().map(|(i, prog)| {
+                            let live = prog.is_live_at(now_ts);
+                            let is_past = prog.stop_ts <= now_ts;
+                            let progress = prog.progress_at(now_ts);
+                            let time_range =
+                                format!("{} – {}", format_hm(prog.start_ts), format_hm(prog.stop_ts));
+                            let sched_target = (!is_past)
+                                .then(|| {
+                                    ch_ref.map(|c| {
+                                        (
+                                            c.channel_key.clone(),
+                                            c.name.clone(),
+                                            prog.title.clone(),
+                                            prog.start_ts,
+                                            prog.stop_ts,
+                                        )
+                                    })
+                                })
+                                .flatten();
+                            let catchup_target = if is_past {
+                                ch_ref.and_then(|c| {
+                                    c.catchup.as_deref()?;
+                                    let url = catchup::build_catchup_url(
+                                        live_url?,
+                                        c.catchup.as_deref(),
+                                        c.catchup_source.as_deref(),
+                                        prog.start_ts,
+                                        prog.stop_ts,
+                                    )?;
+                                    Some((c.clone(), prog.title.clone(), url))
+                                })
+                            } else {
+                                None
+                            };
+
+                            div()
+                                .id(SharedString::from(format!("matte-epg-{i}")))
+                                .relative()
+                                .w(px(230.))
+                                .flex_none()
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .when(live, |d| {
+                                    d.bg(p.surface2)
+                                        .border_color(p.border_active)
+                                        // 2px Indigo Live Time Indicator
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top_0()
+                                                .bottom_0()
+                                                .w(px(2.))
+                                                .bg(p.accent),
+                                        )
+                                })
+                                .when(is_past, |d| {
+                                    d.bg(p.bg).border_color(p.border).opacity(0.55)
+                                })
+                                .when(!live && !is_past, |d| {
+                                    d.bg(p.bg)
+                                        .border_color(p.border)
+                                        .hover(move |s| s.border_color(p.border_strong))
+                                })
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(10.))
+                                                        .text_color(if live {
+                                                            p.accent
+                                                        } else {
+                                                            p.text3
+                                                        })
+                                                        .child(time_range),
+                                                )
+                                                .when(live, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .font_family(MONO_FONT)
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(p.status_live)
+                                                            .child("LIVE"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if live { white() } else { p.text })
+                                                .truncate()
+                                                .child(prog.title.clone()),
+                                        )
+                                        .when_some(prog.description.clone(), |b, desc| {
+                                            b.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.text2)
+                                                    .child(truncate_chars(desc.trim(), 75)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .when(live, |b| {
+                                            b.child(
+                                                div()
+                                                    .h(px(3.))
+                                                    .w_full()
+                                                    .rounded_full()
+                                                    .bg(p.bg)
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(progress))
+                                                            .bg(p.accent),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .when_some(catchup_target, |b, (c, title, url)| {
+                                                    b.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "matte-cu-{i}"
+                                                            )))
+                                                            .px(px(7.))
+                                                            .py(px(2.))
+                                                            .rounded(px(4.))
+                                                            .bg(p.accent.opacity(0.18))
+                                                            .text_size(px(10.))
+                                                            .text_color(p.accent)
+                                                            .cursor_pointer()
+                                                            .child(t("Catch-up").to_string())
+                                                            .on_click(move |_, _, cx| {
+                                                                player(cx).update(cx, |pl, cx| {
+                                                                    pl.play_catchup(
+                                                                        c.clone(),
+                                                                        &title,
+                                                                        url.clone(),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                })
+                                                .when_some(
+                                                    sched_target,
+                                                    |b, (ck, cname, title, s_ts, e_ts)| {
+                                                        b.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "matte-rec-{i}"
+                                                                )))
+                                                                .px(px(7.))
+                                                                .py(px(2.))
+                                                                .rounded(px(4.))
+                                                                .bg(p.surface)
+                                                                .border_1()
+                                                                .border_color(p.border)
+                                                                .hover(move |s| s.bg(p.hover))
+                                                                .text_size(px(10.))
+                                                                .text_color(p.text2)
+                                                                .cursor_pointer()
+                                                                .child(t("Schedule").to_string())
+                                                                .on_click(move |_, _, cx| {
+                                                                    match record::add_scheduled_recording(
+                                                                        &ck, &cname, &title, s_ts,
+                                                                        e_ts,
+                                                                    ) {
+                                                                        Ok(_) => {
+                                                                            toast(
+                                                                                cx,
+                                                                                tf!(
+                                                                                    "Scheduled recording: {0}",
+                                                                                    title
+                                                                                ),
+                                                                            );
+                                                                            crate::ui::app::notify_catalog_changed(cx);
+                                                                        }
+                                                                        Err(e) => {
+                                                                            toast(cx, format!("{e}"));
+                                                                        }
+                                                                    }
+                                                                }),
+                                                        )
+                                                    },
+                                                ),
+                                        ),
+                                )
+                        }))
+                        .into_any_element()
+                });
+        }
+
+        // Concept 1 (Obsidian 310px docked) & Concept 2 (Flat Glassmorphism 310px floating 16px rounded)
         let mut drawer = div()
             .w(px(310.))
             .flex_none()
             .h_full()
             .bg(p.surface)
-            .border_l_1()
-            .border_color(p.border)
+            .when(is_glass, |d| {
+                d.rounded(px(16.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+            })
+            .when(!is_glass, |d| d.border_l_1().border_color(p.border))
             .flex()
             .flex_col()
             // Top bar: EPG label + utility actions (Refresh, Manage, Jump Live, Close)
@@ -704,6 +1219,30 @@ impl Render for TvEpgPanel {
     }
 }
 
+fn tiling_kb_row(k1: &'static str, d1: &'static str, k2: &'static str, d2: &'static str, p: Pal) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().text_color(p.accent).child(k1))
+                .child(div().text_color(p.text3).child(d1)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().text_color(p.accent).child(k2))
+                .child(div().text_color(p.text3).child(d2)),
+        )
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let out: String = chars.by_ref().take(max_chars).collect();
@@ -817,7 +1356,7 @@ fn render_panel_slot(
         })
         .flatten();
 
-    let rem_mins = live.then(|| ((prog.stop_ts - now_ts).max(0) + 59) / 60);
+    let rem_mins = live.then_some(((prog.stop_ts - now_ts).max(0) + 59) / 60);
 
     div()
         .id(SharedString::from(format!("epg-pnl-slot-{idx}")))

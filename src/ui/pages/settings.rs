@@ -308,6 +308,80 @@ impl SettingsPage {
             ("system", "System"),
         ];
         let mut col = div().flex().flex_col().gap_5();
+        let cur_preset = UiPreset::from_id(&s.ui_preset);
+        let cur_glass = GlassTint::from_id(&s.glass_tint);
+        let cur_tiling = TilingPalette::from_id(&s.tiling_palette);
+
+        // UI Preset selector (Obsidian Native, Flat Glassmorphism, Soft Matte, Tiling Minimal)
+        col = col.child(setting_row(
+            t("UI Preset"),
+            Some(t(
+                "Switch between Obsidian Native, Flat Glassmorphism, Soft Matte, and Tiling Minimal",
+            )),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(UiPreset::ALL.iter().copied().map(|preset| {
+                    let active = cur_preset == preset;
+                    choice_btn(
+                        SharedString::from(format!("preset-{}", preset.id())),
+                        preset.label(),
+                        active,
+                        cx,
+                        move |window, cx| {
+                            crate::ui::app::set_ui_preset(preset, window, cx);
+                        },
+                    )
+                })),
+            cx,
+        ));
+
+        if cur_preset == UiPreset::Glass {
+            col = col.child(setting_row(
+                t("Glass tint"),
+                None,
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(GlassTint::ALL.iter().copied().map(|tint| {
+                        let active = cur_glass == tint;
+                        choice_btn(
+                            SharedString::from(format!("gtint-{}", tint.id())),
+                            tint.label(),
+                            active,
+                            cx,
+                            move |window, cx| {
+                                crate::ui::app::set_glass_tint(tint, window, cx);
+                            },
+                        )
+                    })),
+                cx,
+            ));
+        }
+
+        if cur_preset == UiPreset::Tiling {
+            col = col.child(setting_row(
+                t("Tiling color palette"),
+                None,
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(TilingPalette::ALL.iter().copied().map(|tp| {
+                        let active = cur_tiling == tp;
+                        choice_btn(
+                            SharedString::from(format!("tpal-{}", tp.id())),
+                            tp.label(),
+                            active,
+                            cx,
+                            move |window, cx| {
+                                crate::ui::app::set_tiling_palette(tp, window, cx);
+                            },
+                        )
+                    })),
+                cx,
+            ));
+        }
 
         // Theme selector
         col = col.child(setting_row(
