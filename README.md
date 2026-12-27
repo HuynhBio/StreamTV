@@ -20,16 +20,30 @@
 
 ## Giới thiệu
 
-**StreamTV** là trình phát truyền hình trực tuyến (IPTV) độc lập chạy gốc trên desktop, không dùng Electron hay trình duyệt nhúng. Giao diện được thiết kế theo phong cách **Obsidian Dark Native** (vẽ trực tiếp trên GPU bằng **GPUI**) và giải mã video phần cứng qua **libmpv**, giúp khởi động tức thì, tốn ít RAM và chuyển kênh cực nhanh.
+**StreamTV** là trình phát truyền hình trực tuyến (IPTV) độc lập chạy gốc trên desktop, không dùng Electron hay trình duyệt nhúng. Giao diện vẽ trực tiếp trên GPU bằng **GPUI** hỗ trợ **4 bộ giao diện (UI Presets)** chuyển đổi tức thì (`Obsidian Native`, `Flat Glass`, `Soft Matte`, `Tiling Minimal`) và giải mã video phần cứng qua **libmpv**, giúp khởi động tức thì, tốn ít RAM và chuyển kênh cực nhanh.
 
 > **Lưu ý**: StreamTV chỉ là trình phát phương tiện (player). Ứng dụng **không tích hợp sẵn** URL kênh truyền hình hay nội dung bản quyền — người dùng tự nhập danh sách phát (`.m3u`, `.m3u8`, `.txt`) hoặc tài khoản Xtream Codes hợp pháp của mình.
 
 ---
 
+## Ảnh chụp màn hình
+
+| **Obsidian Native** *(Mặc định)* | **Flat Glassmorphism** *(Adaptive / Obsidian / Midnight)* |
+| :---: | :---: |
+| ![Obsidian Native](screenshots/1.png) | ![Flat Glassmorphism](screenshots/2.png) |
+| **Soft Matte / Linear** *(EPG Timeline ngang dưới video)* | **Tiling Minimal** *(Catppuccin Mocha / Tokyo Night)* |
+| ![Soft Matte / Linear](screenshots/3.png) | ![Tiling Minimal](screenshots/4.png) |
+
+---
+
 ## Tính năng nổi bật
 
-### 1. Giao diện Obsidian Dark Native, Command Palette & Floating HUD
-- **Hệ thống giao diện tối tinh gọn**: sử dụng 4 tầng bề mặt tối (`#090B0E` → `#1F2532`), viền `1px` sắc nét, font chữ `Inter` kết hợp monospace `JetBrains Mono` cho huy hiệu chất lượng (`4K`/`FHD`/`HD`), mốc giờ EPG, thông số luồng và bộ đếm ghi hình.
+### 1. Hệ thống 4 UI Presets chuyển đổi trực tiếp, Command Palette & Floating HUD
+- **4 bộ giao diện (UI Presets) đổi tức thì** từ nút trên thanh tiêu đề, **Command Palette (`Ctrl+K`)** hoặc **Cài đặt → Giao diện** (tự lưu vào `settings.json`):
+  - **Obsidian Native**: giao diện desktop sắc nét kiểu Zed với 4 tầng bề mặt tối (`#090B0E` → `#1F2532`), thanh tiêu đề `40px`, danh sách kênh `290px`, Floating HUD và ngăn EPG bên phải `310px`.
+  - **Flat Glassmorphism**: các panel kính nổi bo góc `16px` cách lề `12px`, thanh nổi `48px` (`GPUI · Vulkan`) kèm 3 sắc độ **Adaptive / Obsidian / Midnight**, thanh điều khiển căn giữa với nút Play tròn trắng.
+  - **Soft Matte / Linear**: nền graphite phẳng tối giản nhấn Indigo, thanh tiêu đề dạng breadcrumb (`StreamTV / Tên kênh [720p25]`), danh sách kênh 1 dòng siêu gọn `250px` và **EPG Timeline ngang `205px`** ngay dưới khung video.
+  - **Tiling Minimal**: phong cách Linux Tiling WM với thanh trạng thái `32px` (`[STREAMTV::WM] ws:1`), lưới `75% / 25%` có viền focus, khung `CHANNELS (j/k)` đánh số monospace, `EPG & KEYBINDS` cùng bảng màu **Catppuccin Mocha / Tokyo Night** và điều hướng phím Vim (`j`/`k`/`Tab`).
 - **Thanh tiêu đề tùy chỉnh `40px` (3 cụm)**: logo **StreamTV GPUI**, nút ẩn/hiện danh sách kênh, bộ chọn Playlist kèm chấm trạng thái trực tuyến, thanh mở nhanh **Command Palette (`Ctrl+K`)**, nút **Thêm nguồn** nổi bật cùng cụm bật/tắt nhanh Quản lý kênh, Thông số luồng, Ngăn EPG, Ghim cửa sổ, PiP và Cài đặt.
 - **Command Palette (`Ctrl+K` / `Cmd+K`)**: tìm nhanh kênh truyền hình (hỗ trợ tiếng Việt không dấu, tên nhóm, số kênh) và thực thi các lệnh điều hướng ngay từ mọi màn hình bằng bàn phím (`↑`/`↓`/`Enter`/`Esc`).
 - **Danh sách kênh bên trái `290px`**: ô lọc nhanh, dải lọc **Tất cả / Yêu thích / Gần đây / Danh sách tùy chỉnh** và bộ lọc nhóm đóng/mở gọn; mỗi thẻ kênh hiển thị logo `36×36px` kèm thanh màu nhận diện dọc `2.5px`, huy hiệu chất lượng (`4K` Amber / `FHD` Cyan / `DRM` / `ACE`), tên chương trình đang phát + thanh tiến độ `2px`, sao yêu thích hiện khi rê chuột và chân thanh `28px` hiển thị trạng thái `libmpv` cùng số lượng kênh.
