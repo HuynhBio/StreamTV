@@ -174,13 +174,32 @@ impl Pal {
             UiPreset::Glass => {
                 let resolved_accent = if is_default_accent { 0x38BDF8 } else { accent };
                 let accent_hsla: Hsla = rgb(resolved_accent).into();
-                let (bg_hex, surf_hex, surf_alpha, hud_alpha) = match glass_tint {
-                    GlassTint::Obsidian => (0x080a0f_u32, 0x0c0e12_u32, 0.78_f32, 0.88_f32),
-                    GlassTint::Midnight => (0x090e1c_u32, 0x0f172a_u32, 0.72_f32, 0.84_f32),
-                    GlassTint::Adaptive => (0x0b0f18_u32, 0x12161e_u32, 0.68_f32, 0.82_f32),
+                let (bg_hex, surf_hex, surf2_hex, hover_hex, hud_alpha) = match glass_tint {
+                    GlassTint::Obsidian => (
+                        0x080a0f_u32,
+                        0x0e1117_u32,
+                        0x161b24_u32,
+                        0x1f2633_u32,
+                        0.86_f32,
+                    ),
+                    GlassTint::Midnight => (
+                        0x090e1c_u32,
+                        0x0f172a_u32,
+                        0x17223a_u32,
+                        0x21304f_u32,
+                        0.84_f32,
+                    ),
+                    GlassTint::Adaptive => (
+                        0x0b0f18_u32,
+                        0x131822_u32,
+                        0x1b2230_u32,
+                        0x252e40_u32,
+                        0.84_f32,
+                    ),
                 };
-                let surface = Hsla::from(rgb(surf_hex)).opacity(surf_alpha);
-                let hud = Hsla::from(rgb(surf_hex)).opacity(hud_alpha);
+                // Keep panels 100% opaque so only the gaps between panels are transparent.
+                let surface: Hsla = rgb(surf_hex).into();
+                let hud = surface.opacity(hud_alpha);
                 Self {
                     dark,
                     preset,
@@ -189,11 +208,11 @@ impl Pal {
                     layout,
                     bg: rgb(bg_hex).into(),
                     surface,
-                    surface2: hsla(0., 0., 1., 0.08),
-                    hover: hsla(0., 0., 1., 0.12),
+                    surface2: rgb(surf2_hex).into(),
+                    hover: rgb(hover_hex).into(),
                     hud,
-                    border: hsla(0., 0., 1., 0.09),
-                    border_strong: hsla(0., 0., 1., 0.16),
+                    border: hsla(0., 0., 1., 0.10),
+                    border_strong: hsla(0., 0., 1., 0.18),
                     border_active: accent_hsla.opacity(0.50),
                     text: rgb(0xf8fafc).into(),
                     text2: rgb(0xcbd5e1).into(),
@@ -204,7 +223,7 @@ impl Pal {
                     status_live: rgb(0x34d399).into(),
                     status_rec: rgb(0xfb7185).into(),
                     link: accent_hsla,
-                    chip: hsla(0., 0., 1., 0.07),
+                    chip: rgb(surf2_hex).into(),
                     chip_active_bg: accent_hsla.opacity(0.18),
                     chip_active_fg: accent_hsla,
                 }
@@ -354,6 +373,10 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         t.ring = p.accent;
         t.selection = p.accent.opacity(0.35);
         t.font_size = rem;
+        if matches!(preset, UiPreset::Glass | UiPreset::Tiling) {
+            t.tokens.background = transparent_black().into();
+            t.window_border = transparent_black();
+        }
     });
 }
 

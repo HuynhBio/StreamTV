@@ -44,9 +44,71 @@ pub struct UiState {
 }
 impl Global for UiState {}
 
+#[cfg(windows)]
+fn apply_transparent_frame(window: &Window, transparent: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DEFAULT: u32 = 0;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFFFFFF;
+
+    if let Ok(h) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(w) = h.as_raw()
+    {
+        let hwnd = w.hwnd.get();
+        let border_color = if transparent {
+            DWMWA_COLOR_NONE
+        } else {
+            DWMWA_COLOR_DEFAULT
+        };
+        let corner_pref = if transparent {
+            DWMWCP_DONOTROUND
+        } else {
+            DWMWCP_DEFAULT
+        };
+        // SAFETY: Valid live HWND owned by this window; DWM attributes are 4-byte DWORDs.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border_color).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner_pref).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_transparent_frame(_window: &Window, _transparent: bool) {}
+
 pub fn set_ui_preset(preset: UiPreset, window: &mut Window, cx: &mut App) {
     store::update_settings(|s| s.ui_preset = preset.id().into());
     apply_theme(Some(window), cx);
+    let transparent = matches!(preset, UiPreset::Glass | UiPreset::Tiling);
+    let bg_mode = if transparent {
+        WindowBackgroundAppearance::Transparent
+    } else {
+        WindowBackgroundAppearance::Opaque
+    };
+    window.set_background_appearance(bg_mode);
+    apply_transparent_frame(window, transparent);
     toast(cx, tf!("Preset: {0}", preset.label()));
     cx.refresh_windows();
 }
@@ -356,6 +418,8 @@ impl Shell {
         });
         crate::idle_inhibit::set_main_window(cx, window);
         crate::ui::pip::set_main_display(window, cx);
+        let init_transparent = matches!(pal(cx).preset, UiPreset::Glass | UiPreset::Tiling);
+        apply_transparent_frame(window, init_transparent);
 
         let _activation = cx.observe_window_activation(window, |_, window, cx| {
             if window.is_window_active() {
@@ -464,11 +528,14 @@ impl Render for Shell {
         let mini_total_h = mh + MINI_BAR_HEIGHT;
         let mini_resizing = self.mini_drag.is_some();
 
+        let transparent_gaps =
+            route == Route::Tv && matches!(p.preset, UiPreset::Glass | UiPreset::Tiling);
+
         div()
             .relative()
             .size_full()
             .font_family(UI_FONT)
-            .bg(p.bg)
+            .when(!transparent_gaps, |d| d.bg(p.bg))
             .text_color(p.text)
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
                 let Some(drag) = this.mini_drag else {
@@ -1827,7 +1894,8 @@ impl AppView {
                 .w_full()
                 .px(px(10.))
                 .bg(p.surface)
-                .border_b_1()
+                .rounded(px(6.))
+                .border_1()
                 .border_color(p.border)
                 .font_family(MONO_FONT)
                 .flex()
@@ -2669,7 +2737,14 @@ impl AppView {
                 .w_full()
                 .px(px(12.))
                 .pt(px(12.))
-                .bg(p.bg)
+                .when(self.route != Route::Tv, |d| d.bg(p.bg))
+                .child(wrapped)
+        } else if p.layout.tiling_wm {
+            div()
+                .w_full()
+                .px(px(8.))
+                .pt(px(8.))
+                .when(self.route != Route::Tv, |d| d.bg(p.bg))
                 .child(wrapped)
         } else {
             wrapped
@@ -2714,7 +2789,6 @@ impl AppView {
                     .w_full()
                     .p(px(8.))
                     .gap(px(8.))
-                    .bg(p.bg)
                     .flex()
                     .child(video_pane);
 
@@ -2828,11 +2902,6 @@ impl AppView {
                     .w_full()
                     .p(px(12.))
                     .gap(px(12.))
-                    .bg(linear_gradient(
-                        135.,
-                        linear_color_stop(p.bg, 0.),
-                        linear_color_stop(p.accent.opacity(0.08), 1.),
-                    ))
                     .flex();
                 if show_sidebar && !side_right {
                     row = row.child(self.tv_sidebar.clone()).child(video_pane);

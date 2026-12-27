@@ -130,11 +130,18 @@ fn main() {
             player::controller::init(cx);
             perf::mark("player init");
 
+            let init_preset = ui::UiPreset::from_id(&s.ui_preset);
+            let window_background = if matches!(init_preset, ui::UiPreset::Glass | ui::UiPreset::Tiling) {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            };
             let (window_bounds, display_id) = saved_window_placement(cx);
             let opts = WindowOptions {
                 app_id: Some("streamtv".into()),
                 window_bounds: Some(window_bounds),
                 display_id,
+                window_background,
                 titlebar: Some(TitlebarOptions {
                     title: Some("StreamTV".into()),
                     appears_transparent: true,

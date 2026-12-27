@@ -173,7 +173,7 @@ impl Render for TvSidebar {
         let is_tiling = p.preset == UiPreset::Tiling;
 
         div()
-            .when(is_tiling, |d| d.size_full())
+            .when(is_tiling, |d| d.size_full().rounded(px(5.)))
             .when(!is_tiling, |d| {
                 d.w(p.layout.sidebar_w).flex_none().h_full()
             })
@@ -227,7 +227,12 @@ impl Render for TvSidebar {
                     .p(px(8.))
                     .border_b_1()
                     .border_color(p.border)
-                    .child(Input::new(&search_input)),
+                    .child(
+                        div()
+                            .rounded(px(6.))
+                            .bg(p.bg)
+                            .child(Input::new(&search_input)),
+                    ),
             )
             // Category Pills Row + Collapsible Group Filter
             .child(
@@ -1030,6 +1035,7 @@ impl Render for TvSidebar {
                         .h(px(28.))
                         .flex_none()
                         .px(px(10.))
+                        .when(is_glass, |f| f.rounded_b(px(15.)))
                         .bg(if is_glass { p.surface2 } else { p.bg })
                         .border_t_1()
                         .border_color(p.border)

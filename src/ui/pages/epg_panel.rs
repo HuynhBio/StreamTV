@@ -242,6 +242,7 @@ impl Render for TvEpgPanel {
 
             return div()
                 .size_full()
+                .rounded(px(5.))
                 .bg(p.surface)
                 .font_family(MONO_FONT)
                 .flex()

@@ -187,10 +187,17 @@ impl Render for PlayerView {
         let mini = !compact_chrome && self.mini_flag.get();
         let ui = *cx.global::<crate::ui::app::UiState>();
         let p = pal(cx);
+        let corner_r = if compact_chrome || mini || ui.fullscreen || ui.compact {
+            px(0.)
+        } else {
+            p.layout.panel_radius
+        };
+        let img_corners = Corners::all(corner_r);
 
         let surface = div()
             .absolute()
             .inset_0()
+            .rounded(corner_r)
             .bg(black())
             .child(
                 canvas(
@@ -257,7 +264,7 @@ impl Render for PlayerView {
                                 )
                             };
                             let clip = snap(bounds.intersect(&picture_area));
-                            let _ = window.paint_image(clip, image, Corners::default(), f, 0, false);
+                            let _ = window.paint_image(clip, image, img_corners, f, 0, false);
                         }
                     },
                 )
@@ -275,8 +282,19 @@ impl Render for PlayerView {
             })
             .relative()
             .size_full()
+            .rounded(corner_r)
             .overflow_hidden()
             .bg(black())
+            .when(corner_r > px(0.) && p.preset == UiPreset::Glass, |d| {
+                d.border_1().border_color(p.border_strong)
+            })
+            .when(corner_r > px(0.) && p.preset == UiPreset::Tiling, |d| {
+                d.border(px(1.5)).border_color(if ui.tiling_focus == 0 {
+                    p.accent
+                } else {
+                    p.border
+                })
+            })
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.hovering = *hovered;
                 if *hovered {
@@ -448,6 +466,7 @@ impl Render for PlayerView {
                 div()
                     .absolute()
                     .inset_0()
+                    .rounded(corner_r)
                     .bg(hsla(0., 0., 0., 0.72))
                     .flex()
                     .flex_col()
@@ -513,6 +532,7 @@ impl Render for PlayerView {
                         .left_0()
                         .right_0()
                         .h(px(96.))
+                        .rounded_t(corner_r)
                         .bg(linear_gradient(
                             180.,
                             linear_color_stop(hsla(0., 0., 0., 0.70), 0.),
@@ -526,6 +546,7 @@ impl Render for PlayerView {
                         .left_0()
                         .right_0()
                         .h(px(156.))
+                        .rounded_b(corner_r)
                         .bg(linear_gradient(
                             180.,
                             linear_color_stop(hsla(0., 0., 0., 0.), 0.),
