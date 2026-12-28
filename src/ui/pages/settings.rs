@@ -5,6 +5,7 @@ use crate::shortcuts::{self, Action, Category, KeyBind};
 use crate::store::{self, Settings};
 use crate::ui::widgets::*;
 use crate::ui::*;
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,12 @@ pub struct SettingsPage {
     color_border: Entity<InputState>,
     color_text: Entity<InputState>,
     color_accent: Entity<InputState>,
+    picker_bg: Entity<ColorPickerState>,
+    picker_surface: Entity<ColorPickerState>,
+    picker_surface2: Entity<ColorPickerState>,
+    picker_border: Entity<ColorPickerState>,
+    picker_text: Entity<ColorPickerState>,
+    picker_accent: Entity<ColorPickerState>,
     proxy_input: Entity<InputState>,
     udpxy_input: Entity<InputState>,
     acestream_url_input: Entity<InputState>,
@@ -106,12 +113,24 @@ impl SettingsPage {
                 })
             };
 
+        let cur_pal = pal(cx);
+        let make_color_picker = |val: Hsla, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(val))
+        };
+
         let color_bg = make_color_input(s.custom_colors.bg, window, cx);
         let color_surface = make_color_input(s.custom_colors.surface, window, cx);
         let color_surface2 = make_color_input(s.custom_colors.surface2, window, cx);
         let color_border = make_color_input(s.custom_colors.border, window, cx);
         let color_text = make_color_input(s.custom_colors.text, window, cx);
         let color_accent = make_color_input(s.custom_colors.accent, window, cx);
+
+        let picker_bg = make_color_picker(cur_pal.bg, window, cx);
+        let picker_surface = make_color_picker(cur_pal.surface, window, cx);
+        let picker_surface2 = make_color_picker(cur_pal.surface2, window, cx);
+        let picker_border = make_color_picker(cur_pal.border, window, cx);
+        let picker_text = make_color_picker(cur_pal.text, window, cx);
+        let picker_accent = make_color_picker(cur_pal.accent, window, cx);
 
         let proxy_input = make_input(
             s.proxy.clone(),
@@ -276,18 +295,19 @@ impl SettingsPage {
             },
         ));
 
-        for (slot, entity) in [
-            (ColorSlot::Bg, &color_bg),
-            (ColorSlot::Surface, &color_surface),
-            (ColorSlot::Surface2, &color_surface2),
-            (ColorSlot::Border, &color_border),
-            (ColorSlot::Text, &color_text),
-            (ColorSlot::Accent, &color_accent),
+        for (slot, input_entity, picker_entity) in [
+            (ColorSlot::Bg, &color_bg, &picker_bg),
+            (ColorSlot::Surface, &color_surface, &picker_surface),
+            (ColorSlot::Surface2, &color_surface2, &picker_surface2),
+            (ColorSlot::Border, &color_border, &picker_border),
+            (ColorSlot::Text, &color_text, &picker_text),
+            (ColorSlot::Accent, &color_accent, &picker_accent),
         ] {
+            let picker_for_input = picker_entity.clone();
             subs.push(cx.subscribe_in(
-                entity,
+                input_entity,
                 window,
-                move |_, st, ev: &InputEvent, window, cx| {
+                move |this: &mut Self, st, ev: &InputEvent, window, cx| {
                     if !matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                         return;
                     }
@@ -295,6 +315,7 @@ impl SettingsPage {
                     if raw.is_empty() {
                         store::update_settings(|s| slot.set(&mut s.custom_colors, None));
                         apply_theme(Some(window), cx);
+                        this.sync_color_inputs(window, cx);
                         cx.refresh_windows();
                         return;
                     }
@@ -304,11 +325,33 @@ impl SettingsPage {
                             st.update(cx, |i, cx| i.set_value(formatted, window, cx));
                         }
                         store::update_settings(|s| slot.set(&mut s.custom_colors, Some(hex)));
+                        picker_for_input.update(cx, |p, cx| p.set_value(rgb(hex), window, cx));
                         apply_theme(Some(window), cx);
                         cx.refresh_windows();
                     } else if matches!(ev, InputEvent::PressEnter { .. }) {
                         toast(cx, t("Invalid hex color (use #RRGGBB)"));
                     }
+                },
+            ));
+
+            let input_for_picker = input_entity.clone();
+            subs.push(cx.subscribe_in(
+                picker_entity,
+                window,
+                move |_, _, ev: &ColorPickerEvent, window, cx| {
+                    let ColorPickerEvent::Change(Some(color)) = ev else {
+                        return;
+                    };
+                    let hex = hsla_to_hex(*color);
+                    let cur = store::settings_snapshot();
+                    if slot.get(&cur.custom_colors) == Some(hex) {
+                        return;
+                    }
+                    store::update_settings(|s| slot.set(&mut s.custom_colors, Some(hex)));
+                    let formatted = store::format_hex_color(hex);
+                    input_for_picker.update(cx, |i, cx| i.set_value(formatted, window, cx));
+                    apply_theme(Some(window), cx);
+                    cx.refresh_windows();
                 },
             ));
         }
@@ -324,6 +367,12 @@ impl SettingsPage {
             color_border,
             color_text,
             color_accent,
+            picker_bg,
+            picker_surface,
+            picker_surface2,
+            picker_border,
+            picker_text,
+            picker_accent,
             proxy_input,
             udpxy_input,
             acestream_url_input,
@@ -344,19 +393,46 @@ impl SettingsPage {
     fn sync_color_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let snap = store::settings_snapshot();
         let c = &snap.custom_colors;
-        for (slot, entity) in [
-            (ColorSlot::Bg, &self.color_bg),
-            (ColorSlot::Surface, &self.color_surface),
-            (ColorSlot::Surface2, &self.color_surface2),
-            (ColorSlot::Border, &self.color_border),
-            (ColorSlot::Text, &self.color_text),
-            (ColorSlot::Accent, &self.color_accent),
+        let cur_pal = pal(cx);
+        for (slot, entity, picker, resolved) in [
+            (ColorSlot::Bg, &self.color_bg, &self.picker_bg, cur_pal.bg),
+            (
+                ColorSlot::Surface,
+                &self.color_surface,
+                &self.picker_surface,
+                cur_pal.surface,
+            ),
+            (
+                ColorSlot::Surface2,
+                &self.color_surface2,
+                &self.picker_surface2,
+                cur_pal.surface2,
+            ),
+            (
+                ColorSlot::Border,
+                &self.color_border,
+                &self.picker_border,
+                cur_pal.border,
+            ),
+            (
+                ColorSlot::Text,
+                &self.color_text,
+                &self.picker_text,
+                cur_pal.text,
+            ),
+            (
+                ColorSlot::Accent,
+                &self.color_accent,
+                &self.picker_accent,
+                cur_pal.accent,
+            ),
         ] {
             let txt = slot
                 .get(c)
                 .map(store::format_hex_color)
                 .unwrap_or_default();
             entity.update(cx, |i, cx| i.set_value(txt, window, cx));
+            picker.update(cx, |p, cx| p.set_value(resolved, window, cx));
         }
         cx.notify();
     }
@@ -552,8 +628,8 @@ impl SettingsPage {
                                 s.accent = hex;
                                 s.custom_colors.accent = None;
                             });
-                            this.sync_color_inputs(window, cx);
                             apply_theme(Some(window), cx);
+                            this.sync_color_inputs(window, cx);
                             app_icon::apply_with_window(Some(window), cx);
                             cx.refresh_windows();
                         }))
@@ -561,16 +637,52 @@ impl SettingsPage {
             cx,
         ));
 
-        // Custom Colors card: Community Color Schemes + 6 Hex Pickers + Export/Import JSON
+        // Custom Colors card: Community Color Schemes + 6 Visual ColorPickers & Hex Inputs + Export/Import JSON
         let custom = s.custom_colors.clone();
         let has_custom = !custom.is_empty();
-        let color_rows: [(&'static str, ColorSlot, Entity<InputState>, Hsla); 6] = [
-            ("Background", ColorSlot::Bg, self.color_bg.clone(), p.bg),
-            ("Surface", ColorSlot::Surface, self.color_surface.clone(), p.surface),
-            ("Elevated", ColorSlot::Surface2, self.color_surface2.clone(), p.surface2),
-            ("Border", ColorSlot::Border, self.color_border.clone(), p.border),
-            ("Text", ColorSlot::Text, self.color_text.clone(), p.text),
-            ("Accent", ColorSlot::Accent, self.color_accent.clone(), p.accent),
+        let color_rows = [
+            (
+                "Background",
+                ColorSlot::Bg,
+                self.color_bg.clone(),
+                self.picker_bg.clone(),
+                p.bg,
+            ),
+            (
+                "Surface",
+                ColorSlot::Surface,
+                self.color_surface.clone(),
+                self.picker_surface.clone(),
+                p.surface,
+            ),
+            (
+                "Elevated",
+                ColorSlot::Surface2,
+                self.color_surface2.clone(),
+                self.picker_surface2.clone(),
+                p.surface2,
+            ),
+            (
+                "Border",
+                ColorSlot::Border,
+                self.color_border.clone(),
+                self.picker_border.clone(),
+                p.border,
+            ),
+            (
+                "Text",
+                ColorSlot::Text,
+                self.color_text.clone(),
+                self.picker_text.clone(),
+                p.text,
+            ),
+            (
+                "Accent",
+                ColorSlot::Accent,
+                self.color_accent.clone(),
+                self.picker_accent.clone(),
+                p.accent,
+            ),
         ];
 
         col = col.child(
@@ -632,8 +744,8 @@ impl SettingsPage {
                                         store::update_settings(|s| {
                                             s.custom_colors = store::CustomColors::default();
                                         });
-                                        this.sync_color_inputs(window, cx);
                                         apply_theme(Some(window), cx);
+                                        this.sync_color_inputs(window, cx);
                                         toast(cx, t("Custom colors reset to preset defaults"));
                                         cx.refresh_windows();
                                     })),
@@ -677,8 +789,8 @@ impl SettingsPage {
                                     store::update_settings(|s| {
                                         s.custom_colors = store::CustomColors::default();
                                     });
-                                    this.sync_color_inputs(window, cx);
                                     apply_theme(Some(window), cx);
+                                    this.sync_color_inputs(window, cx);
                                     cx.refresh_windows();
                                 })),
                         )
@@ -736,114 +848,136 @@ impl SettingsPage {
                                     store::update_settings(|s| {
                                         s.custom_colors = scheme.to_custom_colors();
                                     });
-                                    this.sync_color_inputs(window, cx);
                                     apply_theme(Some(window), cx);
+                                    this.sync_color_inputs(window, cx);
                                     cx.refresh_windows();
                                 }))
                         })),
                 )
-                // Row 2: 6 Individual Hex Color Pickers
+                // Row 2: 6 Visual Color Pickers + Manual Hex Inputs
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap(px(10.))
-                        .children(color_rows.into_iter().map(|(lbl, slot, input, resolved)| {
-                            let is_overridden = slot.get(&custom).is_some();
-                            let resolved_hex = store::format_hex_color(hsla_to_hex(resolved));
-                            div()
-                                .w(px(210.))
-                                .p(px(8.))
-                                .rounded(px(6.))
-                                .bg(p.bg)
-                                .border_1()
-                                .border_color(if is_overridden {
-                                    p.border_active
-                                } else {
-                                    p.border
-                                })
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .size(px(16.))
-                                                        .flex_none()
-                                                        .rounded(px(4.))
-                                                        .bg(resolved)
-                                                        .border_1()
-                                                        .border_color(p.border_strong),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(p.text)
-                                                        .child(t(lbl).to_string()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .child(
-                                                    div()
-                                                        .font_family(MONO_FONT)
-                                                        .text_size(px(10.))
-                                                        .text_color(p.text3)
-                                                        .child(resolved_hex),
-                                                )
-                                                .when(is_overridden, |r| {
-                                                    r.child(
+                        .children(color_rows.into_iter().map(
+                            |(lbl, slot, input, picker, resolved)| {
+                                let is_overridden = slot.get(&custom).is_some();
+                                let resolved_hex = store::format_hex_color(hsla_to_hex(resolved));
+                                let featured = vec![
+                                    rgb(0x090B0E).into(),
+                                    rgb(0x11141A).into(),
+                                    rgb(0x171B24).into(),
+                                    rgb(0x1F2532).into(),
+                                    rgb(0x282A36).into(),
+                                    rgb(0x2E3440).into(),
+                                    rgb(0x38BDF8).into(),
+                                    rgb(0x6366F1).into(),
+                                    rgb(0x5E6AD2).into(),
+                                    rgb(0x10B981).into(),
+                                    rgb(0xF59E0B).into(),
+                                    rgb(0xEF4444).into(),
+                                ];
+                                div()
+                                    .w(px(230.))
+                                    .p(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(if is_overridden {
+                                        p.border_active
+                                    } else {
+                                        p.border
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .child(t(lbl).to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
                                                         div()
-                                                            .id(SharedString::from(format!(
-                                                                "clr-rst-{lbl}"
-                                                            )))
-                                                            .size(px(16.))
-                                                            .rounded(px(4.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .cursor_pointer()
-                                                            .hover(move |st| st.bg(p.hover))
-                                                            .child(
-                                                                icon("x")
-                                                                    .size(px(10.))
-                                                                    .text_color(p.text2),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    store::update_settings(|s| {
-                                                                        slot.set(
-                                                                            &mut s.custom_colors,
-                                                                            None,
-                                                                        );
-                                                                    });
-                                                                    this.sync_color_inputs(
-                                                                        window, cx,
-                                                                    );
-                                                                    apply_theme(Some(window), cx);
-                                                                    cx.refresh_windows();
-                                                                },
-                                                            )),
+                                                            .font_family(MONO_FONT)
+                                                            .text_size(px(10.))
+                                                            .text_color(p.text3)
+                                                            .child(resolved_hex),
                                                     )
-                                                }),
-                                        ),
-                                )
-                                .child(div().font_family(MONO_FONT).child(Input::new(&input)))
-                        })),
+                                                    .when(is_overridden, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "clr-rst-{lbl}"
+                                                                )))
+                                                                .size(px(16.))
+                                                                .rounded(px(4.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(move |st| st.bg(p.hover))
+                                                                .child(
+                                                                    icon("x")
+                                                                        .size(px(10.))
+                                                                        .text_color(p.text2),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        store::update_settings(
+                                                                            |s| {
+                                                                                slot.set(
+                                                                                    &mut s.custom_colors,
+                                                                                    None,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        apply_theme(
+                                                                            Some(window),
+                                                                            cx,
+                                                                        );
+                                                                        this.sync_color_inputs(
+                                                                            window, cx,
+                                                                        );
+                                                                        cx.refresh_windows();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                ColorPicker::new(&picker)
+                                                    .featured_colors(featured),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(MONO_FONT)
+                                                    .child(Input::new(&input)),
+                                            ),
+                                    )
+                            },
+                        )),
                 )
                 // Row 3: Export / Import Theme JSON
                 .child(
