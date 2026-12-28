@@ -1049,7 +1049,11 @@ impl Render for PlayerView {
                 } else {
                     String::new()
                 };
-                (cur.title.clone(), sub, if is_live { 1.0 } else { 0.0 })
+                (
+                    SharedString::from(cur.title.clone()),
+                    sub,
+                    if is_live { 1.0 } else { 0.0 },
+                )
             };
 
             let next_prog_hint = now_next.next.as_ref().map(|nx| {

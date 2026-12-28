@@ -1043,23 +1043,25 @@ impl Render for TvSidebar {
                                                             now_prog
                                                                 .map(|pr| pr.title.clone())
                                                                 .unwrap_or_else(|| {
-                                                                    if ch.stream_count > 1 {
-                                                                        format!(
-                                                                            "#{} · {} · {}",
-                                                                            ch.number,
-                                                                            ch.group_name,
-                                                                            tf!(
-                                                                                "{0} src",
-                                                                                ch.stream_count
+                                                                    SharedString::from(
+                                                                        if ch.stream_count > 1 {
+                                                                            format!(
+                                                                                "#{} · {} · {}",
+                                                                                ch.number,
+                                                                                ch.group_name,
+                                                                                tf!(
+                                                                                    "{0} src",
+                                                                                    ch.stream_count
+                                                                                )
                                                                             )
-                                                                        )
-                                                                    } else {
-                                                                        format!(
-                                                                            "#{} · {}",
-                                                                            ch.number,
-                                                                            ch.group_name
-                                                                        )
-                                                                    }
+                                                                        } else {
+                                                                            format!(
+                                                                                "#{} · {}",
+                                                                                ch.number,
+                                                                                ch.group_name
+                                                                            )
+                                                                        },
+                                                                    )
                                                                 }),
                                                         ),
                                                 )

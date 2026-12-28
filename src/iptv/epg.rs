@@ -528,7 +528,7 @@ pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
                             channel_id: ch,
                             start_ts: start,
                             stop_ts: stop.max(start),
-                            title: String::new(),
+                            title: gpui_kit::SharedString::default(),
                             description: None,
                             category: None,
                         });
@@ -596,7 +596,7 @@ pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
                                     if let Some(p) = &mut cur_prog
                                         && p.title.is_empty()
                                     {
-                                        p.title = text;
+                                        p.title = text.into();
                                     }
                                 }
                                 TextField::Desc => {
@@ -1004,7 +1004,7 @@ pub(crate) fn save_parsed_epg_in(
                 norm_epg_key(&p.channel_id),
                 p.start_ts,
                 p.stop_ts,
-                p.title,
+                p.title.as_ref(),
                 fold_vietnamese(&p.title),
                 p.description,
                 p.category,
@@ -1743,7 +1743,7 @@ mod tests {
                         channel_id: "vtv1".into(),
                         start_ts: now_ts - 600,
                         stop_ts: now_ts + 600,
-                        title: format!("Live {i}"),
+                        title: format!("Live {i}").into(),
                         description: None,
                         category: None,
                     },
