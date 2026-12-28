@@ -106,7 +106,7 @@ pub const COLOR_SCHEMES: &[ColorScheme] = &[
     },
 ];
 
-/// Portable JSON schema for exporting and importing custom StreamTV color themes.
+/// Portable JSON schema for exporting and importing custom StreamTV UI layouts & color themes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThemeExportFile {
     pub version: u32,
@@ -114,6 +114,10 @@ pub struct ThemeExportFile {
     pub name: String,
     #[serde(default)]
     pub ui_preset: Option<String>,
+    #[serde(default)]
+    pub glass_tint: Option<String>,
+    #[serde(default)]
+    pub tiling_palette: Option<String>,
     pub colors: CustomColors,
 }
 

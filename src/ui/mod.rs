@@ -417,11 +417,24 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
             .unwrap_or(true),
         _ => true,
     };
-    let preset = UiPreset::from_id(&s.ui_preset);
-    let glass_tint = GlassTint::from_id(&s.glass_tint);
-    let tiling_palette = TilingPalette::from_id(&s.tiling_palette);
+    let active_custom = s.active_custom_layout_ref();
+    let preset = UiPreset::from_id(
+        active_custom
+            .map(|l| l.base_preset.as_str())
+            .unwrap_or(&s.ui_preset),
+    );
+    let glass_tint = GlassTint::from_id(
+        active_custom
+            .map(|l| l.glass_tint.as_str())
+            .unwrap_or(&s.glass_tint),
+    );
+    let tiling_palette = TilingPalette::from_id(
+        active_custom
+            .map(|l| l.tiling_palette.as_str())
+            .unwrap_or(&s.tiling_palette),
+    );
     let mut p = Pal::new(dark, s.accent, preset, glass_tint, tiling_palette);
-    p.apply_custom_colors(&s.custom_colors);
+    p.apply_custom_colors(&s.effective_custom_colors());
     cx.set_global(p);
     let rem = rem_size_for_scale(s.ui_scale);
     gpui_kit::component::Theme::change(

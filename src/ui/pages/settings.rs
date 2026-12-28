@@ -118,12 +118,13 @@ impl SettingsPage {
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(val))
         };
 
-        let color_bg = make_color_input(s.custom_colors.bg, window, cx);
-        let color_surface = make_color_input(s.custom_colors.surface, window, cx);
-        let color_surface2 = make_color_input(s.custom_colors.surface2, window, cx);
-        let color_border = make_color_input(s.custom_colors.border, window, cx);
-        let color_text = make_color_input(s.custom_colors.text, window, cx);
-        let color_accent = make_color_input(s.custom_colors.accent, window, cx);
+        let eff_colors = s.effective_custom_colors();
+        let color_bg = make_color_input(eff_colors.bg, window, cx);
+        let color_surface = make_color_input(eff_colors.surface, window, cx);
+        let color_surface2 = make_color_input(eff_colors.surface2, window, cx);
+        let color_border = make_color_input(eff_colors.border, window, cx);
+        let color_text = make_color_input(eff_colors.text, window, cx);
+        let color_accent = make_color_input(eff_colors.accent, window, cx);
 
         let picker_bg = make_color_picker(cur_pal.bg, window, cx);
         let picker_surface = make_color_picker(cur_pal.surface, window, cx);
@@ -313,7 +314,14 @@ impl SettingsPage {
                     }
                     let raw = st.read(cx).value().trim().to_string();
                     if raw.is_empty() {
-                        store::update_settings(|s| slot.set(&mut s.custom_colors, None));
+                        store::update_settings(|s| {
+                            if let Some(active_id) = s.active_custom_layout.as_deref()
+                                && let Some(l) =
+                                    s.custom_layouts.iter_mut().find(|l| l.id == active_id)
+                            {
+                                slot.set(&mut l.colors, None);
+                            }
+                        });
                         apply_theme(Some(window), cx);
                         this.sync_color_inputs(window, cx);
                         cx.refresh_windows();
@@ -324,9 +332,21 @@ impl SettingsPage {
                         if raw != formatted {
                             st.update(cx, |i, cx| i.set_value(formatted, window, cx));
                         }
-                        store::update_settings(|s| slot.set(&mut s.custom_colors, Some(hex)));
+                        let mut created_name: Option<String> = None;
+                        store::update_settings(|s| {
+                            let base_lbl = UiPreset::from_id(&s.ui_preset).short_label();
+                            let (layout, created) =
+                                s.ensure_active_custom_layout(base_lbl, "Custom");
+                            slot.set(&mut layout.colors, Some(hex));
+                            if created {
+                                created_name = Some(layout.name.clone());
+                            }
+                        });
                         picker_for_input.update(cx, |p, cx| p.set_value(rgb(hex), window, cx));
                         apply_theme(Some(window), cx);
+                        if let Some(name) = created_name {
+                            toast(cx, tf!("Created custom layout: {0}", name));
+                        }
                         cx.refresh_windows();
                     } else if matches!(ev, InputEvent::PressEnter { .. }) {
                         toast(cx, t("Invalid hex color (use #RRGGBB)"));
@@ -344,13 +364,25 @@ impl SettingsPage {
                     };
                     let hex = hsla_to_hex(*color);
                     let cur = store::settings_snapshot();
-                    if slot.get(&cur.custom_colors) == Some(hex) {
+                    let eff = cur.effective_custom_colors();
+                    if slot.get(&eff) == Some(hex) {
                         return;
                     }
-                    store::update_settings(|s| slot.set(&mut s.custom_colors, Some(hex)));
+                    let mut created_name: Option<String> = None;
+                    store::update_settings(|s| {
+                        let base_lbl = UiPreset::from_id(&s.ui_preset).short_label();
+                        let (layout, created) = s.ensure_active_custom_layout(base_lbl, "Custom");
+                        slot.set(&mut layout.colors, Some(hex));
+                        if created {
+                            created_name = Some(layout.name.clone());
+                        }
+                    });
                     let formatted = store::format_hex_color(hex);
                     input_for_picker.update(cx, |i, cx| i.set_value(formatted, window, cx));
                     apply_theme(Some(window), cx);
+                    if let Some(name) = created_name {
+                        toast(cx, tf!("Created custom layout: {0}", name));
+                    }
                     cx.refresh_windows();
                 },
             ));
@@ -392,7 +424,8 @@ impl SettingsPage {
 
     fn sync_color_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let snap = store::settings_snapshot();
-        let c = &snap.custom_colors;
+        let eff = snap.effective_custom_colors();
+        let c = &eff;
         let cur_pal = pal(cx);
         for (slot, entity, picker, resolved) in [
             (ColorSlot::Bg, &self.color_bg, &self.picker_bg, cur_pal.bg),
@@ -510,27 +543,123 @@ impl SettingsPage {
         let cur_glass = GlassTint::from_id(&s.glass_tint);
         let cur_tiling = TilingPalette::from_id(&s.tiling_palette);
 
-        // UI Preset selector (Obsidian Native, Flat Glassmorphism, Soft Matte, Tiling Minimal)
+        // UI Preset selector (Built-in presets + user Custom Layouts)
+        let active_custom_id = s.active_custom_layout.clone();
+        let custom_layouts = s.custom_layouts.clone();
         col = col.child(setting_row(
             t("UI Preset"),
             Some(t(
-                "Switch between Obsidian Native, Flat Glassmorphism, Soft Matte, and Tiling Minimal",
+                "Switch between built-in layouts or your custom color layouts (editing colors automatically creates a new custom layout)",
             )),
             div()
                 .flex()
                 .flex_wrap()
+                .items_center()
                 .gap_2()
                 .children(UiPreset::ALL.iter().copied().map(|preset| {
-                    let active = cur_preset == preset;
-                    choice_btn(
-                        SharedString::from(format!("preset-{}", preset.id())),
-                        preset.label(),
-                        active,
-                        cx,
-                        move |window, cx| {
+                    let active = active_custom_id.is_none() && cur_preset == preset;
+                    div()
+                        .id(SharedString::from(format!("preset-{}", preset.id())))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(p.layout.btn_radius)
+                        .border_1()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .when(active, |d| {
+                            d.bg(p.accent.opacity(0.15))
+                                .border_color(p.border_active)
+                                .text_color(p.accent)
+                        })
+                        .when(!active, |d| {
+                            d.bg(p.surface2)
+                                .border_color(p.border)
+                                .text_color(p.text2)
+                                .hover(move |st| {
+                                    st.bg(p.hover)
+                                        .border_color(p.border_strong)
+                                        .text_color(p.text)
+                                })
+                        })
+                        .child(preset.label())
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             crate::ui::app::set_ui_preset(preset, window, cx);
-                        },
-                    )
+                            this.sync_color_inputs(window, cx);
+                        }))
+                }))
+                .children(custom_layouts.into_iter().map(|cl| {
+                    let active = active_custom_id.as_deref() == Some(cl.id.as_str());
+                    let id_sel = cl.id.clone();
+                    let id_del = cl.id.clone();
+                    let dot_col = cl
+                        .colors
+                        .accent
+                        .map(|h| Hsla::from(rgb(h)))
+                        .unwrap_or(p.accent);
+                    div()
+                        .id(SharedString::from(format!("clayout-{}", cl.id)))
+                        .pl(px(9.))
+                        .pr(px(5.))
+                        .py(px(4.))
+                        .rounded(p.layout.btn_radius)
+                        .border_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .when(active, |d| {
+                            d.bg(p.accent.opacity(0.15))
+                                .border_color(p.border_active)
+                                .text_color(p.accent)
+                        })
+                        .when(!active, |d| {
+                            d.bg(p.surface2)
+                                .border_color(p.border)
+                                .text_color(p.text2)
+                                .hover(move |st| {
+                                    st.bg(p.hover)
+                                        .border_color(p.border_strong)
+                                        .text_color(p.text)
+                                })
+                        })
+                        .child(div().size(px(7.)).rounded_full().bg(dot_col))
+                        .child(cl.name)
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("clayout-del-{}", cl.id)))
+                                .size(px(16.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(move |st| st.bg(p.hover))
+                                .child(icon("x").size(px(10.)).text_color(p.text3))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let mut next_base: Option<UiPreset> = None;
+                                    store::update_settings(|s| {
+                                        let was_active =
+                                            s.active_custom_layout.as_deref() == Some(&id_del);
+                                        if s.delete_custom_layout(&id_del) && was_active {
+                                            next_base = Some(UiPreset::from_id(&s.ui_preset));
+                                        }
+                                    });
+                                    if let Some(base) = next_base {
+                                        crate::ui::app::set_ui_preset(base, window, cx);
+                                    } else {
+                                        apply_theme(Some(window), cx);
+                                    }
+                                    this.sync_color_inputs(window, cx);
+                                    cx.refresh_windows();
+                                })),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            crate::ui::app::set_custom_layout(&id_sel, window, cx);
+                            this.sync_color_inputs(window, cx);
+                        }))
                 })),
             cx,
         ));
@@ -626,7 +755,12 @@ impl SettingsPage {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             store::update_settings(|s| {
                                 s.accent = hex;
-                                s.custom_colors.accent = None;
+                                if let Some(active_id) = s.active_custom_layout.as_deref()
+                                    && let Some(l) =
+                                        s.custom_layouts.iter_mut().find(|l| l.id == active_id)
+                                {
+                                    l.colors.accent = None;
+                                }
                             });
                             apply_theme(Some(window), cx);
                             this.sync_color_inputs(window, cx);
@@ -638,7 +772,7 @@ impl SettingsPage {
         ));
 
         // Custom Colors card: Community Color Schemes + 6 Visual ColorPickers & Hex Inputs + Export/Import JSON
-        let custom = s.custom_colors.clone();
+        let custom = s.effective_custom_colors();
         let has_custom = !custom.is_empty();
         let color_rows = [
             (
@@ -688,7 +822,7 @@ impl SettingsPage {
         col = col.child(
             div()
                 .p_4()
-                .rounded(px(8.))
+                .rounded(p.layout.card_radius)
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -730,7 +864,7 @@ impl SettingsPage {
                                     .id("colors-reset-all")
                                     .px(px(10.))
                                     .py(px(4.))
-                                    .rounded(px(6.))
+                                    .rounded(p.layout.btn_radius)
                                     .bg(p.surface2)
                                     .border_1()
                                     .border_color(p.border)
@@ -742,7 +876,15 @@ impl SettingsPage {
                                     .child(t("Reset colors").to_string())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         store::update_settings(|s| {
-                                            s.custom_colors = store::CustomColors::default();
+                                            if let Some(active_id) =
+                                                s.active_custom_layout.as_deref()
+                                                && let Some(l) = s
+                                                    .custom_layouts
+                                                    .iter_mut()
+                                                    .find(|l| l.id == active_id)
+                                            {
+                                                l.colors = store::CustomColors::default();
+                                            }
                                         });
                                         apply_theme(Some(window), cx);
                                         this.sync_color_inputs(window, cx);
@@ -764,7 +906,7 @@ impl SettingsPage {
                                 .id("scheme-default")
                                 .px(px(10.))
                                 .py(px(5.))
-                                .rounded(px(6.))
+                                .rounded(p.layout.btn_radius)
                                 .border_1()
                                 .cursor_pointer()
                                 .text_size(px(11.5))
@@ -785,13 +927,9 @@ impl SettingsPage {
                                         })
                                 })
                                 .child(t("Default").to_string())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    store::update_settings(|s| {
-                                        s.custom_colors = store::CustomColors::default();
-                                    });
-                                    apply_theme(Some(window), cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    crate::ui::app::set_ui_preset(cur_preset, window, cx);
                                     this.sync_color_inputs(window, cx);
-                                    cx.refresh_windows();
                                 })),
                         )
                         .children(COLOR_SCHEMES.iter().copied().map(|scheme| {
@@ -800,7 +938,7 @@ impl SettingsPage {
                                 .id(SharedString::from(format!("scheme-{}", scheme.id)))
                                 .px(px(10.))
                                 .py(px(5.))
-                                .rounded(px(6.))
+                                .rounded(p.layout.btn_radius)
                                 .border_1()
                                 .cursor_pointer()
                                 .flex()
@@ -845,11 +983,22 @@ impl SettingsPage {
                                 )
                                 .child(scheme.name)
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    let mut created_name: Option<String> = None;
                                     store::update_settings(|s| {
-                                        s.custom_colors = scheme.to_custom_colors();
+                                        let base_lbl =
+                                            UiPreset::from_id(&s.ui_preset).short_label();
+                                        let (layout, created) =
+                                            s.ensure_active_custom_layout(base_lbl, scheme.name);
+                                        layout.colors = scheme.to_custom_colors();
+                                        if created {
+                                            created_name = Some(layout.name.clone());
+                                        }
                                     });
                                     apply_theme(Some(window), cx);
                                     this.sync_color_inputs(window, cx);
+                                    if let Some(name) = created_name {
+                                        toast(cx, tf!("Created custom layout: {0}", name));
+                                    }
                                     cx.refresh_windows();
                                 }))
                         })),
@@ -881,7 +1030,11 @@ impl SettingsPage {
                                 div()
                                     .w(px(230.))
                                     .p(px(8.))
-                                    .rounded(px(6.))
+                                    .rounded(if p.preset == UiPreset::Glass {
+                                        px(10.)
+                                    } else {
+                                        p.layout.card_radius
+                                    })
                                     .bg(p.bg)
                                     .border_1()
                                     .border_color(if is_overridden {
@@ -939,10 +1092,23 @@ impl SettingsPage {
                                                                     move |this, _, window, cx| {
                                                                         store::update_settings(
                                                                             |s| {
-                                                                                slot.set(
-                                                                                    &mut s.custom_colors,
-                                                                                    None,
-                                                                                );
+                                                                                if let Some(
+                                                                                    active_id,
+                                                                                ) = s
+                                                                                    .active_custom_layout
+                                                                                    .as_deref()
+                                                                                    && let Some(l) = s
+                                                                                        .custom_layouts
+                                                                                        .iter_mut()
+                                                                                        .find(|l| {
+                                                                                            l.id == active_id
+                                                                                        })
+                                                                                {
+                                                                                    slot.set(
+                                                                                        &mut l.colors,
+                                                                                        None,
+                                                                                    );
+                                                                                }
                                                                             },
                                                                         );
                                                                         apply_theme(
@@ -996,7 +1162,9 @@ impl SettingsPage {
                             move |_, cx| {
                                 let snap = store::settings_snapshot();
                                 let cur_pal = pal(cx);
-                                let colors = if snap.custom_colors.is_empty() {
+                                let active_cl = snap.active_custom_layout_ref();
+                                let eff = snap.effective_custom_colors();
+                                let colors = if eff.is_empty() {
                                     store::CustomColors {
                                         bg: Some(hsla_to_hex(cur_pal.bg)),
                                         surface: Some(hsla_to_hex(cur_pal.surface)),
@@ -1006,12 +1174,29 @@ impl SettingsPage {
                                         accent: Some(hsla_to_hex(cur_pal.accent)),
                                     }
                                 } else {
-                                    snap.custom_colors.clone()
+                                    eff
                                 };
+                                let export_name = active_cl
+                                    .map(|l| l.name.clone())
+                                    .unwrap_or_else(|| format!("StreamTV {}", cur_pal.preset.label()));
                                 let payload = ThemeExportFile {
                                     version: 1,
-                                    name: format!("StreamTV {}", cur_pal.preset.label()),
-                                    ui_preset: Some(snap.ui_preset.clone()),
+                                    name: export_name,
+                                    ui_preset: Some(
+                                        active_cl
+                                            .map(|l| l.base_preset.clone())
+                                            .unwrap_or_else(|| snap.ui_preset.clone()),
+                                    ),
+                                    glass_tint: Some(
+                                        active_cl
+                                            .map(|l| l.glass_tint.clone())
+                                            .unwrap_or_else(|| snap.glass_tint.clone()),
+                                    ),
+                                    tiling_palette: Some(
+                                        active_cl
+                                            .map(|l| l.tiling_palette.clone())
+                                            .unwrap_or_else(|| snap.tiling_palette.clone()),
+                                    ),
                                     colors,
                                 };
                                 let dir = store::data_dir();
@@ -1081,6 +1266,8 @@ impl SettingsPage {
                                                             })
                                                             .unwrap_or_else(|| "Custom".into()),
                                                         ui_preset: None,
+                                                        glass_tint: None,
+                                                        tiling_palette: None,
                                                         colors,
                                                     })
                                                 }
@@ -1088,20 +1275,43 @@ impl SettingsPage {
                                             .await;
                                             cx.update(|cx| match res {
                                                 Ok(imported) => {
-                                                    let name = if imported.name.trim().is_empty() {
+                                                    let raw_name = if imported.name.trim().is_empty() {
                                                         "Custom".to_string()
                                                     } else {
                                                         imported.name
                                                     };
+                                                    let mut new_id = String::new();
+                                                    let mut final_name = raw_name.clone();
                                                     store::update_settings(|s| {
-                                                        s.custom_colors = imported.colors;
-                                                        if let Some(pr) = imported.ui_preset {
-                                                            s.ui_preset =
-                                                                UiPreset::from_id(&pr).id().into();
-                                                        }
+                                                        let base_preset = imported
+                                                            .ui_preset
+                                                            .as_deref()
+                                                            .map(|p| UiPreset::from_id(p).id().to_string())
+                                                            .unwrap_or_else(|| s.ui_preset.clone());
+                                                        let glass_tint = imported
+                                                            .glass_tint
+                                                            .as_deref()
+                                                            .map(|g| GlassTint::from_id(g).id().to_string())
+                                                            .unwrap_or_else(|| s.glass_tint.clone());
+                                                        let tiling_palette = imported
+                                                            .tiling_palette
+                                                            .as_deref()
+                                                            .map(|tp| TilingPalette::from_id(tp).id().to_string())
+                                                            .unwrap_or_else(|| s.tiling_palette.clone());
+                                                        let created = s.add_custom_layout(
+                                                            raw_name,
+                                                            base_preset,
+                                                            glass_tint,
+                                                            tiling_palette,
+                                                            imported.colors,
+                                                        );
+                                                        new_id = created.id.clone();
+                                                        final_name = created.name.clone();
                                                     });
                                                     let _ = win.update(cx, |_, window, cx| {
-                                                        apply_theme(Some(window), cx);
+                                                        crate::ui::app::set_custom_layout(
+                                                            &new_id, window, cx,
+                                                        );
                                                         if let Some(pg) = settings_entity.upgrade()
                                                         {
                                                             pg.update(cx, |this, cx| {
@@ -1109,7 +1319,7 @@ impl SettingsPage {
                                                             });
                                                         }
                                                     });
-                                                    toast(cx, tf!("Theme imported: {0}", name));
+                                                    toast(cx, tf!("Theme imported: {0}", final_name));
                                                     cx.refresh_windows();
                                                 }
                                                 Err(e) => {
@@ -1452,7 +1662,7 @@ impl SettingsPage {
                 .flex_col()
                 .gap_2()
                 .p_4()
-                .rounded_xl()
+                .rounded(p.layout.card_radius)
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -1515,9 +1725,9 @@ impl SettingsPage {
 
         // FFmpeg status & custom path
         let ff_badge = match self.ffmpeg_found {
-            Some(true) => (t("Installed"), rgb(0x4ade80)),
-            Some(false) => (t("Not found"), rgb(0xfbbf24)),
-            None => ("…", rgb(0x9ca3af)),
+            Some(true) => (t("Installed"), p.status_live),
+            Some(false) => (t("Not found"), p.accent_4k),
+            None => ("…", p.text3),
         };
         col = col.child(
             div()
@@ -1525,7 +1735,7 @@ impl SettingsPage {
                 .flex_col()
                 .gap_2()
                 .p_4()
-                .rounded_xl()
+                .rounded(p.layout.card_radius)
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -1543,8 +1753,9 @@ impl SettingsPage {
                         )
                         .child(
                             div()
+                                .font_family(MONO_FONT)
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ff_badge.1)
                                 .child(ff_badge.0.to_string()),
                         ),
@@ -1573,7 +1784,7 @@ impl SettingsPage {
                 .flex_col()
                 .gap_3()
                 .p_4()
-                .rounded_xl()
+                .rounded(p.layout.card_radius)
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -1725,7 +1936,7 @@ impl SettingsPage {
                 .flex_col()
                 .gap_2()
                 .p_4()
-                .rounded_xl()
+                .rounded(p.layout.card_radius)
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -1776,15 +1987,24 @@ impl SettingsPage {
                                         .py_1()
                                         .min_w(px(96.))
                                         .text_center()
-                                        .rounded_md()
+                                        .rounded(p.layout.btn_radius)
+                                        .border_1()
+                                        .font_family(MONO_FONT)
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .cursor_pointer()
-                                        .when(is_rec, |d| d.bg(p.accent).text_color(white()))
+                                        .when(is_rec, |d| {
+                                            d.bg(p.accent.opacity(0.18))
+                                                .border_color(p.border_active)
+                                                .text_color(p.accent)
+                                        })
                                         .when(!is_rec, |d| {
-                                            d.bg(p.chip)
+                                            d.bg(p.surface2)
+                                                .border_color(p.border)
                                                 .text_color(p.text)
-                                                .hover(move |st| st.bg(p.hover))
+                                                .hover(move |st| {
+                                                    st.bg(p.hover).border_color(p.border_strong)
+                                                })
                                         })
                                         .child(btn_text)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1826,7 +2046,7 @@ impl SettingsPage {
                 .flex_col()
                 .gap_2()
                 .p_4()
-                .rounded_xl()
+                .rounded(p.layout.card_radius)
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -1891,7 +2111,7 @@ impl SettingsPage {
                 .flex_col()
                 .gap_2()
                 .p_4()
-                .rounded_xl()
+                .rounded(p.layout.card_radius)
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -1920,9 +2140,9 @@ impl SettingsPage {
 
         // AceStream Engine bridge settings
         let ace_badge = match self.acestream_found {
-            Some(true) => (t("Installed"), rgb(0x4ade80)),
-            Some(false) => (t("Not found"), rgb(0xfbbf24)),
-            None => ("…", rgb(0x9ca3af)),
+            Some(true) => (t("Installed"), p.status_live),
+            Some(false) => (t("Not found"), p.accent_4k),
+            None => ("…", p.text3),
         };
         col = col.child(
             div()
@@ -1930,7 +2150,7 @@ impl SettingsPage {
                 .flex_col()
                 .gap_3()
                 .p_4()
-                .rounded_xl()
+                .rounded(p.layout.card_radius)
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -1948,8 +2168,9 @@ impl SettingsPage {
                         )
                         .child(
                             div()
+                                .font_family(MONO_FONT)
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ace_badge.1)
                                 .child(ace_badge.0.to_string()),
                         ),
@@ -2034,7 +2255,7 @@ impl SettingsPage {
             .child(
                 div()
                     .p_4()
-                    .rounded_xl()
+                    .rounded(p.layout.card_radius)
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
@@ -2057,6 +2278,7 @@ impl SettingsPage {
                             )
                             .child(
                                 div()
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .text_color(p.text2)
                                     .truncate()
@@ -2074,7 +2296,7 @@ impl SettingsPage {
             .child(
                 div()
                     .p_4()
-                    .rounded_xl()
+                    .rounded(p.layout.card_radius)
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
@@ -2097,6 +2319,7 @@ impl SettingsPage {
                             )
                             .child(
                                 div()
+                                    .font_family(MONO_FONT)
                                     .text_xs()
                                     .text_color(p.text2)
                                     .truncate()
@@ -2113,7 +2336,7 @@ impl SettingsPage {
             .child(
                 div()
                     .p_4()
-                    .rounded_xl()
+                    .rounded(p.layout.card_radius)
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
@@ -2139,7 +2362,7 @@ impl SettingsPage {
             .child(
                 div()
                     .p_4()
-                    .rounded_xl()
+                    .rounded(p.layout.card_radius)
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
@@ -2283,7 +2506,7 @@ impl SettingsPage {
             .child(
                 div()
                     .p_4()
-                    .rounded_xl()
+                    .rounded(p.layout.card_radius)
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
@@ -2299,12 +2522,13 @@ impl SettingsPage {
                     )
                     .child(
                         div()
+                            .font_family(MONO_FONT)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if mpv_ready {
-                                rgb(0x4ade80)
+                                p.status_live
                             } else {
-                                rgb(0xf87171)
+                                p.status_rec
                             })
                             .child(
                                 t(if mpv_ready { "Ready" } else { "Unavailable" }).to_string(),
@@ -2318,18 +2542,36 @@ impl Render for SettingsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let s = store::settings_snapshot();
+        let nav_item_r = if p.preset == UiPreset::Glass {
+            px(10.)
+        } else {
+            p.layout.card_radius
+        };
 
         let nav = div()
-            .w(px(220.))
+            .w(px(232.))
             .flex_none()
             .h_full()
+            .bg(p.surface)
             .border_r_1()
             .border_color(p.border)
+            .when(p.preset == UiPreset::Glass, |d| d.rounded_l(px(15.)))
+            .when(p.preset == UiPreset::Tiling, |d| d.rounded_l(px(4.5)))
             .px_3()
-            .py_5()
+            .py_4()
             .flex()
             .flex_col()
             .gap_1()
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .when(p.preset == UiPreset::Tiling, |d| d.font_family(MONO_FONT))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text3)
+                    .child(t("Settings").to_uppercase()),
+            )
             .children(SECTIONS.iter().copied().map(|(sec, title, ic)| {
                 let active = self.section == sec;
                 div()
@@ -2339,7 +2581,7 @@ impl Render for SettingsPage {
                     .gap_2p5()
                     .px_3()
                     .py_2()
-                    .rounded(px(8.))
+                    .rounded(nav_item_r)
                     .border_1()
                     .cursor_pointer()
                     .text_size(px(12.5))
@@ -2349,9 +2591,9 @@ impl Render for SettingsPage {
                         FontWeight::MEDIUM
                     })
                     .when(active, |d| {
-                        d.bg(p.surface2)
+                        d.bg(p.accent.opacity(0.14))
                             .border_color(p.border_active)
-                            .text_color(white())
+                            .text_color(p.text)
                     })
                     .when(!active, |d| {
                         d.border_color(transparent_black())
@@ -2386,23 +2628,21 @@ impl Render for SettingsPage {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .bg(p.bg)
             .flex()
-            .justify_center()
+            .child(nav)
             .child(
-                div()
-                    .w_full()
-                    .max_w(px(1040.))
-                    .h_full()
-                    .flex()
-                    .child(nav)
-                    .child(
-                        div().flex_1().h_full().min_w_0().child(
-                            page_scroll("settings-scroll", &self.scroll)
-                                .flex_col()
+                div().flex_1().h_full().min_w_0().child(
+                    page_scroll("settings-scroll", &self.scroll)
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_center()
                                 .child(
                                     div()
                                         .w_full()
+                                        .max_w(px(860.))
                                         .p_6()
                                         .flex()
                                         .flex_col()
@@ -2411,7 +2651,7 @@ impl Render for SettingsPage {
                                         .child(body),
                                 ),
                         ),
-                    ),
+                ),
             )
     }
 }
@@ -2425,7 +2665,7 @@ fn setting_row(
     let p = pal(cx);
     div()
         .p_4()
-        .rounded(px(8.))
+        .rounded(p.layout.card_radius)
         .bg(p.surface)
         .border_1()
         .border_color(p.border)
@@ -2492,7 +2732,7 @@ fn choice_btn(
         .id(id.into())
         .px(px(10.))
         .py(px(5.))
-        .rounded(px(6.))
+        .rounded(p.layout.btn_radius)
         .border_1()
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
@@ -2527,7 +2767,7 @@ fn small_btn(
         .id(id.into())
         .px(px(10.))
         .py(px(4.))
-        .rounded(px(6.))
+        .rounded(p.layout.btn_radius)
         .bg(p.surface2)
         .border_1()
         .border_color(p.border)

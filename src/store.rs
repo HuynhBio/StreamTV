@@ -72,6 +72,32 @@ pub fn format_hex_color(hex: u32) -> String {
     format!("#{:06X}", hex & 0x00FF_FFFF)
 }
 
+/// A user-created UI layout profile pairing a base built-in layout (`obsidian`/`glass`/`matte`/`tiling`)
+/// with its own isolated custom colors so built-in presets remain untouched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomLayout {
+    pub id: String,
+    pub name: String,
+    pub base_preset: String,
+    pub glass_tint: String,
+    pub tiling_palette: String,
+    pub colors: CustomColors,
+}
+
+impl Default for CustomLayout {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Custom".into(),
+            base_preset: "obsidian".into(),
+            glass_tint: "adaptive".into(),
+            tiling_palette: "catppuccin".into(),
+            colors: CustomColors::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -83,8 +109,12 @@ pub struct Settings {
     pub glass_tint: String,
     /// Concept 5 tiling palette: "catppuccin" | "tokyo"
     pub tiling_palette: String,
-    /// Optional user-customized hex color overrides (from built-in color schemes or manual hex).
+    /// Legacy global custom colors (kept for backwards-compatible config loading).
     pub custom_colors: CustomColors,
+    /// Active custom layout ID (`None` = clean built-in preset).
+    pub active_custom_layout: Option<String>,
+    /// User-created custom UI layouts (each isolated to its own base preset & colors).
+    pub custom_layouts: Vec<CustomLayout>,
     pub app_language: AppLanguage,
     pub accent: u32,
     pub ui_scale: f32,
@@ -157,6 +187,8 @@ impl Default for Settings {
             glass_tint: "adaptive".into(),
             tiling_palette: "catppuccin".into(),
             custom_colors: CustomColors::default(),
+            active_custom_layout: None,
+            custom_layouts: Vec::new(),
             app_language: AppLanguage::default(),
             accent: 0x3EA6FF,
             ui_scale: UI_SCALE_DEFAULT,
@@ -197,6 +229,133 @@ impl Default for Settings {
             hide_slow_channels: false,
             shortcuts: HashMap::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Returns the currently active custom layout, if any.
+    pub fn active_custom_layout_ref(&self) -> Option<&CustomLayout> {
+        let id = self.active_custom_layout.as_deref()?;
+        self.custom_layouts.iter().find(|l| l.id == id)
+    }
+
+    /// Returns the color overrides effective for the current layout:
+    /// - When a custom layout is active, returns that layout's isolated colors.
+    /// - When a built-in preset is active, always returns empty defaults so built-in presets stay untouched.
+    pub fn effective_custom_colors(&self) -> CustomColors {
+        self.active_custom_layout_ref()
+            .map(|l| l.colors.clone())
+            .unwrap_or_default()
+    }
+
+    fn next_custom_layout_id(&self) -> String {
+        let mut n = self.custom_layouts.len() + 1;
+        loop {
+            let candidate = format!("custom-{n}");
+            if !self.custom_layouts.iter().any(|l| l.id == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn unique_custom_layout_name(&self, desired: &str) -> String {
+        let base = desired.trim();
+        let base = if base.is_empty() { "Custom" } else { base };
+        if !self
+            .custom_layouts
+            .iter()
+            .any(|l| l.name.eq_ignore_ascii_case(base))
+        {
+            return base.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base} {n}");
+            if !self
+                .custom_layouts
+                .iter()
+                .any(|l| l.name.eq_ignore_ascii_case(&cand))
+            {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    /// Ensures an active custom layout exists for color customization.
+    /// - If a custom layout is already active, returns it (`created = false`).
+    /// - If a built-in preset is active, auto-creates a new custom layout cloned from the
+    ///   current preset (leaving the built-in preset untouched), activates it, and returns `created = true`.
+    pub fn ensure_active_custom_layout(
+        &mut self,
+        base_label: &str,
+        suffix: &str,
+    ) -> (&mut CustomLayout, bool) {
+        if let Some(active_id) = self.active_custom_layout.as_deref()
+            && let Some(pos) = self.custom_layouts.iter().position(|l| l.id == active_id)
+        {
+            return (&mut self.custom_layouts[pos], false);
+        }
+        let id = self.next_custom_layout_id();
+        let desired_name = if suffix.trim().is_empty() {
+            format!("{base_label} · Custom")
+        } else {
+            format!("{base_label} · {}", suffix.trim())
+        };
+        let name = self.unique_custom_layout_name(&desired_name);
+        let layout = CustomLayout {
+            id: id.clone(),
+            name,
+            base_preset: self.ui_preset.clone(),
+            glass_tint: self.glass_tint.clone(),
+            tiling_palette: self.tiling_palette.clone(),
+            colors: CustomColors::default(),
+        };
+        self.custom_layouts.push(layout);
+        self.active_custom_layout = Some(id);
+        let last = self.custom_layouts.len() - 1;
+        (&mut self.custom_layouts[last], true)
+    }
+
+    /// Appends a new custom layout (e.g. from JSON import) and activates it without altering built-in presets.
+    pub fn add_custom_layout(
+        &mut self,
+        name: String,
+        base_preset: String,
+        glass_tint: String,
+        tiling_palette: String,
+        colors: CustomColors,
+    ) -> &CustomLayout {
+        let id = self.next_custom_layout_id();
+        let unique_name = self.unique_custom_layout_name(&name);
+        let layout = CustomLayout {
+            id: id.clone(),
+            name: unique_name,
+            base_preset: base_preset.clone(),
+            glass_tint: glass_tint.clone(),
+            tiling_palette: tiling_palette.clone(),
+            colors,
+        };
+        self.custom_layouts.push(layout);
+        self.ui_preset = base_preset;
+        self.glass_tint = glass_tint;
+        self.tiling_palette = tiling_palette;
+        self.active_custom_layout = Some(id);
+        self.custom_layouts.last().expect("just pushed")
+    }
+
+    /// Deletes a custom layout by ID. If it was active, cleanly reverts to its built-in base preset.
+    pub fn delete_custom_layout(&mut self, id: &str) -> bool {
+        let Some(pos) = self.custom_layouts.iter().position(|l| l.id == id) else {
+            return false;
+        };
+        let removed = self.custom_layouts.remove(pos);
+        if self.active_custom_layout.as_deref() == Some(id) {
+            self.active_custom_layout = None;
+            self.ui_preset = removed.base_preset;
+        }
+        true
     }
 }
 
@@ -742,6 +901,60 @@ mod tests {
         assert!((ui_scale_step(1.0, -1) - 0.95).abs() < 1e-4);
         assert!((ui_scale_step(0.5, -5) - UI_SCALE_MIN).abs() < 1e-4);
         assert!((ui_scale_step(1.5, 5) - UI_SCALE_MAX).abs() < 1e-4);
+    }
+
+    #[test]
+    fn custom_layouts_stay_isolated_from_builtin_presets() {
+        let mut s = Settings {
+            ui_preset: "glass".into(),
+            ..Settings::default()
+        };
+        assert!(s.effective_custom_colors().is_empty());
+
+        // Editing a color on a built-in preset auto-creates a new custom layout
+        let (layout, created) = s.ensure_active_custom_layout("Glass", "Nord");
+        assert!(created);
+        layout.colors.accent = Some(0x88C0D0);
+        let custom_id = layout.id.clone();
+        assert_eq!(s.custom_layouts.len(), 1);
+        assert_eq!(s.effective_custom_colors().accent, Some(0x88C0D0));
+
+        // Subsequent edits reuse the active custom layout instead of creating duplicates
+        let (layout2, created2) = s.ensure_active_custom_layout("Glass", "Custom");
+        assert!(!created2);
+        layout2.colors.bg = Some(0x242933);
+        assert_eq!(s.custom_layouts.len(), 1);
+
+        // Switching to a built-in preset clears custom colors (built-in stays pure)
+        s.active_custom_layout = None;
+        s.ui_preset = "obsidian".into();
+        assert!(s.effective_custom_colors().is_empty());
+
+        // Importing a layout adds a second isolated custom layout and activates it
+        let imported_id = s
+            .add_custom_layout(
+                "My Dracula".into(),
+                "tiling".into(),
+                "adaptive".into(),
+                "tokyo".into(),
+                CustomColors {
+                    accent: Some(0xBD93F9),
+                    ..CustomColors::default()
+                },
+            )
+            .id
+            .clone();
+        assert_eq!(s.custom_layouts.len(), 2);
+        assert_eq!(s.active_custom_layout.as_deref(), Some(imported_id.as_str()));
+        assert_eq!(s.effective_custom_colors().accent, Some(0xBD93F9));
+
+        // Deleting the active custom layout cleanly reverts to its base built-in preset
+        assert!(s.delete_custom_layout(&imported_id));
+        assert!(s.active_custom_layout.is_none());
+        assert_eq!(s.ui_preset, "tiling");
+        assert!(s.effective_custom_colors().is_empty());
+        assert_eq!(s.custom_layouts.len(), 1);
+        assert_eq!(s.custom_layouts[0].id, custom_id);
     }
 }
 

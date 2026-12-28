@@ -436,6 +436,8 @@
   "Theme imported: {0}": "Đã nhập theme: {0}",
   "Theme import failed: {0}": "Nhập theme thất bại: {0}",
   "Theme export failed: {0}": "Xuất theme thất bại: {0}",
-  "Custom colors reset to preset defaults": "Đã đặt lại màu mặc định theo Preset"
+  "Custom colors reset to preset defaults": "Đã đặt lại màu mặc định theo Preset",
+  "Created custom layout: {0}": "Đã tạo bố cục tùy chỉnh mới: {0}",
+  "Switch between built-in layouts or your custom color layouts (editing colors automatically creates a new custom layout)": "Chuyển giữa các bố cục mặc định hoặc bố cục màu tùy chỉnh (chỉnh màu sẽ tự động tạo bố cục mới mà không ảnh hưởng bố cục gốc)"
 }
 
