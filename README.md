@@ -38,13 +38,17 @@
 
 ## Tính năng nổi bật
 
-### 1. Hệ thống 4 UI Presets chuyển đổi trực tiếp, Command Palette & Floating HUD
+### 1. Hệ thống 4 UI Presets, Tùy chỉnh màu sắc độc lập, Command Palette & Floating HUD
 - **4 bộ giao diện (UI Presets) đổi tức thì** từ nút trên thanh tiêu đề, **Command Palette (`Ctrl+K`)** hoặc **Cài đặt → Giao diện** (tự lưu vào `settings.json`):
   - **Obsidian Native**: giao diện desktop sắc nét kiểu Zed với 4 tầng bề mặt tối (`#090B0E` → `#1F2532`), thanh tiêu đề `40px`, danh sách kênh `290px`, Floating HUD và ngăn EPG bên phải `310px`.
-  - **Flat Glassmorphism**: các panel kính nổi bo góc `16px` cách lề `12px`, thanh nổi `48px` (`GPUI · Vulkan`) kèm 3 sắc độ **Adaptive / Obsidian / Midnight**, thanh điều khiển căn giữa với nút Play tròn trắng.
+  - **Flat Glassmorphism**: các panel kính nổi bo góc `16px` cách lề `12px` trên nền khoảng hở trong suốt (bỏ viền DWM trên Windows 11, panel đặc 100% không xuyên thấu), thanh nổi `48px` (`GPUI · Vulkan`) kèm 3 sắc độ **Adaptive / Obsidian / Midnight**, thanh điều khiển căn giữa với nút Play tròn trắng.
   - **Soft Matte / Linear**: nền graphite phẳng tối giản nhấn Indigo, thanh tiêu đề dạng breadcrumb (`StreamTV / Tên kênh [720p25]`), danh sách kênh 1 dòng siêu gọn `250px` và **EPG Timeline ngang `205px`** ngay dưới khung video.
-  - **Tiling Minimal**: phong cách Linux Tiling WM với thanh trạng thái `32px` (`[STREAMTV::WM] ws:1`), lưới `75% / 25%` có viền focus, khung `CHANNELS (j/k)` đánh số monospace, `EPG & KEYBINDS` cùng bảng màu **Catppuccin Mocha / Tokyo Night** và điều hướng phím Vim (`j`/`k`/`Tab`).
-- **Thanh tiêu đề tùy chỉnh `40px` (3 cụm)**: logo **StreamTV GPUI**, nút ẩn/hiện danh sách kênh, bộ chọn Playlist kèm chấm trạng thái trực tuyến, thanh mở nhanh **Command Palette (`Ctrl+K`)**, nút **Thêm nguồn** nổi bật cùng cụm bật/tắt nhanh Quản lý kênh, Thông số luồng, Ngăn EPG, Ghim cửa sổ, PiP và Cài đặt.
+  - **Tiling Minimal**: phong cách Linux Tiling WM với khoảng hở trong suốt `8px`, thanh trạng thái `32px` (`[STREAMTV::WM] ws:1`), lưới `75% / 25%` có viền focus, khung `CHANNELS (j/k)` đánh số monospace, `EPG & KEYBINDS` cùng bảng màu **Catppuccin Mocha / Tokyo Night** và điều hướng phím Vim (`j`/`k`/`Tab`).
+- **Tùy chỉnh màu sắc & Bố cục tùy chỉnh độc lập (Custom Color Layouts)**:
+  - **6 bảng màu cộng đồng 1-click**: `Nord`, `Dracula`, `Gruvbox`, `Rosé Pine`, `One Dark`, `Solarized`.
+  - **6 ô chọn màu trực quan (`ColorPicker` + thanh trượt HSLA) kết hợp nhập mã Hex `#RRGGBB` thủ công** cho `Nền`, `Bề mặt`, `Thẻ nổi`, `Viền`, `Chữ chính`, và `Màu nhấn`.
+  - Khi chỉnh màu từ bất kỳ bố cục gốc nào, ứng dụng **tự động tạo một bố cục tùy chỉnh mới** (ví dụ `Glass · Nord`, `Obsidian · Custom`) mà **không làm thay đổi 4 bố cục gốc**; hỗ trợ chọn nhanh trên thanh tiêu đề, xóa, và **Xuất / Nhập tệp Theme JSON**.
+- **Thanh tiêu đề đáp ứng (Responsive Titlebar)**: tự động rút gọn các thành phần phụ khi thu nhỏ cửa sổ để luôn giữ đầy đủ nút tìm kiếm, Cài đặt và cụm điều khiển cửa sổ (`—`, `□`, `×`); toàn bộ trang **Cài đặt**, **Nguồn phát**, **Quản lý kênh** đồng bộ khung viền và màu sắc theo đúng preset hiện tại.
 - **Command Palette (`Ctrl+K` / `Cmd+K`)**: tìm nhanh kênh truyền hình (hỗ trợ tiếng Việt không dấu, tên nhóm, số kênh) và thực thi các lệnh điều hướng ngay từ mọi màn hình bằng bàn phím (`↑`/`↓`/`Enter`/`Esc`).
 - **Danh sách kênh bên trái `290px`**: ô lọc nhanh, dải lọc **Tất cả / Yêu thích / Gần đây / Danh sách tùy chỉnh** và bộ lọc nhóm đóng/mở gọn; mỗi thẻ kênh hiển thị logo `36×36px` kèm thanh màu nhận diện dọc `2.5px`, huy hiệu chất lượng (`4K` Amber / `FHD` Cyan / `DRM` / `ACE`), tên chương trình đang phát + thanh tiến độ `2px`, sao yêu thích hiện khi rê chuột và chân thanh `28px` hiển thị trạng thái `libmpv` cùng số lượng kênh.
 - **Trình phát nổi (Floating HUD) & Bảng thông số `280px`**:
@@ -62,7 +66,7 @@
   - **Giữ nhóm riêng (Separate group)**: tách thành nhóm độc lập theo từng danh sách phát.
 - **Tùy chọn lọc chất lượng luồng ngay khi nhập**: chọn **Tất cả kênh**, **Chỉ kênh tốt** (kiểm tra song song, chỉ giữ luồng Xanh) hoặc **Bỏ kênh lỗi (+ chậm)** (cho phép thêm kênh Vàng, chỉ bỏ luồng Đỏ) áp dụng cho URL, tệp cục bộ, Xtream Codes và gói IPTV-Org.
 - **Thuật toán kiểm tra luồng tối ưu**: lập lịch kiểm tra vòng tròn theo từng máy chủ (tránh quá tải một host), tự ngắt mạch host chết sớm, và xác thực thực tế MIME/nội dung HLS `#EXTM3U` thay vì chỉ kiểm tra mã HTTP 200.
-- **Khám phá & thêm kênh từ [IPTV-Org](https://iptv-org.github.io/)**: tra cứu hàng nghìn kênh công khai theo tên không dấu, quốc gia và thể loại; nhập từng kênh hoặc cả gói `.m3u` theo quốc gia/thể loại.
+- **Khám phá & thêm/xóa kênh từ [IPTV-Org](https://iptv-org.github.io/)**: tra cứu hàng nghìn kênh công khai theo tên không dấu, quốc gia (ảo hóa `uniform_list`) và thể loại; nhập từng kênh, bấm lại **Đã thêm** để gỡ nhanh kênh khỏi thư viện, hoặc nhập cả gói `.m3u` theo quốc gia/thể loại.
 - **Cửa sổ Xem thử (Preview) độc lập**: bấm **Xem thử** trong mục Khám phá để mở cửa sổ phát riêng trên đúng màn hình đang dùng với nhân `libmpv` tách biệt hoàn toàn khỏi trình phát chính, hiển thị độ phân giải & FPS thực tế, chuyển nguồn dự phòng (`Nguồn 1/N`), thêm nhanh vào danh sách hoặc chuyển sang trình phát chính.
 - **Lưu trữ nguồn độc lập**: mọi tệp danh sách kênh & EPG khi nạp đều được sao chép/lưu chụp vào thư mục riêng của ứng dụng (`sources/playlists/` và `sources/epg/`), không lệ thuộc vào tệp gốc ngoài máy và tự fallback khi mất mạng.
 - **Tự động phát khi khởi động**, **Tự chuyển nguồn dự phòng (Auto-failover)** & **`LastPlay`**: luôn tự mở lại kênh xem gần nhất (hoặc kênh số 1 nếu chưa có lịch sử); nhớ nguồn hoạt động tốt gần nhất cho từng kênh và tự nhảy sang nguồn dự phòng kế tiếp khi luồng lỗi hoặc hết thời gian chờ.
@@ -98,6 +102,11 @@
   - **Quản lý nhóm kênh đầy đủ (2 cột)**: tạo nhóm mới, đổi tên nhóm, ẩn/hiện, xóa nhóm, xem toàn bộ kênh trong từng nhóm, và thêm/xóa/chuyển kênh giữa các nhóm (tự bảo toàn qua các lần làm mới playlist).
   - Đổi tên/số kênh cục bộ, tạo nhiều **Danh sách Yêu thích** (*Thời sự*, *Thể thao*, *Phim*…) và sắp xếp thứ tự thủ công (`↑` / `↓`).
 - **Tiện ích hệ thống**: chống tắt màn hình khi đang phát, điều khiển media hệ thống (**Windows SMTC** & **Linux MPRIS**), thu nhỏ xuống khay hệ thống (Windows), **Sao lưu & Khôi phục JSON / xuất M3U8** an toàn, chế độ **Portable**, giao diện Tối/Sáng + 7 màu nhấn + song ngữ **Tiếng Việt / English**.
+
+### 7. Kiến trúc Hiệu năng cao (CPU / GPU / RAM)
+- **Khởi động tức thì (Zero-blocking startup)**: vị trí cửa sổ được lưu độc lập tại `window.json`, chỉ đọc `settings.json` trước khi mở cửa sổ; toàn bộ quá trình mở SQLite, chạy migration và tải danh sách kênh/EPG ban đầu được đẩy sang `cx.background_executor()` chạy nền.
+- **Phát 60 fps siêu nhẹ**: tách `VideoFrameState` & `VideoSurfaceView` độc lập khỏi trạng thái `Player` để khung hình 60 fps chỉ vẽ lại vùng video mà không dựng lại HUD, thanh tiêu đề hay danh sách kênh; thuật toán tự cắt viền đen `detect_bars` chạy trên luồng nền `mpv-render` ở tần số ~3 Hz.
+- **Ảo hóa toàn diện & quản lý bộ nhớ chặt chẽ**: mọi danh sách động lớn (TV Sidebar, EPG Drawer, Quản lý kênh/EPG, nhóm kênh, bộ lọc IPTV-Org) đều ảo hóa bằng `uniform_list` / `list`; sử dụng worker pool giới hạn cho tác vụ nền, `SharedString` & tuple `ElementId` giảm cấp phát bộ nhớ, bộ cấp phát toàn cục **`mimalloc`** và cấu hình biên dịch tối ưu (`lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`).
 
 ---
 
@@ -186,6 +195,7 @@ cargo test
   ├── streamtv.portable
   ├── config/
   │   ├── settings.json
+  │   ├── window.json
   │   ├── streamtv.db
   │   └── sources/
   │       ├── playlists/    # Bản sao quản lý riêng các danh sách kênh
@@ -238,11 +248,12 @@ src/
 │   ├── proxy.rs            # Cầu nối HTTP-to-SOCKS5 nội bộ cho libmpv
 │   └── aspect.rs           # Tỷ lệ khung hình & tự động cắt viền đen
 └── ui/
-    ├── mod.rs              # Hệ thống Design Tokens (Obsidian Dark Native), font Inter/JetBrains Mono & Toast
-    ├── app.rs              # Titlebar 40px, Command Palette (Ctrl+K), Miniplayer đổi cỡ & Auto-PiP
+    ├── mod.rs              # Hệ thống Design Tokens, font Inter/JetBrains Mono, bounded worker pool & Toast
+    ├── preset.rs           # 4 UI Presets, 6 bảng màu cộng đồng & schema Xuất/Nhập Theme JSON
+    ├── app.rs              # Responsive Titlebar, Command Palette (Ctrl+K), Miniplayer đổi cỡ & Auto-PiP
     ├── pip.rs              # Cửa sổ Picture-in-Picture đa màn hình đổi cỡ 8 cạnh-góc
     ├── preview.rs          # Cửa sổ Xem thử kênh độc lập tách biệt với trình phát chính
-    └── pages/              # TvSidebar (290px), TvEpgPanel (310px), EpgPage (Quản lý kênh), SourcesPage, SettingsPage
+    └── pages/              # TvSidebar, TvEpgPanel, EpgPage (Quản lý kênh), SourcesPage, SettingsPage (ảo hóa uniform_list/list)
 ```
 
 ---
