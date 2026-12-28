@@ -30,6 +30,7 @@ unicode-segmentation = "1"
 rand = "0.9"
 open = "5"
 raw-window-handle = "0.6"
+mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # already in the tree through GPUI's Windows backend
@@ -48,6 +49,9 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
 
 [profile.dev]
 opt-level = 1
