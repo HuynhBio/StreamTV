@@ -26,8 +26,8 @@ use gpui_kit::*;
 /// Window placement from the last session (bounds, display, maximized), or a
 /// centered default sized to the primary display.
 fn saved_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
-    if let Some(v) =
-        store::kv_get("window").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    if let Some(v) = store::load_window_placement_json()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
     {
         let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
         let (x, y, w, h) = (f("x"), f("y"), f("w"), f("h"));
@@ -95,7 +95,7 @@ pub fn save_window_bounds(window: &Window, cx: &App) {
         "maximized": maximized,
         "display": display,
     });
-    store::kv_set("window", &v.to_string());
+    store::save_window_placement_json(&v.to_string());
 }
 
 fn main() {
@@ -106,7 +106,7 @@ fn main() {
         std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
     }
-    store::init();
+    store::init_settings_only();
     display::choose();
     perf::init();
     perf::mark("store+display");
@@ -118,21 +118,11 @@ fn main() {
             perf::mark("gpui running");
             gpui_kit::init(cx);
             i18n::apply_component_locale();
-            let s = store::settings_snapshot();
-            let mut init_pal = ui::Pal::new(
-                true,
-                s.accent,
-                ui::UiPreset::from_id(&s.ui_preset),
-                ui::GlassTint::from_id(&s.glass_tint),
-                ui::TilingPalette::from_id(&s.tiling_palette),
-            );
-            init_pal.apply_custom_colors(&s.custom_colors);
-            cx.set_global(init_pal);
             ui::apply_theme(None, cx);
+            let init_preset = ui::pal(cx).preset;
             player::controller::init(cx);
             perf::mark("player init");
 
-            let init_preset = ui::UiPreset::from_id(&s.ui_preset);
             let window_background = if matches!(init_preset, ui::UiPreset::Glass | ui::UiPreset::Tiling) {
                 WindowBackgroundAppearance::Transparent
             } else {
@@ -166,6 +156,20 @@ fn main() {
             .expect("failed to open window");
             perf::mark("window open");
             ui::app_icon::apply(cx);
+
+            // Initialize SQLite and run schema migrations off the UI thread after window creation.
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .spawn(async {
+                        store::init_db();
+                    })
+                    .await;
+                cx.update(|cx| {
+                    perf::mark("db ready");
+                    ui::app::notify_db_ready(cx);
+                });
+            })
+            .detach();
 
             cx.on_window_closed(|cx, id| {
                 ui::pip::window_closed(id, cx);

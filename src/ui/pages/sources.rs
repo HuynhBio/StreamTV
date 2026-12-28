@@ -990,53 +990,89 @@ impl SourcesPage {
                                 .flex_col()
                                 .gap_2p5()
                                 .when(!countries.is_empty(), |box_d| {
+                                    let countries = Arc::new(countries);
+                                    let total_c = countries.len() + 1;
+                                    let sel_co = sel_country.clone();
+                                    let weak_co = page_weak.clone();
                                     box_d.child(
                                         div()
-                                            .id("iptvorg-countries")
-                                            .max_h(px(72.))
-                                            .overflow_y_scroll()
                                             .flex()
-                                            .flex_wrap()
-                                            .items_center()
+                                            .flex_col()
                                             .gap_1()
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(p.text2)
-                                                    .mr_1()
                                                     .child(t("Country:").to_string()),
                                             )
-                                            .child(filter_pill(
-                                                "io-co-all",
-                                                t("All").to_string(),
-                                                sel_country.is_none(),
-                                                cx,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.iptvorg_country = None;
-                                                    this.rebuild_iptvorg_filtered(cx);
-                                                }),
-                                            ))
-                                            .children(countries.into_iter().map(
-                                                |(code, name, cnt)| {
-                                                    let active = sel_country.as_deref()
-                                                        == Some(code.as_str());
-                                                    let c_code = code.clone();
-                                                    filter_pill(
-                                                        SharedString::from(format!(
-                                                            "io-co-{code}"
-                                                        )),
-                                                        format!("{name} ({cnt})"),
-                                                        active,
-                                                        cx,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.iptvorg_country =
-                                                                Some(c_code.clone());
-                                                            this.rebuild_iptvorg_filtered(cx);
-                                                        }),
-                                                    )
-                                                },
-                                            )),
+                                            .child(
+                                                div()
+                                                    .id("iptvorg-countries")
+                                                    .h(px(88.))
+                                                    .w_full()
+                                                    .rounded(px(6.))
+                                                    .bg(p.bg)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .p(px(3.))
+                                                    .child(
+                                                        uniform_list("iptvorg-countries-list", total_c, move |range, _window, cx| {
+                                                            let p = pal(cx);
+                                                            range
+                                                                .map(|idx| {
+                                                                    let weak = weak_co.clone();
+                                                                    let (label, active, next_code) = if idx == 0 {
+                                                                        (t("All").to_string(), sel_co.is_none(), None)
+                                                                    } else {
+                                                                        let (code, name, cnt) = &countries[idx - 1];
+                                                                        (
+                                                                            format!("{name} ({cnt})"),
+                                                                            sel_co.as_deref() == Some(code.as_str()),
+                                                                            Some(code.clone()),
+                                                                        )
+                                                                    };
+                                                                    div()
+                                                                        .h(px(26.))
+                                                                        .w_full()
+                                                                        .pb(px(2.))
+                                                                        .child(
+                                                                            div()
+                                                                                .id(SharedString::from(format!("io-co-v-{idx}")))
+                                                                                .size_full()
+                                                                                .px_2()
+                                                                                .rounded(px(4.))
+                                                                                .cursor_pointer()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .text_xs()
+                                                                                .when(active, |d| {
+                                                                                    d.bg(p.accent.opacity(0.15))
+                                                                                        .text_color(p.accent)
+                                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                                })
+                                                                                .when(!active, |d| {
+                                                                                    d.text_color(p.text2)
+                                                                                        .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                                                                })
+                                                                                .truncate()
+                                                                                .child(label)
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    if let Some(pg) = weak.upgrade() {
+                                                                                        let c = next_code.clone();
+                                                                                        pg.update(cx, |this, cx| {
+                                                                                            this.iptvorg_country = c;
+                                                                                            this.rebuild_iptvorg_filtered(cx);
+                                                                                        });
+                                                                                    }
+                                                                                }),
+                                                                        )
+                                                                })
+                                                                .collect()
+                                                        })
+                                                        .size_full(),
+                                                    ),
+                                            ),
                                     )
                                 })
                                 .when(!categories.is_empty(), |box_d| {
@@ -1187,8 +1223,8 @@ impl SourcesPage {
                         .map(|idx| {
                             let ch = &filtered[idx];
                             let is_saved = saved.contains(&ch.id);
-                            let ch_add = ch.clone();
-                            let ch_preview = ch.clone();
+                            let filtered_prev = filtered.clone();
+                            let filtered_add = filtered.clone();
                             let weak = page_weak.clone();
                             let quality = ch
                                 .streams
@@ -1204,7 +1240,7 @@ impl SourcesPage {
                                 .to_string();
 
                             div()
-                                .id(SharedString::from(format!("io-row-{idx}")))
+                                .id(("io-row", idx))
                                 .h(px(62.))
                                 .w_full()
                                 .pb_1p5()
@@ -1341,9 +1377,7 @@ impl SourcesPage {
                                                 .flex_none()
                                                 .child(
                                                     div()
-                                                        .id(SharedString::from(format!(
-                                                            "io-prev-{idx}"
-                                                        )))
+                                                        .id(("io-prev", idx))
                                                         .px_2p5()
                                                         .py_1()
                                                         .rounded_md()
@@ -1362,21 +1396,23 @@ impl SourcesPage {
                                                         )
                                                         .child(t("Preview").to_string())
                                                         .on_click(move |_, window, cx| {
-                                                            crate::ui::pip::set_main_display(
-                                                                window, cx,
-                                                            );
-                                                            crate::ui::preview::open_iptvorg(
-                                                                ch_preview.clone(),
-                                                                add_mode_for_prev,
-                                                                cx,
-                                                            );
+                                                            if let Some(ch_preview) =
+                                                                filtered_prev.get(idx)
+                                                            {
+                                                                crate::ui::pip::set_main_display(
+                                                                    window, cx,
+                                                                );
+                                                                crate::ui::preview::open_iptvorg(
+                                                                    ch_preview.clone(),
+                                                                    add_mode_for_prev,
+                                                                    cx,
+                                                                );
+                                                            }
                                                         }),
                                                 )
                                                 .child(
                                                     div()
-                                                        .id(SharedString::from(format!(
-                                                            "io-add-{idx}"
-                                                        )))
+                                                        .id(("io-add", idx))
                                                         .px_2p5()
                                                         .py_1()
                                                         .rounded(px(6.))
@@ -1429,8 +1465,11 @@ impl SourcesPage {
                                                                 .to_string(),
                                                         )
                                                         .on_click(move |_, _, cx| {
-                                                            if let Some(pg) = weak.upgrade() {
-                                                                let c = ch_add.clone();
+                                                            if let Some(pg) = weak.upgrade()
+                                                                && let Some(c) =
+                                                                    filtered_add.get(idx)
+                                                            {
+                                                                let c = c.clone();
                                                                 pg.update(cx, |this, cx| {
                                                                     this.toggle_iptvorg_channel(
                                                                         c, is_saved, cx,

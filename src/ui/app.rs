@@ -222,6 +222,12 @@ pub fn go_to(route: Route, window: &mut Window, cx: &mut App) {
     }
 }
 
+pub fn notify_db_ready(cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.on_db_ready(cx));
+    }
+}
+
 pub fn notify_catalog_changed(cx: &mut App) {
     CATALOG_GEN.fetch_add(1, Ordering::Relaxed);
     cx.defer(|cx| {
@@ -522,11 +528,7 @@ impl Shell {
             }
         });
 
-        let mini_width = store::kv_get(MINI_WIDTH_KEY)
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|w| w.is_finite())
-            .unwrap_or(MINI_DEFAULT_WIDTH)
-            .clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH);
+        let mini_width = MINI_DEFAULT_WIDTH;
 
         Self {
             app,
@@ -1049,19 +1051,16 @@ impl AppView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
-        // Auto-play the last watched channel on startup (or channel #1 if no history exists).
-        cx.defer(|cx| {
-            if player(cx).read(cx).current.is_none()
-                && let Some(ch) = iptv_store::startup_channel()
-            {
-                play_channel_with_history(ch, cx);
-            }
-        });
-
         // Background recording scheduler ticker (checks due scheduled recordings every 5s)
         let _sched_task = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(5)).await;
-            let notices = blocking(crate::iptv::record::tick_scheduler).await;
+            if !store::is_db_ready() {
+                continue;
+            }
+            let notices = cx
+                .background_executor()
+                .spawn(async { crate::iptv::record::tick_scheduler() })
+                .await;
             if !notices.is_empty() {
                 let _ = this.update(cx, |app, cx| {
                     for msg in notices {
@@ -1074,7 +1073,7 @@ impl AppView {
             }
         });
 
-        let mut app = Self {
+        Self {
             route: Route::Tv,
             focus,
             tv_sidebar,
@@ -1094,9 +1093,40 @@ impl AppView {
             _palette_sub,
             _player_sub,
             _sched_task,
-        };
-        app.refresh_playlist_summary();
-        app
+        }
+    }
+
+    /// Called once background SQLite initialization completes after `open_window`.
+    pub fn on_db_ready(&mut self, cx: &mut Context<Self>) {
+        self.tv_sidebar.update(cx, |sb, cx| sb.reload_async(cx));
+        cx.spawn(async move |this, cx| {
+            let (enabled, startup_ch) = cx
+                .background_executor()
+                .spawn(async {
+                    let enabled: Vec<_> = iptv_store::list_sources()
+                        .into_iter()
+                        .filter(|s| s.enabled)
+                        .collect();
+                    let startup_ch = iptv_store::startup_channel();
+                    (enabled, startup_ch)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.has_enabled_playlist = !enabled.is_empty();
+                app.playlist_label = match enabled.len() {
+                    0 => String::new(),
+                    1 => enabled[0].name.clone(),
+                    n => format!("{} +{}", enabled[0].name, n - 1),
+                };
+                if player(cx).read(cx).current.is_none()
+                    && let Some(ch) = startup_ch
+                {
+                    play_channel_with_history(ch, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_playlist_summary(&mut self) {
@@ -1779,7 +1809,10 @@ impl AppView {
                     cx,
                     format!("{}: {}", t("Aspect ratio"), t(aspect::label(next))),
                 );
-                cx.refresh_windows();
+                let pl = player(cx);
+                let vf = pl.read(cx).video_frame.clone();
+                vf.update(cx, |_, cx| cx.notify());
+                pl.update(cx, |_, cx| cx.notify());
             }
             Some(Action::PlayPause) if !ev.is_held => {
                 player(cx).update(cx, |pl, cx| {
@@ -2470,7 +2503,7 @@ impl AppView {
                         d.rounded(px(16.))
                             .border_1()
                             .border_color(p.border_strong)
-                            .shadow_lg()
+                            .shadow_md()
                     })
                     .when(!is_glass, |d| d.border_b_1().border_color(p.border))
                     .flex()
@@ -3042,7 +3075,7 @@ impl AppView {
                     .bg(black())
                     .border_1()
                     .border_color(p.border_strong)
-                    .shadow_xl()
+                    .shadow_md()
                     .child(slot::player_slot(cx));
 
                 let mut row = div()

@@ -206,6 +206,15 @@ fn eq_filter(id: &str) -> &'static str {
         .unwrap_or("")
 }
 
+/// Dedicated 60 fps video frame state, decoupled from `Player` metadata so high-frequency
+/// frame updates only repaint the video canvas without waking HUD, sidebar, or titlebar observers.
+#[derive(Default)]
+pub struct VideoFrameState {
+    pub frame: Option<Arc<RenderImage>>,
+    pub auto_trim: (f32, f32),
+    old_frames: Vec<Arc<RenderImage>>,
+}
+
 pub struct Player {
     mpv: Option<Arc<Mpv>>,
     pub init_error: Option<String>,
@@ -228,8 +237,7 @@ pub struct Player {
     pub rotation: u16,
     pub fps: f64,
     pub video_size: (f64, f64),
-    pub frame: Option<Arc<RenderImage>>,
-    old_frames: Vec<Arc<RenderImage>>,
+    pub video_frame: Entity<VideoFrameState>,
     pub auto_crop: super::aspect::AutoCrop,
     pub show_stats: bool,
     pub recording_path: Option<String>,
@@ -259,18 +267,19 @@ pub fn init(cx: &mut App) {
 }
 
 impl Player {
-    fn new(_cx: &mut Context<Self>) -> Self {
-        Self::new_inner(false)
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self::new_inner(false, cx)
     }
 
     /// Creates a standalone `Player` with its own independent `libmpv` instance (used for preview
     /// windows so volume, playback state, and idle inhibition never interfere with the main player).
-    pub fn new_standalone(_cx: &mut Context<Self>) -> Self {
-        Self::new_inner(true)
+    pub fn new_standalone(cx: &mut Context<Self>) -> Self {
+        Self::new_inner(true, cx)
     }
 
-    fn new_inner(standalone: bool) -> Self {
+    fn new_inner(standalone: bool, cx: &mut Context<Self>) -> Self {
         let s = store::settings_snapshot();
+        let video_frame = cx.new(|_| VideoFrameState::default());
         Self {
             mpv: None,
             init_error: None,
@@ -293,8 +302,7 @@ impl Player {
             rotation: 0,
             fps: 0.0,
             video_size: (0.0, 0.0),
-            frame: None,
-            old_frames: Vec::new(),
+            video_frame,
             auto_crop: super::aspect::AutoCrop::default(),
             show_stats: false,
             recording_path: None,
@@ -617,24 +625,27 @@ impl Player {
                 let Some(mpv) = &self.mpv else { return };
                 let Some(vf) = mpv.take_frame() else { return };
                 let t0 = Instant::now();
-                if store::settings_snapshot().aspect_mode == "auto" {
-                    let bars = super::aspect::detect_bars(&vf.data, vf.width, vf.height);
+                if let Some(bars) = vf.detected_bars {
                     self.auto_crop.feed(bars);
                 }
+                let auto_trim = self.auto_crop.trim;
                 if let Some(buf) = image::RgbaImage::from_raw(vf.width, vf.height, vf.data) {
                     let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
                         buf
                     )]));
-                    if let Some(prev) = self.frame.replace(img) {
-                        self.old_frames.push(prev);
-                        if self.old_frames.len() > 2 {
-                            let drop_img = self.old_frames.remove(0);
-                            cx.drop_image(drop_img, None);
+                    self.video_frame.update(cx, |vf_state, cx| {
+                        vf_state.auto_trim = auto_trim;
+                        if let Some(prev) = vf_state.frame.replace(img) {
+                            vf_state.old_frames.push(prev);
+                            if vf_state.old_frames.len() > 2 {
+                                let drop_img = vf_state.old_frames.remove(0);
+                                cx.drop_image(drop_img, None);
+                            }
                         }
-                    }
+                        cx.notify();
+                    });
                     crate::perf::add(&crate::perf::UI_FRAMES, 1);
                     crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64);
-                    cx.notify();
                 }
             }
             MpvEvent::Shutdown => {}
@@ -1037,12 +1048,16 @@ impl Player {
         self.paused = false;
         self.eof = false;
         self.error = None;
-        if let Some(prev) = self.frame.take() {
-            cx.drop_image(prev, None);
-        }
-        for img in self.old_frames.drain(..) {
-            cx.drop_image(img, None);
-        }
+        self.video_frame.update(cx, |vf, cx| {
+            vf.auto_trim = (0.0, 0.0);
+            if let Some(prev) = vf.frame.take() {
+                cx.drop_image(prev, None);
+            }
+            for img in vf.old_frames.drain(..) {
+                cx.drop_image(img, None);
+            }
+            cx.notify();
+        });
         self.refresh_idle_guard(cx);
         cx.notify();
     }

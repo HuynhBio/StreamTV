@@ -372,28 +372,30 @@ fn settings_file() -> PathBuf {
     data_dir().join("settings.json")
 }
 
-/// Settings live in `settings.json` (written atomically) and are mirrored into SQLite.
+fn window_placement_file() -> PathBuf {
+    data_dir().join("window.json")
+}
+
+/// Reads saved window placement directly from `window.json` without opening SQLite.
+pub fn load_window_placement_json() -> Option<String> {
+    std::fs::read_to_string(window_placement_file()).ok()
+}
+
+/// Atomically persists window placement to `window.json` without touching SQLite.
+pub fn save_window_placement_json(raw: &str) {
+    let _ = atomic_write_file(&window_placement_file(), raw.as_bytes());
+}
+
+/// Settings live in `settings.json` (written atomically) so startup reads zero SQLite tables.
 fn load_settings() -> Settings {
     let from_file = std::fs::read_to_string(settings_file())
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .filter(|v| v.is_object());
-    let raw = from_file.or_else(|| {
-        load_setting_json::<serde_json::Value>("settings").map(|v| match v {
-            serde_json::Value::String(t) => {
-                serde_json::from_str(&t).unwrap_or(serde_json::Value::Null)
-            }
-            v => v,
-        })
-    });
-    let Some(raw) = raw else {
+    let Some(raw) = from_file else {
         return Settings::default();
     };
-    let s = settings_from_value(raw);
-    if !settings_file().exists() {
-        let _ = write_settings_file(&s);
-    }
-    s
+    settings_from_value(raw)
 }
 
 /// Builds settings from stored JSON, keeping every field that parses cleanly.
@@ -513,7 +515,9 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     f(&mut s);
     normalize_settings(&mut s);
     let _ = write_settings_file(&s);
-    let _ = save_setting_json("settings", &s);
+    if is_db_ready() {
+        let _ = save_setting_json("settings", &s);
+    }
     *settings_lock().write() = Arc::new(s);
 }
 
@@ -833,13 +837,31 @@ pub(crate) fn db() -> &'static Mutex<Connection> {
             let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
         }
         crate::iptv::store::migrate_schema(&conn);
+        DB_READY.store(true, std::sync::atomic::Ordering::Release);
         Mutex::new(conn)
     })
 }
 
-pub fn init() {
-    let _ = db();
+static DB_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_db_ready() -> bool {
+    DB_READY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Fast startup initialization: loads `settings.json` only, deferring SQLite open & migration.
+pub fn init_settings_only() {
     let _ = settings_snapshot();
+}
+
+/// Opens SQLite and runs schema migrations (safe to call from a background executor).
+pub fn init_db() {
+    let _ = db();
+}
+
+#[allow(dead_code)]
+pub fn init() {
+    init_settings_only();
+    init_db();
 }
 
 fn load_setting_json<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {

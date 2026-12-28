@@ -9,7 +9,6 @@ use crate::iptv::store::{self as iptv_store, ChannelRecord};
 use crate::player::controller::player;
 use crate::store;
 use crate::ui::pages::epg::format_hm;
-use crate::ui::widgets::*;
 use crate::ui::*;
 use chrono::{Local, TimeZone, Utc};
 use std::time::{Duration, Instant};
@@ -19,10 +18,10 @@ const AUTO_FETCH_COOLDOWN: Duration = Duration::from_secs(600);
 pub struct TvEpgPanel {
     channel: Option<ChannelRecord>,
     preferred_live_url: Option<String>,
-    schedule: Vec<EpgProgramme>,
+    schedule: Arc<Vec<EpgProgramme>>,
     refreshing: bool,
     last_auto_fetch: Option<Instant>,
-    scroll: ScrollHandle,
+    list_state: ListState,
     _sub: Subscription,
     _tick_task: Task<()>,
 }
@@ -58,10 +57,10 @@ impl TvEpgPanel {
         let mut panel = Self {
             channel: active,
             preferred_live_url: None,
-            schedule: Vec::new(),
+            schedule: Arc::new(Vec::new()),
             refreshing: false,
             last_auto_fetch: None,
-            scroll: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(240.)),
             _sub: sub,
             _tick_task,
         };
@@ -113,9 +112,15 @@ impl TvEpgPanel {
     pub fn scroll_to_live(&self) {
         let now_ts = Utc::now().timestamp();
         if let Some(ix) = epg::live_or_next_index(&self.schedule, now_ts) {
-            self.scroll.scroll_to_top_of_item(ix);
+            self.list_state.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
         } else {
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -128,8 +133,9 @@ impl TvEpgPanel {
                 self.channel = Some(fresh);
             }
             if let Some(ch) = &self.channel {
-                self.schedule =
-                    epg::schedule_for_channel(ch.tvg_id.as_deref(), &ch.name, offset);
+                let sched = epg::schedule_for_channel(ch.tvg_id.as_deref(), &ch.name, offset);
+                self.list_state.reset(sched.len());
+                self.schedule = Arc::new(sched);
                 if ch.catchup.is_some() {
                     let streams = iptv_store::playable_channel_streams(ch.id);
                     let s_idx =
@@ -138,7 +144,8 @@ impl TvEpgPanel {
                 }
             }
         } else {
-            self.schedule.clear();
+            self.schedule = Arc::new(Vec::new());
+            self.list_state.reset(0);
         }
         self.scroll_to_live();
         cx.notify();
@@ -752,7 +759,7 @@ impl Render for TvEpgPanel {
                     .overflow_hidden()
                     .border_1()
                     .border_color(p.border_strong)
-                    .shadow_lg()
+                    .shadow_md()
             })
             .when(!is_glass, |d| d.border_l_1().border_color(p.border))
             .flex()
@@ -1186,29 +1193,34 @@ impl Render for TvEpgPanel {
                     .into_any_element()
             } else {
                 let ch = ch_opt.clone();
-                let live_url = self.preferred_live_url.as_deref();
+                let live_url = self.preferred_live_url.clone();
+                let sched = self.schedule.clone();
+                let total = sched.len();
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(
-                        page_scroll("tv-epg-panel-scroll", &self.scroll)
-                            .flex_col()
-                            .pad_bottom(px(10.))
-                            .children(self.schedule.iter().enumerate().map(|(i, prog)| {
-                                div()
-                                    .w_full()
-                                    .px(px(10.))
-                                    .pt(if i == 0 { px(10.) } else { px(6.) })
-                                    .child(render_panel_slot(
-                                        i,
-                                        prog,
-                                        now_ts,
-                                        ch.as_ref(),
-                                        live_url,
-                                        cx,
-                                    ))
-                            })),
+                        list(self.list_state.clone(), move |i, _window, cx| {
+                            let Some(prog) = sched.get(i) else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .pt(if i == 0 { px(10.) } else { px(6.) })
+                                .pb(if i + 1 == total { px(10.) } else { px(0.) })
+                                .child(render_panel_slot(
+                                    i,
+                                    prog,
+                                    now_ts,
+                                    ch.as_ref(),
+                                    live_url.as_deref(),
+                                    cx,
+                                ))
+                                .into_any_element()
+                        })
+                        .size_full(),
                     )
                     .into_any_element()
             });

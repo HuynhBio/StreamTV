@@ -339,7 +339,7 @@ pub struct EpgProgramme {
     pub channel_id: String,
     pub start_ts: i64,
     pub stop_ts: i64,
-    pub title: String,
+    pub title: gpui_kit::SharedString,
     pub description: Option<String>,
     pub category: Option<String>,
 }
@@ -1272,7 +1272,7 @@ pub(crate) fn now_next_for_channel_in(
                 channel_id: r.get(0)?,
                 start_ts: r.get(1)?,
                 stop_ts: r.get(2)?,
-                title: r.get(3)?,
+                title: r.get::<_, String>(3)?.into(),
                 description: r.get(4)?,
                 category: r.get(5)?,
             })
@@ -1352,7 +1352,7 @@ pub fn current_programmes_map(global_offset_hours: i32) -> HashMap<String, EpgPr
                 channel_id: r.get(1)?,
                 start_ts: r.get(2)?,
                 stop_ts: r.get(3)?,
-                title: r.get(4)?,
+                title: r.get::<_, String>(4)?.into(),
                 description: r.get(5)?,
                 category: r.get(6)?,
             },
@@ -1448,7 +1448,7 @@ pub fn schedule_for_channel(
                     channel_id: r.get(0)?,
                     start_ts: r.get(1)?,
                     stop_ts: r.get(2)?,
-                    title: r.get(3)?,
+                    title: r.get::<_, String>(3)?.into(),
                     description: r.get(4)?,
                     category: r.get(5)?,
                 })
@@ -1492,7 +1492,7 @@ pub fn search_programmes(query: &str, global_offset_hours: i32) -> Vec<EpgProgra
             channel_id: r.get(0)?,
             start_ts: r.get(1)?,
             stop_ts: r.get(2)?,
-            title: r.get(3)?,
+            title: r.get::<_, String>(3)?.into(),
             description: r.get(4)?,
             category: r.get(5)?,
         })

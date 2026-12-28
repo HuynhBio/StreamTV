@@ -28,6 +28,8 @@ pub struct TvSidebar {
     channels: Arc<Vec<ChannelRecord>>,
     epg_now: Arc<HashMap<String, EpgProgramme>>,
     has_sources: bool,
+    loading_initial: bool,
+    reload_serial: u64,
     last_active_key: Option<String>,
     search_input: Entity<InputState>,
     list_scroll: UniformListScrollHandle,
@@ -70,7 +72,7 @@ impl TvSidebar {
             }
         }));
 
-        let mut sidebar = Self {
+        Self {
             filter: ChannelFilter::All,
             selected_fav_list: None,
             fav_lists: Vec::new(),
@@ -80,45 +82,86 @@ impl TvSidebar {
             channels: Arc::new(Vec::new()),
             epg_now: Arc::new(HashMap::new()),
             has_sources: false,
+            loading_initial: true,
+            reload_serial: 0,
             last_active_key: init_active_key,
             search_input,
             list_scroll: UniformListScrollHandle::new(),
             _subs: subs,
-        };
-        sidebar.reload(cx);
-        sidebar
+        }
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_async(cx);
+    }
+
+    pub fn reload_async(&mut self, cx: &mut Context<Self>) {
+        if !crate::store::is_db_ready() {
+            return;
+        }
+        self.reload_serial = self.reload_serial.wrapping_add(1);
+        let serial = self.reload_serial;
         let settings = crate::store::settings_snapshot();
         let q_text = self.search_input.read(cx).value().to_string();
-        self.has_sources = !iptv_store::list_sources().is_empty();
-        self.groups = iptv_store::list_groups();
-        self.fav_lists = iptv_store::list_favorite_lists();
-        if let Some(lid) = self.selected_fav_list
-            && !self.fav_lists.iter().any(|l| l.id == lid)
-        {
-            self.selected_fav_list = None;
-        }
-        if let Some(sel) = &self.selected_group
-            && !self.groups.iter().any(|(g, _)| g == sel)
-        {
-            self.selected_group = None;
-        }
-        let rows = iptv_store::query_channels(&ChannelQuery {
-            search: &q_text,
-            group: self.selected_group.as_deref(),
-            favorites_only: self.selected_fav_list.is_none()
-                && self.filter == ChannelFilter::Favorites,
-            favorite_list_id: self.selected_fav_list,
-            recent_only: self.selected_fav_list.is_none() && self.filter == ChannelFilter::Recent,
-            include_hidden_groups: false,
-            hide_dead: settings.hide_dead_channels,
-            hide_slow: settings.hide_slow_channels,
-        });
-        self.channels = Arc::new(rows);
-        self.epg_now = Arc::new(epg::current_programmes_map(settings.epg_offset_hours));
-        cx.notify();
+        let filter = self.filter;
+        let selected_fav_list = self.selected_fav_list;
+        let selected_group = self.selected_group.clone();
+        let hide_dead = settings.hide_dead_channels;
+        let hide_slow = settings.hide_slow_channels;
+        let epg_offset = settings.epg_offset_hours;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let has_sources = !iptv_store::list_sources().is_empty();
+                    let groups = iptv_store::list_groups();
+                    let fav_lists = iptv_store::list_favorite_lists();
+                    let valid_fav_list = selected_fav_list
+                        .filter(|lid| fav_lists.iter().any(|l| l.id == *lid));
+                    let valid_group = selected_group
+                        .filter(|sel| groups.iter().any(|(g, _)| g == sel));
+                    let rows = iptv_store::query_channels(&ChannelQuery {
+                        search: &q_text,
+                        group: valid_group.as_deref(),
+                        favorites_only: valid_fav_list.is_none()
+                            && filter == ChannelFilter::Favorites,
+                        favorite_list_id: valid_fav_list,
+                        recent_only: valid_fav_list.is_none() && filter == ChannelFilter::Recent,
+                        include_hidden_groups: false,
+                        hide_dead,
+                        hide_slow,
+                    });
+                    let epg_now = epg::current_programmes_map(epg_offset);
+                    (
+                        has_sources,
+                        groups,
+                        fav_lists,
+                        valid_fav_list,
+                        valid_group,
+                        rows,
+                        epg_now,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |sb, cx| {
+                if sb.reload_serial != serial {
+                    return;
+                }
+                let (has_sources, groups, fav_lists, valid_fav_list, valid_group, rows, epg_now) =
+                    result;
+                sb.has_sources = has_sources;
+                sb.groups = groups;
+                sb.fav_lists = fav_lists;
+                sb.selected_fav_list = valid_fav_list;
+                sb.selected_group = valid_group;
+                sb.channels = Arc::new(rows);
+                sb.epg_now = Arc::new(epg_now);
+                sb.loading_initial = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn channels(&self) -> &[ChannelRecord] {
@@ -183,7 +226,7 @@ impl Render for TvSidebar {
                     .overflow_hidden()
                     .border_1()
                     .border_color(p.border_strong)
-                    .shadow_lg()
+                    .shadow_md()
             })
             .when(!is_glass && !is_tiling && !side_right, |d| {
                 d.border_r_1().border_color(p.border)
@@ -400,57 +443,134 @@ impl Render for TvSidebar {
                                         })),
                                 )
                                 .when(open, |box_d| {
-                                    box_d.child(
-                                        div()
-                                            .id("group-chips-strip")
-                                            .max_h(px(140.))
-                                            .overflow_y_scroll()
-                                            .p(px(6.))
-                                            .rounded(px(6.))
-                                            .bg(p.bg)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(4.))
-                                            .child(category_pill(
-                                                "grp-all",
-                                                t("All groups").to_string(),
-                                                selected.is_none(),
-                                                cx,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.selected_group = None;
-                                                    this.show_groups = false;
-                                                    this.reload(cx);
-                                                }),
-                                            ))
-                                            .children(self.groups.iter().enumerate().map(
-                                                |(i, (g, n))| {
-                                                    let is_sel =
-                                                        selected.as_deref() == Some(g.as_str());
-                                                    let g_name = g.clone();
-                                                    category_pill(
-                                                        SharedString::from(format!("grp-{i}")),
-                                                        format!("{g} ({n})"),
-                                                        is_sel,
-                                                        cx,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.selected_group =
-                                                                Some(g_name.clone());
-                                                            this.show_groups = false;
-                                                            this.reload(cx);
-                                                        }),
-                                                    )
-                                                },
-                                            )),
-                                    )
+                                    if self.groups.len() > 24 {
+                                        let groups = Arc::new(self.groups.clone());
+                                        let total_g = groups.len() + 1;
+                                        let sel_g = selected.clone();
+                                        let sb_weak = cx.entity().downgrade();
+                                        box_d.child(
+                                            div()
+                                                .id("group-chips-strip")
+                                                .h(px(140.))
+                                                .w_full()
+                                                .p(px(4.))
+                                                .rounded(px(6.))
+                                                .bg(p.bg)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .child(
+                                                    uniform_list("sb-groups-list", total_g, move |range, _window, cx| {
+                                                        let p = pal(cx);
+                                                        range
+                                                            .map(|idx| {
+                                                                let weak = sb_weak.clone();
+                                                                let (label, active, next_val) = if idx == 0 {
+                                                                    (t("All groups").to_string(), sel_g.is_none(), None)
+                                                                } else {
+                                                                    let (g, n) = &groups[idx - 1];
+                                                                    (
+                                                                        format!("{g} ({n})"),
+                                                                        sel_g.as_deref() == Some(g.as_str()),
+                                                                        Some(g.clone()),
+                                                                    )
+                                                                };
+                                                                div()
+                                                                    .h(px(26.))
+                                                                    .w_full()
+                                                                    .pb(px(2.))
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(format!("grp-v-{idx}")))
+                                                                            .size_full()
+                                                                            .px(px(8.))
+                                                                            .rounded(px(4.))
+                                                                            .cursor_pointer()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .text_size(px(11.5))
+                                                                            .when(active, |d| {
+                                                                                d.bg(p.accent.opacity(0.15))
+                                                                                    .text_color(p.accent)
+                                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                            })
+                                                                            .when(!active, |d| {
+                                                                                d.text_color(p.text2)
+                                                                                    .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                                                            })
+                                                                            .truncate()
+                                                                            .child(label)
+                                                                            .on_click(move |_, _, cx| {
+                                                                                if let Some(sb) = weak.upgrade() {
+                                                                                    let val = next_val.clone();
+                                                                                    sb.update(cx, |this, cx| {
+                                                                                        this.selected_group = val;
+                                                                                        this.show_groups = false;
+                                                                                        this.reload(cx);
+                                                                                    });
+                                                                                }
+                                                                            }),
+                                                                    )
+                                                            })
+                                                            .collect()
+                                                    })
+                                                    .size_full(),
+                                                ),
+                                        )
+                                    } else {
+                                        box_d.child(
+                                            div()
+                                                .id("group-chips-strip")
+                                                .max_h(px(140.))
+                                                .overflow_y_scroll()
+                                                .p(px(6.))
+                                                .rounded(px(6.))
+                                                .bg(p.bg)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.))
+                                                .child(category_pill(
+                                                    "grp-all",
+                                                    t("All groups").to_string(),
+                                                    selected.is_none(),
+                                                    cx,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.selected_group = None;
+                                                        this.show_groups = false;
+                                                        this.reload(cx);
+                                                    }),
+                                                ))
+                                                .children(self.groups.iter().enumerate().map(
+                                                    |(i, (g, n))| {
+                                                        let is_sel =
+                                                            selected.as_deref() == Some(g.as_str());
+                                                        let g_name = g.clone();
+                                                        category_pill(
+                                                            SharedString::from(format!("grp-{i}")),
+                                                            format!("{g} ({n})"),
+                                                            is_sel,
+                                                            cx,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.selected_group =
+                                                                    Some(g_name.clone());
+                                                                this.show_groups = false;
+                                                                this.reload(cx);
+                                                            }),
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                    }
                                 }),
                         )
                     }),
             )
             // Virtualized channel list or empty state
             .child(if count == 0 {
-                let (title, sub) = if !self.has_sources {
+                let (title, sub) = if self.loading_initial {
+                    (t("Loading…"), "")
+                } else if !self.has_sources {
                     (
                         t("No playlists loaded yet"),
                         t("Open Playlists to import local .m3u / .m3u8 / .txt files or add remote URLs."),
@@ -490,7 +610,7 @@ impl Render for TvSidebar {
                             .text_center()
                             .child(sub.to_string()),
                     )
-                    .when(!self.has_sources, |d| {
+                    .when(!self.loading_initial && !self.has_sources, |d| {
                         d.child(
                             div()
                                 .id("empty-open-sources")

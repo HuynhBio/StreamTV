@@ -1462,6 +1462,7 @@ impl SettingsPage {
 
     fn render_player(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
+        let sp = cx.entity().downgrade();
         let mut col = div().flex().flex_col().gap_5();
 
         col = col.child(toggle_row(
@@ -1470,10 +1471,13 @@ impl SettingsPage {
             Some(t("Use GPU video decoding when available")),
             s.hwdec,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.hwdec = on);
-                player_ctrl::player(cx).update(cx, |pl, _| pl.apply_settings());
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.hwdec = on);
+                    player_ctrl::player(cx).update(cx, |pl, _| pl.apply_settings());
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -1483,10 +1487,13 @@ impl SettingsPage {
             Some(t("Smooth interlaced 1080i / 576i TV broadcasts")),
             s.deinterlace,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.deinterlace = on);
-                player_ctrl::player(cx).update(cx, |pl, _| pl.apply_settings());
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.deinterlace = on);
+                    player_ctrl::player(cx).update(cx, |pl, _| pl.apply_settings());
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -1499,6 +1506,7 @@ impl SettingsPage {
                 .gap_2()
                 .children(aspect::MODES.iter().copied().map(|(val, lbl)| {
                     let active = s.aspect_mode == val;
+                    let sp = sp.clone();
                     choice_btn(
                         SharedString::from(format!("aspect-{val}")),
                         t(lbl),
@@ -1506,7 +1514,11 @@ impl SettingsPage {
                         cx,
                         move |_, cx| {
                             store::update_settings(|s| s.aspect_mode = val.into());
-                            cx.refresh_windows();
+                            let pl = player_ctrl::player(cx);
+                            let vf = pl.read(cx).video_frame.clone();
+                            vf.update(cx, |_, cx| cx.notify());
+                            pl.update(cx, |_, cx| cx.notify());
+                            notify_settings_page(&sp, cx);
                         },
                     )
                 })),
@@ -1519,6 +1531,7 @@ impl SettingsPage {
             div().flex().flex_wrap().gap_2().children(
                 player_ctrl::EQ_PRESETS.iter().copied().map(|(val, lbl, _)| {
                     let active = s.eq_preset == val;
+                    let sp = sp.clone();
                     choice_btn(
                         SharedString::from(format!("eq-{val}")),
                         t(lbl),
@@ -1527,7 +1540,7 @@ impl SettingsPage {
                         move |_, cx| {
                             store::update_settings(|s| s.eq_preset = val.into());
                             player_ctrl::player(cx).update(cx, |pl, _| pl.apply_settings());
-                            cx.refresh_windows();
+                            notify_settings_page(&sp, cx);
                         },
                     )
                 }),
@@ -1541,9 +1554,12 @@ impl SettingsPage {
             None,
             s.double_click_fullscreen,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.double_click_fullscreen = on);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.double_click_fullscreen = on);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -1553,9 +1569,12 @@ impl SettingsPage {
             None,
             s.video_wheel_volume,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.video_wheel_volume = on);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.video_wheel_volume = on);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -1565,10 +1584,13 @@ impl SettingsPage {
             None,
             s.pip_always_on_top,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.pip_always_on_top = on);
-                crate::ui::pip::apply_always_on_top(cx);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.pip_always_on_top = on);
+                    crate::ui::pip::apply_always_on_top(cx);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -1578,9 +1600,12 @@ impl SettingsPage {
             Some(t("Automatically open PiP when minimizing the main window while watching TV")),
             s.auto_pip,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.auto_pip = on);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.auto_pip = on);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -1590,10 +1615,13 @@ impl SettingsPage {
             Some(t("Hide dead channels, dead backup stream sources, and failed playlists")),
             s.hide_dead_channels,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.hide_dead_channels = on);
-                crate::ui::app::notify_catalog_changed(cx);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.hide_dead_channels = on);
+                    crate::ui::app::notify_catalog_changed(cx);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -1603,10 +1631,13 @@ impl SettingsPage {
             Some(t("Hide channels and backup stream sources marked Slow by Stream Health Check")),
             s.hide_slow_channels,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.hide_slow_channels = on);
-                crate::ui::app::notify_catalog_changed(cx);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.hide_slow_channels = on);
+                    crate::ui::app::notify_catalog_changed(cx);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -1623,12 +1654,15 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(small_btn("epg-set-dec", "-", cx, |_, cx| {
-                    store::update_settings(|s| {
-                        s.epg_offset_hours = (s.epg_offset_hours - 1).clamp(-12, 12);
-                    });
-                    crate::ui::app::notify_catalog_changed(cx);
-                    cx.refresh_windows();
+                .child(small_btn("epg-set-dec", "-", cx, {
+                    let sp = sp.clone();
+                    move |_, cx| {
+                        store::update_settings(|s| {
+                            s.epg_offset_hours = (s.epg_offset_hours - 1).clamp(-12, 12);
+                        });
+                        crate::ui::app::notify_catalog_changed(cx);
+                        notify_settings_page(&sp, cx);
+                    }
                 }))
                 .child(
                     div()
@@ -1638,17 +1672,23 @@ impl SettingsPage {
                         .text_color(p.text)
                         .child(epg_off_str),
                 )
-                .child(small_btn("epg-set-inc", "+", cx, |_, cx| {
-                    store::update_settings(|s| {
-                        s.epg_offset_hours = (s.epg_offset_hours + 1).clamp(-12, 12);
-                    });
-                    crate::ui::app::notify_catalog_changed(cx);
-                    cx.refresh_windows();
+                .child(small_btn("epg-set-inc", "+", cx, {
+                    let sp = sp.clone();
+                    move |_, cx| {
+                        store::update_settings(|s| {
+                            s.epg_offset_hours = (s.epg_offset_hours + 1).clamp(-12, 12);
+                        });
+                        crate::ui::app::notify_catalog_changed(cx);
+                        notify_settings_page(&sp, cx);
+                    }
                 }))
-                .child(small_btn("epg-set-rst", t("Reset"), cx, |_, cx| {
-                    store::update_settings(|s| s.epg_offset_hours = 0);
-                    crate::ui::app::notify_catalog_changed(cx);
-                    cx.refresh_windows();
+                .child(small_btn("epg-set-rst", t("Reset"), cx, {
+                    let sp = sp.clone();
+                    move |_, cx| {
+                        store::update_settings(|s| s.epg_offset_hours = 0);
+                        crate::ui::app::notify_catalog_changed(cx);
+                        notify_settings_page(&sp, cx);
+                    }
                 })),
             cx,
         ));
@@ -1865,6 +1905,7 @@ impl SettingsPage {
                         .child(div().flex().gap_1p5().children(rec_formats.into_iter().map(
                             |(val, lbl)| {
                                 let active = s.recording_format == val;
+                                let sp = sp.clone();
                                 choice_btn(
                                     SharedString::from(format!("recfmt-{val}")),
                                     lbl,
@@ -1874,7 +1915,7 @@ impl SettingsPage {
                                         store::update_settings(|st| {
                                             st.recording_format = val.into()
                                         });
-                                        cx.refresh_windows();
+                                        notify_settings_page(&sp, cx);
                                     },
                                 )
                             },
@@ -1892,6 +1933,7 @@ impl SettingsPage {
                 .gap_2()
                 .children(ts_sizes.iter().copied().map(|mb| {
                     let active = s.timeshift_mb == mb;
+                    let sp = sp.clone();
                     choice_btn(
                         SharedString::from(format!("tsbuf-{mb}")),
                         &format!("{mb} MB"),
@@ -1899,7 +1941,7 @@ impl SettingsPage {
                         cx,
                         move |_, cx| {
                             store::update_settings(|st| st.timeshift_mb = mb);
-                            cx.refresh_windows();
+                            notify_settings_page(&sp, cx);
                         },
                     )
                 })),
@@ -1911,6 +1953,7 @@ impl SettingsPage {
 
     fn render_shortcuts(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
+        let sp = cx.entity().downgrade();
         let mut col = div().flex().flex_col().gap_5();
 
         col = col.child(
@@ -1924,9 +1967,12 @@ impl SettingsPage {
                         .text_color(p.text2)
                         .child(format!("{} IPTV actions", shortcuts::ALL.len())),
                 )
-                .child(small_btn("reset-all-keys", t("Reset all"), cx, |_, cx| {
-                    store::update_settings(|s| shortcuts::reset_all(&mut s.shortcuts));
-                    cx.refresh_windows();
+                .child(small_btn("reset-all-keys", t("Reset all"), cx, {
+                    let sp = sp.clone();
+                    move |_, cx| {
+                        store::update_settings(|s| shortcuts::reset_all(&mut s.shortcuts));
+                        notify_settings_page(&sp, cx);
+                    }
                 })),
         );
 
@@ -2014,6 +2060,7 @@ impl SettingsPage {
                                         })),
                                 )
                                 .when(custom, |d| {
+                                    let sp = sp.clone();
                                     d.child(small_btn(
                                         SharedString::from(format!("kb-rst-{}", action.id())),
                                         t("Reset"),
@@ -2022,7 +2069,7 @@ impl SettingsPage {
                                             store::update_settings(|s| {
                                                 shortcuts::reset_binding(&mut s.shortcuts, action);
                                             });
-                                            cx.refresh_windows();
+                                            notify_settings_page(&sp, cx);
                                         },
                                     ))
                                 }),
@@ -2038,6 +2085,7 @@ impl SettingsPage {
 
     fn render_network(&self, s: &Settings, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
+        let sp = cx.entity().downgrade();
         let mut col = div().flex().flex_col().gap_5();
 
         col = col.child(
@@ -2079,9 +2127,12 @@ impl SettingsPage {
             Some(t("Avoid IPv6 routing issues on some ISPs")),
             s.ipv4_only,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.ipv4_only = on);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.ipv4_only = on);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -2091,9 +2142,12 @@ impl SettingsPage {
             None,
             s.auto_reconnect,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.auto_reconnect = on);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.auto_reconnect = on);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -2204,9 +2258,12 @@ impl SettingsPage {
             )),
             s.acestream_autostart,
             cx,
-            |on, _, cx| {
-                store::update_settings(|s| s.acestream_autostart = on);
-                cx.refresh_windows();
+            {
+                let sp = sp.clone();
+                move |on, _, cx| {
+                    store::update_settings(|s| s.acestream_autostart = on);
+                    notify_settings_page(&sp, cx);
+                }
             },
         ));
 
@@ -2220,6 +2277,7 @@ impl SettingsPage {
                 .gap_2()
                 .children(display_opts.into_iter().map(|(val, lbl)| {
                     let active = s.display_server == val;
+                    let sp = sp.clone();
                     choice_btn(
                         SharedString::from(format!("ds-{val}")),
                         t(lbl),
@@ -2227,7 +2285,7 @@ impl SettingsPage {
                         cx,
                         move |_, cx| {
                             store::update_settings(|s| s.display_server = val.into());
-                            cx.refresh_windows();
+                            notify_settings_page(&sp, cx);
                         },
                     )
                 })),
@@ -2653,6 +2711,12 @@ impl Render for SettingsPage {
                         ),
                 ),
             )
+    }
+}
+
+fn notify_settings_page(sp: &WeakEntity<SettingsPage>, cx: &mut App) {
+    if let Some(page) = sp.upgrade() {
+        page.update(cx, |_, cx| cx.notify());
     }
 }
 

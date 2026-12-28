@@ -67,10 +67,10 @@ pub struct EpgPage {
     edit_name_input: Entity<InputState>,
     edit_num_input: Entity<InputState>,
     editing_membership: Vec<i64>,
-    // Scroll handles
+    // Scroll handles / virtualized list states
     scroll_main: ScrollHandle,
-    scroll_channels: ScrollHandle,
-    scroll_schedule: ScrollHandle,
+    schedule_list_state: ListState,
+    search_list_state: ListState,
     _subs: Vec<Subscription>,
 }
 
@@ -225,8 +225,8 @@ impl EpgPage {
             edit_num_input,
             editing_membership: Vec::new(),
             scroll_main: ScrollHandle::new(),
-            scroll_channels: ScrollHandle::new(),
-            scroll_schedule: ScrollHandle::new(),
+            schedule_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
+            search_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
             _subs: subs,
         };
         page.reload(cx);
@@ -313,9 +313,15 @@ impl EpgPage {
     fn scroll_schedule_to_live(&self) {
         let now_ts = Utc::now().timestamp();
         if let Some(ix) = epg::live_or_next_index(&self.selected_schedule, now_ts) {
-            self.scroll_schedule.scroll_to_top_of_item(ix);
+            self.schedule_list_state.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
         } else {
-            self.scroll_schedule.set_offset(point(px(0.), px(0.)));
+            self.schedule_list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -329,6 +335,7 @@ impl EpgPage {
         } else {
             self.selected_schedule.clear();
         }
+        self.schedule_list_state.reset(self.selected_schedule.len());
         self.scroll_schedule_to_live();
     }
 
@@ -340,6 +347,7 @@ impl EpgPage {
             let offset = store::settings_snapshot().epg_offset_hours;
             self.search_results = epg::search_programmes(&q, offset);
         }
+        self.search_list_state.reset(self.search_results.len());
         cx.notify();
     }
 
@@ -1482,51 +1490,54 @@ impl EpgPage {
                     .border_1()
                     .border_color(p.border)
                     .overflow_hidden()
-                    .child(
-                        page_scroll("epg-search-scroll", &self.scroll_schedule)
-                            .flex_col()
-                            .child(
-                                div()
-                                    .p_4()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .when(self.search_results.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .py_8()
-                                                .text_center()
-                                                .text_sm()
-                                                .text_color(p.text2)
-                                                .child(t("No matching programmes found").to_string()),
-                                        )
-                                    })
-                                    .children(self.search_results.iter().enumerate().map(
-                                        |(i, prog)| {
-                                            let matched_ch = self.channels.iter().find(|c| {
-                                                c.tvg_id.as_deref().is_some_and(|id| {
-                                                    id.eq_ignore_ascii_case(&prog.channel_id)
-                                                }) || c.name.eq_ignore_ascii_case(&prog.channel_id)
-                                            });
-                                            let live_url = matched_ch.and_then(|c| {
-                                                self.catchup_live_urls.get(&c.id).map(String::as_str)
-                                            });
-                                            render_programme_card(
-                                                SharedString::from(format!("epg-sr-{i}")),
-                                                prog,
-                                                now_ts,
-                                                matched_ch.cloned(),
-                                                live_url,
-                                                true,
-                                                cx,
-                                            )
-                                        },
-                                    )),
-                            ),
-                    ),
+                    .child(if self.search_results.is_empty() {
+                        div()
+                            .p_4()
+                            .py_8()
+                            .text_center()
+                            .text_sm()
+                            .text_color(p.text2)
+                            .child(t("No matching programmes found").to_string())
+                            .into_any_element()
+                    } else {
+                        let results = Arc::new(self.search_results.clone());
+                        let total = results.len();
+                        let channels = Arc::new(self.channels.clone());
+                        let live_urls = Arc::new(self.catchup_live_urls.clone());
+                        list(self.search_list_state.clone(), move |i, _window, cx| {
+                            let Some(prog) = results.get(i) else {
+                                return div().into_any_element();
+                            };
+                            let matched_ch = channels.iter().find(|c| {
+                                c.tvg_id.as_deref().is_some_and(|id| {
+                                    id.eq_ignore_ascii_case(&prog.channel_id)
+                                }) || c.name.eq_ignore_ascii_case(&prog.channel_id)
+                            });
+                            let live_url = matched_ch
+                                .and_then(|c| live_urls.get(&c.id).map(String::as_str));
+                            div()
+                                .w_full()
+                                .px_4()
+                                .pt(if i == 0 { px(16.) } else { px(8.) })
+                                .pb(if i + 1 == total { px(16.) } else { px(0.) })
+                                .child(render_programme_card(
+                                    SharedString::from(format!("epg-sr-{i}")),
+                                    prog,
+                                    now_ts,
+                                    matched_ch.cloned(),
+                                    live_url,
+                                    true,
+                                    cx,
+                                ))
+                                .into_any_element()
+                        })
+                        .size_full()
+                        .into_any_element()
+                    }),
             );
         } else {
-            // Two-pane channel list + day schedule timeline
+            // Two-pane channel list (virtualized) + day schedule timeline
+            let ch_count = self.channels.len();
             let left_pane = div()
                 .w(px(280.))
                 .flex_none()
@@ -1536,90 +1547,111 @@ impl EpgPage {
                 .border_1()
                 .border_color(p.border)
                 .overflow_hidden()
-                .child(
-                    page_scroll("epg-ch-scroll", &self.scroll_channels)
-                        .flex_col()
-                        .child(
-                            div()
-                                .p_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .when(self.channels.is_empty(), |d| {
-                                    d.child(
+                .child(if ch_count == 0 {
+                    div()
+                        .p_4()
+                        .text_xs()
+                        .text_color(p.text2)
+                        .text_center()
+                        .child(t("No playlists loaded yet").to_string())
+                        .into_any_element()
+                } else {
+                    let channels = Arc::new(self.channels.clone());
+                    let epg_now = Arc::new(self.epg_now_map.clone());
+                    let sel_key = self.selected_channel_key.clone();
+                    let page_weak = cx.entity().downgrade();
+                    uniform_list("epg-ch-list", ch_count, move |range, _window, cx| {
+                        let p = pal(cx);
+                        range
+                            .map(|idx| {
+                                let ch = &channels[idx];
+                                let is_sel =
+                                    sel_key.as_deref() == Some(ch.channel_key.as_str());
+                                let now_prog = epg::lookup_in_map(
+                                    &epg_now,
+                                    ch.tvg_id.as_deref(),
+                                    &ch.name,
+                                );
+                                let key = ch.channel_key.clone();
+                                let weak = page_weak.clone();
+                                div()
+                                    .h(px(48.))
+                                    .w_full()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .child(
                                         div()
-                                            .p_4()
-                                            .text_xs()
-                                            .text_color(p.text2)
-                                            .text_center()
-                                            .child(t("No playlists loaded yet").to_string()),
-                                    )
-                                })
-                                .children(self.channels.iter().take(250).map(|ch| {
-                                    let is_sel = self.selected_channel_key.as_deref()
-                                        == Some(ch.channel_key.as_str());
-                                    let now_prog = epg::lookup_in_map(
-                                        &self.epg_now_map,
-                                        ch.tvg_id.as_deref(),
-                                        &ch.name,
-                                    );
-                                    let key = ch.channel_key.clone();
-                                    div()
-                                        .id(SharedString::from(format!("epg-ch-{}", ch.id)))
-                                        .px_2p5()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .cursor_pointer()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .when(is_sel, |d| d.bg(p.hover))
-                                        .when(!is_sel, |d| d.hover(move |s| s.bg(p.surface2)))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(if is_sel {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(p.text)
-                                                        .truncate()
-                                                        .child(format!("{} · {}", ch.number, ch.name)),
-                                                )
-                                                .when(now_prog.is_some(), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .size_2()
-                                                            .flex_none()
-                                                            .rounded_full()
-                                                            .bg(p.accent),
-                                                    )
-                                                }),
-                                        )
-                                        .when_some(now_prog, |d, pr| {
-                                            d.child(
+                                            .id(SharedString::from(format!("epg-ch-{}", ch.id)))
+                                            .size_full()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_col()
+                                            .justify_center()
+                                            .gap_0p5()
+                                            .when(is_sel, |d| d.bg(p.hover))
+                                            .when(!is_sel, |d| {
+                                                d.hover(move |s| s.bg(p.surface2))
+                                            })
+                                            .child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(p.text2)
-                                                    .truncate()
-                                                    .child(pr.title.clone()),
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(if is_sel {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "{} · {}",
+                                                                ch.number, ch.name
+                                                            )),
+                                                    )
+                                                    .when(now_prog.is_some(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .size_2()
+                                                                .flex_none()
+                                                                .rounded_full()
+                                                                .bg(p.accent),
+                                                        )
+                                                    }),
                                             )
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_channel_key = Some(key.clone());
-                                            this.reload_selected_schedule();
-                                            cx.notify();
-                                        }))
-                                })),
-                        ),
-                );
+                                            .when_some(now_prog, |d, pr| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text2)
+                                                        .truncate()
+                                                        .child(pr.title.clone()),
+                                                )
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(pg) = weak.upgrade() {
+                                                    let k = key.clone();
+                                                    pg.update(cx, |this, cx| {
+                                                        this.selected_channel_key = Some(k);
+                                                        this.reload_selected_schedule();
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }),
+                                    )
+                            })
+                            .collect()
+                    })
+                    .size_full()
+                    .into_any_element()
+                });
 
             let right_pane = div()
                 .flex_1()
@@ -1745,30 +1777,38 @@ impl EpgPage {
                         )
                         .into_any_element()
                 } else {
+                    let sched = Arc::new(self.selected_schedule.clone());
+                    let total = sched.len();
+                    let sel_ch = selected_channel.clone();
+                    let live_url = selected_channel
+                        .as_ref()
+                        .and_then(|c| self.catchup_live_urls.get(&c.id).cloned());
                     div()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .child(
-                            page_scroll("epg-sched-scroll", &self.scroll_schedule)
-                                .flex_col()
-                                .pad_bottom(px(16.))
-                                .children(self.selected_schedule.iter().enumerate().map(
-                                    |(i, prog)| {
-                                        let live_url = selected_channel.as_ref().and_then(|c| {
-                                            self.catchup_live_urls.get(&c.id).map(String::as_str)
-                                        });
-                                        div().w_full().px_4().pt_2().child(render_programme_card(
-                                            SharedString::from(format!("epg-slot-{i}")),
-                                            prog,
-                                            now_ts,
-                                            selected_channel.clone(),
-                                            live_url,
-                                            false,
-                                            cx,
-                                        ))
-                                    },
-                                )),
+                            list(self.schedule_list_state.clone(), move |i, _window, cx| {
+                                let Some(prog) = sched.get(i) else {
+                                    return div().into_any_element();
+                                };
+                                div()
+                                    .w_full()
+                                    .px_4()
+                                    .pt_2()
+                                    .pb(if i + 1 == total { px(16.) } else { px(0.) })
+                                    .child(render_programme_card(
+                                        SharedString::from(format!("epg-slot-{i}")),
+                                        prog,
+                                        now_ts,
+                                        sel_ch.clone(),
+                                        live_url.as_deref(),
+                                        false,
+                                        cx,
+                                    ))
+                                    .into_any_element()
+                            })
+                            .size_full(),
                         )
                         .into_any_element()
                 });
@@ -2813,132 +2853,172 @@ impl EpgPage {
                                 )
                                 .into_any_element()
                         } else {
+                            let members = Arc::new(self.selected_group_channels.clone());
+                            let m_count = members.len();
+                            let list_h = ((m_count as f32) * 40.0).min(310.0);
                             let grp_for_rm = active_grp.clone();
+                            let page_weak = cx.entity().downgrade();
                             div()
-                                .id("grp-ch-members")
-                                .max_h(px(310.))
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .children(self.selected_group_channels.iter().enumerate().map(
-                                    |(mi, ch)| {
-                                        let ch_play = ch.clone();
-                                        let ch_name = ch.name.clone();
-                                        let key_rm = ch.channel_key.clone();
-                                        let g_rm = grp_for_rm.clone();
-                                        let dot = match ch.health_status {
-                                            Some(HealthStatus::Ok) => Some(rgb(0x22c55e)),
-                                            Some(HealthStatus::Slow) => Some(rgb(0xeab308)),
-                                            Some(HealthStatus::Dead) => Some(rgb(0xef4444)),
-                                            None => None,
-                                        };
-                                        div()
-                                            .px_2p5()
-                                            .py_1p5()
-                                            .rounded_lg()
-                                            .bg(p.surface)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
+                                .h(px(list_h))
+                                .w_full()
+                                .child(
+                                    uniform_list("grp-ch-members-list", m_count, move |range, _window, cx| {
+                                        let p = pal(cx);
+                                        range
+                                            .map(|mi| {
+                                                let ch = &members[mi];
+                                                let ch_play = ch.clone();
+                                                let ch_name = ch.name.clone();
+                                                let key_rm = ch.channel_key.clone();
+                                                let g_rm = grp_for_rm.clone();
+                                                let weak = page_weak.clone();
+                                                let dot = match ch.health_status {
+                                                    Some(HealthStatus::Ok) => Some(p.status_live),
+                                                    Some(HealthStatus::Slow) => Some(p.accent_4k),
+                                                    Some(HealthStatus::Dead) => Some(p.status_rec),
+                                                    None => None,
+                                                };
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .min_w_0()
-                                                    .flex_1()
+                                                    .h(px(40.))
+                                                    .w_full()
+                                                    .pb_1()
                                                     .child(
                                                         div()
-                                                            .text_xs()
-                                                            .text_color(p.text3)
-                                                            .w(px(32.))
-                                                            .flex_none()
-                                                            .child(format!("#{}", ch.number)),
-                                                    )
-                                                    .when_some(dot, |el, col| {
-                                                        el.child(
-                                                            div()
-                                                                .size(px(7.))
-                                                                .flex_none()
-                                                                .rounded_full()
-                                                                .bg(col),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(p.text)
-                                                            .truncate()
-                                                            .child(ch.name.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_0p5()
-                                                    .flex_none()
-                                                    .child(
-                                                        icon_button(
-                                                            SharedString::from(format!(
-                                                                "grp-ch-play-{mi}"
-                                                            )),
-                                                            "play-fill",
-                                                            cx,
-                                                        )
-                                                        .on_click(move |_, window, cx| {
-                                                            crate::ui::app::play_channel_with_history(
-                                                                ch_play.clone(),
-                                                                cx,
-                                                            );
-                                                            crate::ui::app::go_to(
-                                                                crate::ui::app::Route::Tv,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        icon_button(
-                                                            SharedString::from(format!(
-                                                                "grp-ch-rm-{mi}"
-                                                            )),
-                                                            "x",
-                                                            cx,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if let Ok(out) =
-                                                                    iptv_store::remove_channel_from_group(
-                                                                        &key_rm, &g_rm,
+                                                            .size_full()
+                                                            .px_2p5()
+                                                            .rounded(p.layout.btn_radius)
+                                                            .bg(p.surface)
+                                                            .border_1()
+                                                            .border_color(p.border)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .min_w_0()
+                                                                    .flex_1()
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_xs()
+                                                                            .text_color(p.text3)
+                                                                            .w(px(32.))
+                                                                            .flex_none()
+                                                                            .child(format!(
+                                                                                "#{}",
+                                                                                ch.number
+                                                                            )),
                                                                     )
-                                                                {
-                                                                    this.reload(cx);
-                                                                    crate::ui::app::notify_catalog_changed(cx);
-                                                                    let msg = match out {
-                                                                        iptv_store::RemoveFromGroupOutcome::ReturnedToOriginal(orig) => {
-                                                                            tf!("Removed \"{0}\" (returned to \"{1}\")", ch_name, orig)
-                                                                        }
-                                                                        iptv_store::RemoveFromGroupOutcome::MovedToUncategorized => {
-                                                                            tf!("Removed \"{0}\" from \"{1}\"", ch_name, g_rm)
-                                                                        }
-                                                                        iptv_store::RemoveFromGroupOutcome::Hidden => {
-                                                                            tf!("Deleted channel \"{0}\"", ch_name)
-                                                                        }
-                                                                    };
-                                                                    toast(cx, msg);
-                                                                }
-                                                            },
-                                                        )),
-                                                    ),
-                                            )
-                                    },
-                                ))
+                                                                    .when_some(dot, |el, col| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .size(px(7.))
+                                                                                .flex_none()
+                                                                                .rounded_full()
+                                                                                .bg(col),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(p.text)
+                                                                            .truncate()
+                                                                            .child(ch.name.clone()),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_0p5()
+                                                                    .flex_none()
+                                                                    .child(
+                                                                        icon_button(
+                                                                            SharedString::from(
+                                                                                format!(
+                                                                                    "grp-ch-play-{mi}"
+                                                                                ),
+                                                                            ),
+                                                                            "play-fill",
+                                                                            cx,
+                                                                        )
+                                                                        .on_click(
+                                                                            move |_, window, cx| {
+                                                                                crate::ui::app::play_channel_with_history(
+                                                                                    ch_play.clone(),
+                                                                                    cx,
+                                                                                );
+                                                                                crate::ui::app::go_to(
+                                                                                    crate::ui::app::Route::Tv,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .child(
+                                                                        icon_button(
+                                                                            SharedString::from(
+                                                                                format!(
+                                                                                    "grp-ch-rm-{mi}"
+                                                                                ),
+                                                                            ),
+                                                                            "x",
+                                                                            cx,
+                                                                        )
+                                                                        .on_click(move |_, _, cx| {
+                                                                            if let Some(pg) =
+                                                                                weak.upgrade()
+                                                                            {
+                                                                                let key_rm =
+                                                                                    key_rm.clone();
+                                                                                let g_rm =
+                                                                                    g_rm.clone();
+                                                                                let ch_name =
+                                                                                    ch_name.clone();
+                                                                                pg.update(
+                                                                                    cx,
+                                                                                    |this, cx| {
+                                                                                        if let Ok(out) =
+                                                                                            iptv_store::remove_channel_from_group(
+                                                                                                &key_rm,
+                                                                                                &g_rm,
+                                                                                            )
+                                                                                        {
+                                                                                            this.reload(cx);
+                                                                                            crate::ui::app::notify_catalog_changed(cx);
+                                                                                            let msg = match out {
+                                                                                                iptv_store::RemoveFromGroupOutcome::ReturnedToOriginal(orig) => {
+                                                                                                    tf!("Removed \"{0}\" (returned to \"{1}\")", ch_name, orig)
+                                                                                                }
+                                                                                                iptv_store::RemoveFromGroupOutcome::MovedToUncategorized => {
+                                                                                                    tf!("Removed \"{0}\" from \"{1}\"", ch_name, g_rm)
+                                                                                                }
+                                                                                                iptv_store::RemoveFromGroupOutcome::Hidden => {
+                                                                                                    tf!("Deleted channel \"{0}\"", ch_name)
+                                                                                                }
+                                                                                            };
+                                                                                            toast(cx, msg);
+                                                                                        }
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        }),
+                                                                    ),
+                                                            ),
+                                                    )
+                                            })
+                                            .collect()
+                                    })
+                                    .size_full(),
+                                )
                                 .into_any_element()
                         })
                         .into_any_element()
@@ -3119,146 +3199,196 @@ impl EpgPage {
                             )
                     })),
             )
-            // Channels inside the selected list with Up / Down manual ordering
-            .child(
+            // Channels inside the selected list with Up / Down manual ordering (virtualized)
+            .child(if self.selected_list_channels.is_empty() {
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .when(self.selected_list_channels.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .py_6()
-                                .text_center()
-                                .text_xs()
-                                .text_color(p.text3)
-                                .child(
-                                    t("No channels in this list yet. Select a channel on the right to add it.")
-                                        .to_string(),
-                                ),
-                        )
-                    })
-                    .children(self.selected_list_channels.iter().enumerate().map(|(i, ch)| {
-                        let total = self.selected_list_channels.len();
-                        let key_up = ch.channel_key.clone();
-                        let key_dn = ch.channel_key.clone();
-                        let key_rm = ch.channel_key.clone();
-                        let ch_play = ch.clone();
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(p.surface2)
-                            .border_1()
-                            .border_color(p.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text3)
-                                            .w(px(26.))
-                                            .child(format!("#{}", ch.number)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(p.text)
-                                            .truncate()
-                                            .child(ch.name.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_none()
-                                    .when(i > 0, |d| {
-                                        d.child(
-                                            icon_button(
-                                                SharedString::from(format!("ord-up-{i}")),
-                                                "arrow-up",
-                                                cx,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = iptv_store::move_favorite_item(
-                                                    sel_list_id,
-                                                    &key_up,
-                                                    -1,
-                                                );
-                                                this.refresh_selected_list_channels();
-                                                crate::ui::app::notify_catalog_changed(cx);
-                                                cx.notify();
-                                            })),
+                    .py_6()
+                    .text_center()
+                    .text_xs()
+                    .text_color(p.text3)
+                    .child(
+                        t("No channels in this list yet. Select a channel on the right to add it.")
+                            .to_string(),
+                    )
+                    .into_any_element()
+            } else {
+                let items = Arc::new(self.selected_list_channels.clone());
+                let total = items.len();
+                let list_h = ((total as f32) * 46.0).min(420.0);
+                let page_weak = cx.entity().downgrade();
+                div()
+                    .h(px(list_h))
+                    .w_full()
+                    .child(
+                        uniform_list("fav-list-ch-list", total, move |range, _window, cx| {
+                            let p = pal(cx);
+                            range
+                                .map(|i| {
+                                    let ch = &items[i];
+                                    let key_up = ch.channel_key.clone();
+                                    let key_dn = ch.channel_key.clone();
+                                    let key_rm = ch.channel_key.clone();
+                                    let ch_play = ch.clone();
+                                    let weak_up = page_weak.clone();
+                                    let weak_dn = page_weak.clone();
+                                    let weak_rm = page_weak.clone();
+                                    div()
+                                        .h(px(46.))
+                                        .w_full()
+                                        .pb_1p5()
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .px_3()
+                                                .rounded(p.layout.btn_radius)
+                                                .bg(p.surface2)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .font_family(MONO_FONT)
+                                                                .text_xs()
+                                                                .text_color(p.text3)
+                                                                .w(px(26.))
+                                                                .child(format!("#{}", ch.number)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .text_color(p.text)
+                                                                .truncate()
+                                                                .child(ch.name.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .flex_none()
+                                                        .when(i > 0, |d| {
+                                                            d.child(
+                                                                icon_button(
+                                                                    SharedString::from(format!(
+                                                                        "ord-up-{i}"
+                                                                    )),
+                                                                    "arrow-up",
+                                                                    cx,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    if let Some(pg) =
+                                                                        weak_up.upgrade()
+                                                                    {
+                                                                        let k = key_up.clone();
+                                                                        pg.update(cx, |this, cx| {
+                                                                            let _ = iptv_store::move_favorite_item(
+                                                                                sel_list_id,
+                                                                                &k,
+                                                                                -1,
+                                                                            );
+                                                                            this.refresh_selected_list_channels();
+                                                                            crate::ui::app::notify_catalog_changed(cx);
+                                                                            cx.notify();
+                                                                        });
+                                                                    }
+                                                                }),
+                                                            )
+                                                        })
+                                                        .when(i + 1 < total, |d| {
+                                                            d.child(
+                                                                icon_button(
+                                                                    SharedString::from(format!(
+                                                                        "ord-dn-{i}"
+                                                                    )),
+                                                                    "arrow-down",
+                                                                    cx,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    if let Some(pg) =
+                                                                        weak_dn.upgrade()
+                                                                    {
+                                                                        let k = key_dn.clone();
+                                                                        pg.update(cx, |this, cx| {
+                                                                            let _ = iptv_store::move_favorite_item(
+                                                                                sel_list_id,
+                                                                                &k,
+                                                                                1,
+                                                                            );
+                                                                            this.refresh_selected_list_channels();
+                                                                            crate::ui::app::notify_catalog_changed(cx);
+                                                                            cx.notify();
+                                                                        });
+                                                                    }
+                                                                }),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            icon_button(
+                                                                SharedString::from(format!(
+                                                                    "ord-play-{i}"
+                                                                )),
+                                                                "play-fill",
+                                                                cx,
+                                                            )
+                                                            .on_click(move |_, window, cx| {
+                                                                crate::ui::app::play_channel_with_history(
+                                                                    ch_play.clone(),
+                                                                    cx,
+                                                                );
+                                                                crate::ui::app::go_to(
+                                                                    crate::ui::app::Route::Tv,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            icon_button(
+                                                                SharedString::from(format!(
+                                                                    "ord-rm-{i}"
+                                                                )),
+                                                                "trash-2",
+                                                                cx,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                if let Some(pg) = weak_rm.upgrade()
+                                                                {
+                                                                    let k = key_rm.clone();
+                                                                    pg.update(cx, |this, cx| {
+                                                                        if let Some(lid) =
+                                                                            sel_list_id
+                                                                        {
+                                                                            let _ = iptv_store::toggle_channel_in_list(
+                                                                                lid, &k,
+                                                                            );
+                                                                        } else {
+                                                                            let _ = iptv_store::toggle_favorite(&k);
+                                                                        }
+                                                                        this.reload(cx);
+                                                                        crate::ui::app::notify_catalog_changed(cx);
+                                                                    });
+                                                                }
+                                                            }),
+                                                        ),
+                                                ),
                                         )
-                                    })
-                                    .when(i + 1 < total, |d| {
-                                        d.child(
-                                            icon_button(
-                                                SharedString::from(format!("ord-dn-{i}")),
-                                                "arrow-down",
-                                                cx,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = iptv_store::move_favorite_item(
-                                                    sel_list_id,
-                                                    &key_dn,
-                                                    1,
-                                                );
-                                                this.refresh_selected_list_channels();
-                                                crate::ui::app::notify_catalog_changed(cx);
-                                                cx.notify();
-                                            })),
-                                        )
-                                    })
-                                    .child(
-                                        icon_button(
-                                            SharedString::from(format!("ord-play-{i}")),
-                                            "play-fill",
-                                            cx,
-                                        )
-                                        .on_click(move |_, window, cx| {
-                                            crate::ui::app::play_channel_with_history(
-                                                ch_play.clone(),
-                                                cx,
-                                            );
-                                            crate::ui::app::go_to(
-                                                crate::ui::app::Route::Tv,
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child(
-                                        icon_button(
-                                            SharedString::from(format!("ord-rm-{i}")),
-                                            "trash-2",
-                                            cx,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(lid) = sel_list_id {
-                                                let _ = iptv_store::toggle_channel_in_list(
-                                                    lid, &key_rm,
-                                                );
-                                            } else {
-                                                let _ = iptv_store::toggle_favorite(&key_rm);
-                                            }
-                                            this.reload(cx);
-                                            crate::ui::app::notify_catalog_changed(cx);
-                                        })),
-                                    ),
-                            )
-                    })),
-            );
+                                })
+                                .collect()
+                        })
+                        .size_full(),
+                    )
+                    .into_any_element()
+            });
 
         // Right: Channel Custom Name / Number & List Membership Editor
         let editor_panel = div()

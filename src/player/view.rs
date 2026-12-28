@@ -1,6 +1,6 @@
 //! GPU video surface and IPTV OSD controls rendered directly over the `libmpv` frame.
 use super::aspect;
-use super::controller::{KeyboardFeedback, Player};
+use super::controller::{KeyboardFeedback, Player, VideoFrameState};
 use crate::i18n::{t as translate, tf};
 use crate::iptv::epg::{self, NowNext};
 use crate::store;
@@ -10,11 +10,137 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Minimal view that observes only `VideoFrameState` so 60 fps video frames repaint
+/// the canvas directly without re-rendering `PlayerView`'s HUD, controls, or overlays.
+struct VideoSurfaceView {
+    player: Entity<Player>,
+    video_frame: Entity<VideoFrameState>,
+    surface_flags: Rc<Cell<(bool, bool)>>,
+    mini_flag: Rc<Cell<bool>>,
+    _frame_sub: Subscription,
+}
+
+impl VideoSurfaceView {
+    fn new(
+        player: Entity<Player>,
+        video_frame: Entity<VideoFrameState>,
+        surface_flags: Rc<Cell<(bool, bool)>>,
+        mini_flag: Rc<Cell<bool>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let _frame_sub = cx.observe(&video_frame, |this: &mut Self, _, cx| {
+            let (pip, preview) = this.surface_flags.get();
+            if !pip && !preview && this.player.read(cx).is_in_pip() {
+                return;
+            }
+            cx.notify();
+        });
+        Self {
+            player,
+            video_frame,
+            surface_flags,
+            mini_flag,
+            _frame_sub,
+        }
+    }
+}
+
+impl Render for VideoSurfaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vf = self.video_frame.read(cx);
+        let frame = vf.frame.clone();
+        let auto_trim = vf.auto_trim;
+        let pl = self.player.read(cx);
+        let mpv = pl.mpv();
+        let vsize = pl.video_size;
+        let (pip, preview) = self.surface_flags.get();
+        let compact_chrome = pip || preview;
+        let mini = !compact_chrome && self.mini_flag.get();
+        let ui = *cx.global::<crate::ui::app::UiState>();
+        let p = pal(cx);
+        let corner_r = if compact_chrome || mini || ui.fullscreen || ui.compact {
+            px(0.)
+        } else {
+            p.layout.panel_radius
+        };
+        let img_corners = Corners::all(corner_r);
+        let aspect_mode = aspect::Mode::parse(&store::settings_snapshot().aspect_mode);
+        let scale = window.scale_factor();
+
+        canvas(
+            move |bounds, _, _| {
+                if let Some(m) = &mpv {
+                    let aw = (f32::from(bounds.size.width) * scale).max(16.0);
+                    let ah = (f32::from(bounds.size.height) * scale).max(16.0);
+                    let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
+                    if vw > 0.0 && vh > 0.0 {
+                        let k = (aw / vw).min(ah / vh).clamp(0.25, 1.0);
+                        m.set_render_size((vw * k) as u32, (vh * k) as u32);
+                    } else {
+                        m.set_render_size((aw as u32).min(1920), (ah as u32).min(1080));
+                    }
+                }
+            },
+            move |bounds, _, window, _| {
+                if let Some(f) = frame {
+                    let dims = f.size(0);
+                    let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
+                    let (region, fit) = aspect::resolve(
+                        aspect_mode,
+                        fsize,
+                        (vsize.0 as f32, vsize.1 as f32),
+                        auto_trim,
+                    );
+                    let layout = aspect::layout(
+                        (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                        fsize,
+                        region,
+                        fit,
+                    );
+                    let (x, y, w, h) = layout;
+                    let image = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+                    let s = window.scale_factor();
+                    let snap = |b: Bounds<Pixels>| {
+                        let x0 = (f32::from(b.origin.x) * s).round() / s;
+                        let y0 = (f32::from(b.origin.y) * s).round() / s;
+                        let x1 =
+                            ((f32::from(b.origin.x) + f32::from(b.size.width)) * s).round() / s;
+                        let y1 =
+                            ((f32::from(b.origin.y) + f32::from(b.size.height)) * s).round() / s;
+                        Bounds::new(
+                            point(px(x0), px(y0)),
+                            size(px((x1 - x0).max(0.0)), px((y1 - y0).max(0.0))),
+                        )
+                    };
+                    let image = snap(image);
+                    let picture_area = {
+                        let (px_, py_, pw_, ph_) = region.in_frame(layout);
+                        let inset = 1.0 / s;
+                        Bounds::new(
+                            bounds.origin + point(px(px_ + inset), px(py_ + inset)),
+                            size(
+                                px((pw_ - 2.0 * inset).max(0.0)),
+                                px((ph_ - 2.0 * inset).max(0.0)),
+                            ),
+                        )
+                    };
+                    let clip = snap(bounds.intersect(&picture_area));
+                    let _ = window.paint_image(clip, image, img_corners, f, 0, false);
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+}
+
 pub struct PlayerView {
     pub player: Entity<Player>,
     pub pip: bool,
     pub preview: bool,
     pub mini_flag: Rc<Cell<bool>>,
+    surface_flags: Rc<Cell<(bool, bool)>>,
+    video_surface: Entity<VideoSurfaceView>,
     hovering: bool,
     last_channel_id: Option<String>,
     fav_cache_key: Option<String>,
@@ -45,11 +171,22 @@ impl PlayerView {
             }
             cx.notify();
         });
+        let mini_flag = Rc::new(Cell::new(false));
+        let surface_flags = Rc::new(Cell::new((false, false)));
+        let video_frame = player.read(cx).video_frame.clone();
+        let video_surface = cx.new({
+            let pl = player.clone();
+            let sf = surface_flags.clone();
+            let mf = mini_flag.clone();
+            move |cx| VideoSurfaceView::new(pl, video_frame, sf, mf, cx)
+        });
         Self {
             player,
             pip: false,
             preview: false,
-            mini_flag: Rc::new(Cell::new(false)),
+            mini_flag,
+            surface_flags,
+            video_surface,
             hovering: false,
             last_channel_id: None,
             fav_cache_key: None,
@@ -122,7 +259,7 @@ pub fn expand_button(player: Entity<Player>) -> impl IntoElement {
 }
 
 impl Render for PlayerView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::VIEW_RENDERS, 1);
         if !self.pip && !self.preview && self.epg_refreshed_at.elapsed() >= Duration::from_secs(30)
         {
@@ -132,10 +269,7 @@ impl Render for PlayerView {
             }
         }
         let pl = self.player.read(cx);
-        let frame = pl.frame.clone();
-        let mpv = pl.mpv();
         let vsize = pl.video_size;
-        let auto_trim = pl.auto_crop.trim;
         let current = pl.current.clone();
         let loading = pl.loading;
         let buffering = pl.buffering;
@@ -159,8 +293,13 @@ impl Render for PlayerView {
         let video_track_count = pl.video_tracks().len();
         let audio_track_count = pl.audio_tracks().len();
         let sub_track_count = pl.sub_tracks().len();
-        let active_channel = pl.active_channel.clone();
-        let active_key = active_channel.as_ref().map(|c| c.channel_key.as_str());
+        let active_channel_key = pl.active_channel.as_ref().map(|c| c.channel_key.clone());
+        let active_key = active_channel_key.as_deref();
+        let channel_number = pl
+            .active_channel
+            .as_ref()
+            .map(|c| c.number)
+            .filter(|&n| n > 0);
         let cat_gen = crate::ui::app::catalog_generation();
         if self.fav_cache_key.as_deref() != active_key || self.fav_cache_gen != cat_gen {
             let gen_changed = self.fav_cache_gen != cat_gen;
@@ -174,15 +313,13 @@ impl Render for PlayerView {
             }
         }
         let active_fav = self.active_fav;
-        let channel_number = active_channel.as_ref().map(|c| c.number).filter(|&n| n > 0);
         let show_controls = self.show_controls(pl);
 
         let settings = store::settings_snapshot();
         let double_click_fullscreen = settings.double_click_fullscreen;
-        let aspect_mode = aspect::Mode::parse(&settings.aspect_mode);
-        let scale = window.scale_factor();
         let pip = self.pip;
         let preview = self.preview;
+        self.surface_flags.set((pip, preview));
         let compact_chrome = pip || preview;
         let mini = !compact_chrome && self.mini_flag.get();
         let ui = *cx.global::<crate::ui::app::UiState>();
@@ -192,85 +329,13 @@ impl Render for PlayerView {
         } else {
             p.layout.panel_radius
         };
-        let img_corners = Corners::all(corner_r);
 
         let surface = div()
             .absolute()
             .inset_0()
             .rounded(corner_r)
             .bg(black())
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        if let Some(m) = &mpv {
-                            let aw = (f32::from(bounds.size.width) * scale).max(16.0);
-                            let ah = (f32::from(bounds.size.height) * scale).max(16.0);
-                            let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
-                            if vw > 0.0 && vh > 0.0 {
-                                let k = (aw / vw).min(ah / vh).clamp(0.25, 1.0);
-                                m.set_render_size((vw * k) as u32, (vh * k) as u32);
-                            } else {
-                                m.set_render_size((aw as u32).min(1920), (ah as u32).min(1080));
-                            }
-                        }
-                    },
-                    move |bounds, _, window, _| {
-                        if let Some(f) = frame {
-                            let dims = f.size(0);
-                            let fsize =
-                                (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
-                            let (region, fit) = aspect::resolve(
-                                aspect_mode,
-                                fsize,
-                                (vsize.0 as f32, vsize.1 as f32),
-                                auto_trim,
-                            );
-                            let layout = aspect::layout(
-                                (f32::from(bounds.size.width), f32::from(bounds.size.height)),
-                                fsize,
-                                region,
-                                fit,
-                            );
-                            let (x, y, w, h) = layout;
-                            let image = Bounds::new(
-                                bounds.origin + point(px(x), px(y)),
-                                size(px(w), px(h)),
-                            );
-                            let s = window.scale_factor();
-                            let snap = |b: Bounds<Pixels>| {
-                                let x0 = (f32::from(b.origin.x) * s).round() / s;
-                                let y0 = (f32::from(b.origin.y) * s).round() / s;
-                                let x1 = ((f32::from(b.origin.x) + f32::from(b.size.width)) * s)
-                                    .round()
-                                    / s;
-                                let y1 = ((f32::from(b.origin.y) + f32::from(b.size.height)) * s)
-                                    .round()
-                                    / s;
-                                Bounds::new(
-                                    point(px(x0), px(y0)),
-                                    size(px((x1 - x0).max(0.0)), px((y1 - y0).max(0.0))),
-                                )
-                            };
-                            let image = snap(image);
-                            let picture_area = {
-                                let (px_, py_, pw_, ph_) = region.in_frame(layout);
-                                let inset = 1.0 / s;
-                                Bounds::new(
-                                    bounds.origin + point(px(px_ + inset), px(py_ + inset)),
-                                    size(
-                                        px((pw_ - 2.0 * inset).max(0.0)),
-                                        px((ph_ - 2.0 * inset).max(0.0)),
-                                    ),
-                                )
-                            };
-                            let clip = snap(bounds.intersect(&picture_area));
-                            let _ = window.paint_image(clip, image, img_corners, f, 0, false);
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
-            );
+            .child(self.video_surface.clone());
 
         let mut root = div()
             .id(if pip {
@@ -1401,7 +1466,7 @@ impl Render for PlayerView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text2)
                                             .child(aspect_short)
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 let next = aspect::next_mode(&cur_aspect);
                                                 store::update_settings(|s| {
@@ -1415,8 +1480,9 @@ impl Render for PlayerView {
                                                         translate(aspect::label(next))
                                                     ),
                                                 );
-                                                cx.refresh_windows();
-                                            }),
+                                                this.video_surface.update(cx, |_, cx| cx.notify());
+                                                cx.notify();
+                                            })),
                                     )
                                     // Quality pill (e.g. 1080p60)
                                     .when_some(quality_pill_text, |d, qtxt| {
@@ -1468,8 +1534,7 @@ impl Render for PlayerView {
                                             pl_sub.update(cx, |pl, cx| pl.cycle_subtitles(cx));
                                         }))
                                     })
-                                    .when_some(active_channel.clone(), |d, ch| {
-                                        let fav_key = ch.channel_key.clone();
+                                    .when_some(active_channel_key, |d, fav_key| {
                                         d.child(
                                             div()
                                                 .id("osd-fav")
@@ -1494,14 +1559,14 @@ impl Render for PlayerView {
                                                         p.text2
                                                     }),
                                                 )
-                                                .on_click(move |_, _, cx| {
+                                                .on_click(cx.listener(move |_, _, _, cx| {
                                                     cx.stop_propagation();
                                                     let _ = crate::iptv::store::toggle_favorite(
                                                         &fav_key,
                                                     );
                                                     crate::ui::app::notify_catalog_changed(cx);
-                                                    cx.refresh_windows();
-                                                }),
+                                                    cx.notify();
+                                                })),
                                         )
                                     })
                                     .child(osd_btn("osd-reload", "refresh-cw", p, move |_, _, cx| {

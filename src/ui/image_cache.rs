@@ -112,7 +112,11 @@ async fn fetch_in_background(url: String) -> anyhow::Result<Arc<RenderImage>> {
             jobs: Mutex::new(Vec::new()),
             cv: Condvar::new(),
         });
-        for i in 0..6 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 4);
+        for i in 0..workers {
             let s = s.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("streamtv-img-{i}"))
@@ -327,13 +331,10 @@ impl LruImageCache {
                     .timer(std::time::Duration::from_millis(500))
                     .await;
                 cx.update(|cx| {
-                    let freed = images.update(cx, |c, cx| {
+                    let _ = images.update(cx, |c, cx| {
                         c.trim_pending = false;
                         c.trim_off_screen(cx)
                     });
-                    if freed {
-                        cx.refresh_windows();
-                    }
                 });
             })
             .detach();

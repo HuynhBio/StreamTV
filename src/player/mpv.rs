@@ -519,6 +519,8 @@ pub struct VideoFrame {
     pub height: u32,
     pub data: Vec<u8>,
     pub picture_serial: u64,
+    /// Throttled (~3 Hz) letterbox/pillarbox scan computed off the UI thread when `aspect_mode == "auto"`.
+    pub detected_bars: Option<Option<(f32, f32)>>,
 }
 
 struct RenderShared {
@@ -730,6 +732,9 @@ impl Mpv {
                     let Ok((_, f)) = lib() else { return };
                     let mut buf: Vec<Block> = Vec::new();
                     let mut last_size = (0u32, 0u32);
+                    let mut last_bar_scan = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .unwrap_or_else(std::time::Instant::now);
                     let fmt = CString::new("bgr0").expect("static cstring");
                     loop {
                         {
@@ -837,11 +842,23 @@ impl Mpv {
                         } else {
                             r.presented_frames.load(Ordering::Relaxed)
                         };
+                        let detected_bars =
+                            if last_bar_scan.elapsed() >= std::time::Duration::from_millis(333) {
+                                last_bar_scan = std::time::Instant::now();
+                                if crate::store::settings_snapshot().aspect_mode == "auto" {
+                                    Some(crate::player::aspect::detect_bars(&data, w, h))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                         *r.frame.lock() = Some(VideoFrame {
                             width: w,
                             height: h,
                             data,
                             picture_serial,
+                            detected_bars,
                         });
                         frame_cb(MpvEvent::Frame);
                     }
