@@ -14,7 +14,9 @@ pub mod widgets;
 
 use gpui_kit::*;
 pub use gpui_kit::prelude::*;
-pub use preset::{GlassTint, PresetLayout, TilingPalette, UiPreset};
+pub use preset::{
+    COLOR_SCHEMES, GlassTint, PresetLayout, ThemeExportFile, TilingPalette, UiPreset,
+};
 use std::sync::Arc;
 
 pub const UI_FONT: &str = "Inter";
@@ -328,6 +330,68 @@ impl Pal {
             },
         }
     }
+    pub fn apply_custom_colors(&mut self, c: &crate::store::CustomColors) {
+        if c.is_empty() {
+            return;
+        }
+        if let Some(hex) = c.bg {
+            self.bg = rgb(hex).into();
+        }
+        if let Some(hex) = c.surface {
+            let s: Hsla = rgb(hex).into();
+            self.surface = s;
+            self.hud = s.opacity(0.86);
+        }
+        if let Some(hex) = c.surface2 {
+            let s2: Hsla = rgb(hex).into();
+            self.surface2 = s2;
+            self.chip = s2;
+        }
+        if let Some(hex) = c.text {
+            self.text = rgb(hex).into();
+        }
+        if c.surface2.is_some() || c.surface.is_some() {
+            self.hover = blend_color(self.surface2, self.text, 0.12);
+        }
+        if let Some(hex) = c.border {
+            let bd: Hsla = rgb(hex).into();
+            self.border = bd;
+            self.border_strong = blend_color(bd, self.text, 0.16);
+        }
+        if c.text.is_some() || c.surface.is_some() {
+            self.text2 = blend_color(self.text, self.surface, 0.34);
+            self.text3 = blend_color(self.text, self.surface, 0.56);
+        }
+        if let Some(hex) = c.accent {
+            let ac: Hsla = rgb(hex).into();
+            self.accent = ac;
+            self.link = ac;
+            self.border_active = ac.opacity(0.48);
+            self.chip_active_bg = ac.opacity(0.16);
+            self.chip_active_fg = ac;
+        }
+    }
+}
+
+fn blend_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let ra = a.to_rgb();
+    let rb = b.to_rgb();
+    let inv = 1.0 - t;
+    Rgba {
+        r: ra.r * inv + rb.r * t,
+        g: ra.g * inv + rb.g * t,
+        b: ra.b * inv + rb.b * t,
+        a: ra.a * inv + rb.a * t,
+    }
+    .into()
+}
+
+pub fn hsla_to_hex(c: Hsla) -> u32 {
+    let rgba = c.to_rgb();
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 16) | (g << 8) | b
 }
 
 pub fn pal(cx: &App) -> Pal {
@@ -356,7 +420,8 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     let preset = UiPreset::from_id(&s.ui_preset);
     let glass_tint = GlassTint::from_id(&s.glass_tint);
     let tiling_palette = TilingPalette::from_id(&s.tiling_palette);
-    let p = Pal::new(dark, s.accent, preset, glass_tint, tiling_palette);
+    let mut p = Pal::new(dark, s.accent, preset, glass_tint, tiling_palette);
+    p.apply_custom_colors(&s.custom_colors);
     cx.set_global(p);
     let rem = rem_size_for_scale(s.ui_scale);
     gpui_kit::component::Theme::change(

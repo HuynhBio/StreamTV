@@ -417,6 +417,25 @@
   "Switch between Obsidian Native, Flat Glassmorphism, Soft Matte, and Tiling Minimal": "Chuyển nhanh giữa Obsidian Native, Flat Glassmorphism, Soft Matte và Tiling Minimal",
   "Glass tint": "Sắc độ kính (Glass)",
   "Tiling color palette": "Bảng màu Tiling WM",
-  "Preset: {0}": "Giao diện: {0}"
+  "Preset: {0}": "Giao diện: {0}",
+  "Custom colors": "Tùy chỉnh màu sắc",
+  "Pick a community color scheme, fine-tune individual hex values (#RRGGBB), or export/import a theme JSON": "Chọn nhanh bộ màu mẫu, tinh chỉnh từng mã Hex (#RRGGBB) hoặc xuất/nhập tệp theme JSON",
+  "Color scheme": "Bộ màu mẫu",
+  "Default": "Mặc định",
+  "Background": "Màu nền",
+  "Surface": "Bề mặt khung",
+  "Elevated": "Thẻ nổi",
+  "Border": "Viền",
+  "Text": "Chữ chính",
+  "Accent": "Màu nhấn",
+  "Export Theme (JSON)": "Xuất Theme (JSON)",
+  "Import Theme (JSON)": "Nhập Theme (JSON)",
+  "Reset colors": "Đặt lại màu",
+  "Invalid hex color (use #RRGGBB)": "Mã màu không hợp lệ (dùng định dạng #RRGGBB)",
+  "Theme exported to {0}": "Đã xuất tệp theme tại {0}",
+  "Theme imported: {0}": "Đã nhập theme: {0}",
+  "Theme import failed: {0}": "Nhập theme thất bại: {0}",
+  "Theme export failed: {0}": "Xuất theme thất bại: {0}",
+  "Custom colors reset to preset defaults": "Đã đặt lại màu mặc định theo Preset"
 }
 

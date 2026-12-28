@@ -24,11 +24,51 @@ const SECTIONS: &[(Section, &str, &str)] = &[
     (Section::Data, "Data & Portable", "hard-drive"),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorSlot {
+    Bg,
+    Surface,
+    Surface2,
+    Border,
+    Text,
+    Accent,
+}
+
+impl ColorSlot {
+    fn set(self, c: &mut store::CustomColors, val: Option<u32>) {
+        match self {
+            Self::Bg => c.bg = val,
+            Self::Surface => c.surface = val,
+            Self::Surface2 => c.surface2 = val,
+            Self::Border => c.border = val,
+            Self::Text => c.text = val,
+            Self::Accent => c.accent = val,
+        }
+    }
+
+    fn get(self, c: &store::CustomColors) -> Option<u32> {
+        match self {
+            Self::Bg => c.bg,
+            Self::Surface => c.surface,
+            Self::Surface2 => c.surface2,
+            Self::Border => c.border,
+            Self::Text => c.text,
+            Self::Accent => c.accent,
+        }
+    }
+}
+
 pub struct SettingsPage {
     section: Section,
     focus: FocusHandle,
     scroll: ScrollHandle,
     recording: Option<Action>,
+    color_bg: Entity<InputState>,
+    color_surface: Entity<InputState>,
+    color_surface2: Entity<InputState>,
+    color_border: Entity<InputState>,
+    color_text: Entity<InputState>,
+    color_accent: Entity<InputState>,
     proxy_input: Entity<InputState>,
     udpxy_input: Entity<InputState>,
     acestream_url_input: Entity<InputState>,
@@ -54,6 +94,24 @@ impl SettingsPage {
                 i
             })
         };
+
+        let make_color_input =
+            |val: Option<u32>, window: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut i = InputState::new(window, cx).placeholder("#RRGGBB");
+                    if let Some(hex) = val {
+                        i.set_value(store::format_hex_color(hex), window, cx);
+                    }
+                    i
+                })
+            };
+
+        let color_bg = make_color_input(s.custom_colors.bg, window, cx);
+        let color_surface = make_color_input(s.custom_colors.surface, window, cx);
+        let color_surface2 = make_color_input(s.custom_colors.surface2, window, cx);
+        let color_border = make_color_input(s.custom_colors.border, window, cx);
+        let color_text = make_color_input(s.custom_colors.text, window, cx);
+        let color_accent = make_color_input(s.custom_colors.accent, window, cx);
 
         let proxy_input = make_input(
             s.proxy.clone(),
@@ -218,11 +276,54 @@ impl SettingsPage {
             },
         ));
 
+        for (slot, entity) in [
+            (ColorSlot::Bg, &color_bg),
+            (ColorSlot::Surface, &color_surface),
+            (ColorSlot::Surface2, &color_surface2),
+            (ColorSlot::Border, &color_border),
+            (ColorSlot::Text, &color_text),
+            (ColorSlot::Accent, &color_accent),
+        ] {
+            subs.push(cx.subscribe_in(
+                entity,
+                window,
+                move |_, st, ev: &InputEvent, window, cx| {
+                    if !matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        return;
+                    }
+                    let raw = st.read(cx).value().trim().to_string();
+                    if raw.is_empty() {
+                        store::update_settings(|s| slot.set(&mut s.custom_colors, None));
+                        apply_theme(Some(window), cx);
+                        cx.refresh_windows();
+                        return;
+                    }
+                    if let Some(hex) = store::parse_hex_color(&raw) {
+                        let formatted = store::format_hex_color(hex);
+                        if raw != formatted {
+                            st.update(cx, |i, cx| i.set_value(formatted, window, cx));
+                        }
+                        store::update_settings(|s| slot.set(&mut s.custom_colors, Some(hex)));
+                        apply_theme(Some(window), cx);
+                        cx.refresh_windows();
+                    } else if matches!(ev, InputEvent::PressEnter { .. }) {
+                        toast(cx, t("Invalid hex color (use #RRGGBB)"));
+                    }
+                },
+            ));
+        }
+
         let mut page = Self {
             section: Section::Appearance,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             recording: None,
+            color_bg,
+            color_surface,
+            color_surface2,
+            color_border,
+            color_text,
+            color_accent,
             proxy_input,
             udpxy_input,
             acestream_url_input,
@@ -240,8 +341,29 @@ impl SettingsPage {
         page
     }
 
+    fn sync_color_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let snap = store::settings_snapshot();
+        let c = &snap.custom_colors;
+        for (slot, entity) in [
+            (ColorSlot::Bg, &self.color_bg),
+            (ColorSlot::Surface, &self.color_surface),
+            (ColorSlot::Surface2, &self.color_surface2),
+            (ColorSlot::Border, &self.color_border),
+            (ColorSlot::Text, &self.color_text),
+            (ColorSlot::Accent, &self.color_accent),
+        ] {
+            let txt = slot
+                .get(c)
+                .map(store::format_hex_color)
+                .unwrap_or_default();
+            entity.update(cx, |i, cx| i.set_value(txt, window, cx));
+        }
+        cx.notify();
+    }
+
     fn sync_inputs_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = store::settings_snapshot();
+        self.sync_color_inputs(window, cx);
         self.proxy_input.update(cx, |i, cx| i.set_value(s.proxy.clone(), window, cx));
         self.udpxy_input.update(cx, |i, cx| i.set_value(s.udpxy_url.clone(), window, cx));
         self.acestream_url_input
@@ -425,15 +547,449 @@ impl SettingsPage {
                         .justify_center()
                         .when(active, |d| d.border_2().border_color(p.text))
                         .when(active, |d| d.child(icon("check").size_3().text_color(white())))
-                        .on_click(move |_, window, cx| {
-                            store::update_settings(|s| s.accent = hex);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            store::update_settings(|s| {
+                                s.accent = hex;
+                                s.custom_colors.accent = None;
+                            });
+                            this.sync_color_inputs(window, cx);
                             apply_theme(Some(window), cx);
                             app_icon::apply_with_window(Some(window), cx);
                             cx.refresh_windows();
-                        })
+                        }))
                 })),
             cx,
         ));
+
+        // Custom Colors card: Community Color Schemes + 6 Hex Pickers + Export/Import JSON
+        let custom = s.custom_colors.clone();
+        let has_custom = !custom.is_empty();
+        let color_rows: [(&'static str, ColorSlot, Entity<InputState>, Hsla); 6] = [
+            ("Background", ColorSlot::Bg, self.color_bg.clone(), p.bg),
+            ("Surface", ColorSlot::Surface, self.color_surface.clone(), p.surface),
+            ("Elevated", ColorSlot::Surface2, self.color_surface2.clone(), p.surface2),
+            ("Border", ColorSlot::Border, self.color_border.clone(), p.border),
+            ("Text", ColorSlot::Text, self.color_text.clone(), p.text),
+            ("Accent", ColorSlot::Accent, self.color_accent.clone(), p.accent),
+        ];
+
+        col = col.child(
+            div()
+                .p_4()
+                .rounded(px(8.))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                // Header
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child(t("Custom colors").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text2)
+                                        .child(
+                                            t("Pick a community color scheme, fine-tune individual hex values (#RRGGBB), or export/import a theme JSON")
+                                                .to_string(),
+                                        ),
+                                ),
+                        )
+                        .when(has_custom, |row| {
+                            row.child(
+                                div()
+                                    .id("colors-reset-all")
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(p.surface2)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .hover(move |st| st.bg(p.hover).border_color(p.border_strong))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text2)
+                                    .child(t("Reset colors").to_string())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        store::update_settings(|s| {
+                                            s.custom_colors = store::CustomColors::default();
+                                        });
+                                        this.sync_color_inputs(window, cx);
+                                        apply_theme(Some(window), cx);
+                                        toast(cx, t("Custom colors reset to preset defaults"));
+                                        cx.refresh_windows();
+                                    })),
+                            )
+                        }),
+                )
+                // Row 1: 1-click Community Color Schemes
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("scheme-default")
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(!has_custom, |d| {
+                                    d.bg(p.accent.opacity(0.15))
+                                        .border_color(p.border_active)
+                                        .text_color(p.accent)
+                                })
+                                .when(has_custom, |d| {
+                                    d.bg(p.surface2)
+                                        .border_color(p.border)
+                                        .text_color(p.text2)
+                                        .hover(move |st| {
+                                            st.bg(p.hover)
+                                                .border_color(p.border_strong)
+                                                .text_color(p.text)
+                                        })
+                                })
+                                .child(t("Default").to_string())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    store::update_settings(|s| {
+                                        s.custom_colors = store::CustomColors::default();
+                                    });
+                                    this.sync_color_inputs(window, cx);
+                                    apply_theme(Some(window), cx);
+                                    cx.refresh_windows();
+                                })),
+                        )
+                        .children(COLOR_SCHEMES.iter().copied().map(|scheme| {
+                            let active = scheme.matches(&custom);
+                            div()
+                                .id(SharedString::from(format!("scheme-{}", scheme.id)))
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(active, |d| {
+                                    d.bg(p.accent.opacity(0.15))
+                                        .border_color(p.border_active)
+                                        .text_color(p.accent)
+                                })
+                                .when(!active, |d| {
+                                    d.bg(p.surface2)
+                                        .border_color(p.border)
+                                        .text_color(p.text2)
+                                        .hover(move |st| {
+                                            st.bg(p.hover)
+                                                .border_color(p.border_strong)
+                                                .text_color(p.text)
+                                        })
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .size(px(8.))
+                                                .rounded_full()
+                                                .bg(rgb(scheme.surface))
+                                                .border_1()
+                                                .border_color(rgb(scheme.border)),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(8.))
+                                                .rounded_full()
+                                                .bg(rgb(scheme.accent)),
+                                        ),
+                                )
+                                .child(scheme.name)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    store::update_settings(|s| {
+                                        s.custom_colors = scheme.to_custom_colors();
+                                    });
+                                    this.sync_color_inputs(window, cx);
+                                    apply_theme(Some(window), cx);
+                                    cx.refresh_windows();
+                                }))
+                        })),
+                )
+                // Row 2: 6 Individual Hex Color Pickers
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(10.))
+                        .children(color_rows.into_iter().map(|(lbl, slot, input, resolved)| {
+                            let is_overridden = slot.get(&custom).is_some();
+                            let resolved_hex = store::format_hex_color(hsla_to_hex(resolved));
+                            div()
+                                .w(px(210.))
+                                .p(px(8.))
+                                .rounded(px(6.))
+                                .bg(p.bg)
+                                .border_1()
+                                .border_color(if is_overridden {
+                                    p.border_active
+                                } else {
+                                    p.border
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .size(px(16.))
+                                                        .flex_none()
+                                                        .rounded(px(4.))
+                                                        .bg(resolved)
+                                                        .border_1()
+                                                        .border_color(p.border_strong),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.text)
+                                                        .child(t(lbl).to_string()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(10.))
+                                                        .text_color(p.text3)
+                                                        .child(resolved_hex),
+                                                )
+                                                .when(is_overridden, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "clr-rst-{lbl}"
+                                                            )))
+                                                            .size(px(16.))
+                                                            .rounded(px(4.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(move |st| st.bg(p.hover))
+                                                            .child(
+                                                                icon("x")
+                                                                    .size(px(10.))
+                                                                    .text_color(p.text2),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    store::update_settings(|s| {
+                                                                        slot.set(
+                                                                            &mut s.custom_colors,
+                                                                            None,
+                                                                        );
+                                                                    });
+                                                                    this.sync_color_inputs(
+                                                                        window, cx,
+                                                                    );
+                                                                    apply_theme(Some(window), cx);
+                                                                    cx.refresh_windows();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(div().font_family(MONO_FONT).child(Input::new(&input)))
+                        })),
+                )
+                // Row 3: Export / Import Theme JSON
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(small_btn(
+                            "theme-export-json",
+                            t("Export Theme (JSON)"),
+                            cx,
+                            move |_, cx| {
+                                let snap = store::settings_snapshot();
+                                let cur_pal = pal(cx);
+                                let colors = if snap.custom_colors.is_empty() {
+                                    store::CustomColors {
+                                        bg: Some(hsla_to_hex(cur_pal.bg)),
+                                        surface: Some(hsla_to_hex(cur_pal.surface)),
+                                        surface2: Some(hsla_to_hex(cur_pal.surface2)),
+                                        border: Some(hsla_to_hex(cur_pal.border)),
+                                        text: Some(hsla_to_hex(cur_pal.text)),
+                                        accent: Some(hsla_to_hex(cur_pal.accent)),
+                                    }
+                                } else {
+                                    snap.custom_colors.clone()
+                                };
+                                let payload = ThemeExportFile {
+                                    version: 1,
+                                    name: format!("StreamTV {}", cur_pal.preset.label()),
+                                    ui_preset: Some(snap.ui_preset.clone()),
+                                    colors,
+                                };
+                                let dir = store::data_dir();
+                                let rx =
+                                    cx.prompt_for_new_path(&dir, Some("streamtv-theme.json"));
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(path))) = rx.await {
+                                        let p_str = path.to_string_lossy().into_owned();
+                                        let res = blocking(move || -> anyhow::Result<()> {
+                                            let json = serde_json::to_vec_pretty(&payload)?;
+                                            store::atomic_write_file(&path, &json)
+                                        })
+                                        .await;
+                                        cx.update(|cx| match res {
+                                            Ok(()) => {
+                                                toast(cx, tf!("Theme exported to {0}", p_str));
+                                            }
+                                            Err(e) => {
+                                                toast(cx, tf!("Theme export failed: {0}", e));
+                                            }
+                                        });
+                                    }
+                                })
+                                .detach();
+                            },
+                        ))
+                        .child(small_btn(
+                            "theme-import-json",
+                            t("Import Theme (JSON)"),
+                            cx,
+                            {
+                                let settings_entity = cx.entity().downgrade();
+                                move |window, cx| {
+                                    let win = window.window_handle();
+                                    let settings_entity = settings_entity.clone();
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: true,
+                                        directories: false,
+                                        multiple: false,
+                                        prompt: Some(t("Import Theme (JSON)").into()),
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        if let Ok(Ok(Some(paths))) = rx.await
+                                            && let Some(path) = paths.into_iter().next()
+                                        {
+                                            let res = blocking(move || -> anyhow::Result<ThemeExportFile> {
+                                                let meta = std::fs::metadata(&path)?;
+                                                if meta.len() > 256 * 1024 {
+                                                    anyhow::bail!("theme file too large");
+                                                }
+                                                let raw = std::fs::read_to_string(&path)?;
+                                                if let Ok(tf) =
+                                                    serde_json::from_str::<ThemeExportFile>(&raw)
+                                                {
+                                                    Ok(tf)
+                                                } else {
+                                                    let colors =
+                                                        serde_json::from_str::<store::CustomColors>(
+                                                            &raw,
+                                                        )?;
+                                                    Ok(ThemeExportFile {
+                                                        version: 1,
+                                                        name: path
+                                                            .file_stem()
+                                                            .map(|s| {
+                                                                s.to_string_lossy().into_owned()
+                                                            })
+                                                            .unwrap_or_else(|| "Custom".into()),
+                                                        ui_preset: None,
+                                                        colors,
+                                                    })
+                                                }
+                                            })
+                                            .await;
+                                            cx.update(|cx| match res {
+                                                Ok(imported) => {
+                                                    let name = if imported.name.trim().is_empty() {
+                                                        "Custom".to_string()
+                                                    } else {
+                                                        imported.name
+                                                    };
+                                                    store::update_settings(|s| {
+                                                        s.custom_colors = imported.colors;
+                                                        if let Some(pr) = imported.ui_preset {
+                                                            s.ui_preset =
+                                                                UiPreset::from_id(&pr).id().into();
+                                                        }
+                                                    });
+                                                    let _ = win.update(cx, |_, window, cx| {
+                                                        apply_theme(Some(window), cx);
+                                                        if let Some(pg) = settings_entity.upgrade()
+                                                        {
+                                                            pg.update(cx, |this, cx| {
+                                                                this.sync_color_inputs(window, cx);
+                                                            });
+                                                        }
+                                                    });
+                                                    toast(cx, tf!("Theme imported: {0}", name));
+                                                    cx.refresh_windows();
+                                                }
+                                                Err(e) => {
+                                                    toast(cx, tf!("Theme import failed: {0}", e));
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
+                            },
+                        )),
+                ),
+        );
 
         // Language
         col = col.child(setting_row(

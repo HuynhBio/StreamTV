@@ -4,7 +4,118 @@
 //! - Concept 2: Flat Glassmorphism (Adaptive ambient floating glass)
 //! - Concept 4: Soft Matte / Linear (Flat graphite + horizontal bottom EPG timeline)
 //! - Concept 5: Tiling Minimal (Borderless Linux Tiling WM with Catppuccin / Tokyo Night)
+use crate::store::CustomColors;
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
+
+/// Built-in community color schemes that populate `CustomColors` in 1 click.
+#[derive(Clone, Copy, Debug)]
+pub struct ColorScheme {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub bg: u32,
+    pub surface: u32,
+    pub surface2: u32,
+    pub border: u32,
+    pub text: u32,
+    pub accent: u32,
+}
+
+impl ColorScheme {
+    pub fn to_custom_colors(self) -> CustomColors {
+        CustomColors {
+            bg: Some(self.bg),
+            surface: Some(self.surface),
+            surface2: Some(self.surface2),
+            border: Some(self.border),
+            text: Some(self.text),
+            accent: Some(self.accent),
+        }
+    }
+
+    pub fn matches(&self, c: &CustomColors) -> bool {
+        c.bg == Some(self.bg)
+            && c.surface == Some(self.surface)
+            && c.surface2 == Some(self.surface2)
+            && c.border == Some(self.border)
+            && c.text == Some(self.text)
+            && c.accent == Some(self.accent)
+    }
+}
+
+pub const COLOR_SCHEMES: &[ColorScheme] = &[
+    ColorScheme {
+        id: "nord",
+        name: "Nord",
+        bg: 0x242933,
+        surface: 0x2E3440,
+        surface2: 0x3B4252,
+        border: 0x434C5E,
+        text: 0xECEFF4,
+        accent: 0x88C0D0,
+    },
+    ColorScheme {
+        id: "dracula",
+        name: "Dracula",
+        bg: 0x1E1F29,
+        surface: 0x282A36,
+        surface2: 0x343746,
+        border: 0x44475A,
+        text: 0xF8F8F2,
+        accent: 0xBD93F9,
+    },
+    ColorScheme {
+        id: "gruvbox",
+        name: "Gruvbox",
+        bg: 0x1D2021,
+        surface: 0x282828,
+        surface2: 0x3C3836,
+        border: 0x504945,
+        text: 0xEBDBB2,
+        accent: 0xFE8019,
+    },
+    ColorScheme {
+        id: "rose-pine",
+        name: "Rosé Pine",
+        bg: 0x191724,
+        surface: 0x1F1D2E,
+        surface2: 0x26233A,
+        border: 0x403D52,
+        text: 0xE0DEF4,
+        accent: 0xEBBCBA,
+    },
+    ColorScheme {
+        id: "one-dark",
+        name: "One Dark",
+        bg: 0x1E2127,
+        surface: 0x282C34,
+        surface2: 0x323842,
+        border: 0x3E4451,
+        text: 0xABB2BF,
+        accent: 0x61AFEF,
+    },
+    ColorScheme {
+        id: "solarized",
+        name: "Solarized",
+        bg: 0x002028,
+        surface: 0x002B36,
+        surface2: 0x073642,
+        border: 0x1B4B57,
+        text: 0xEEE8D5,
+        accent: 0x2AA198,
+    },
+];
+
+/// Portable JSON schema for exporting and importing custom StreamTV color themes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThemeExportFile {
+    pub version: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ui_preset: Option<String>,
+    pub colors: CustomColors,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UiPreset {

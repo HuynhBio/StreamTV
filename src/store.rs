@@ -24,6 +24,54 @@ pub fn ui_scale_step(cur: f32, steps: i32) -> f32 {
     (grid + steps * step_percent).clamp(lo, hi) as f32 / 100.0
 }
 
+/// User-defined hex color overrides (`0xRRGGBB`) layered on top of the active UI preset.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CustomColors {
+    pub bg: Option<u32>,
+    pub surface: Option<u32>,
+    pub surface2: Option<u32>,
+    pub border: Option<u32>,
+    pub text: Option<u32>,
+    pub accent: Option<u32>,
+}
+
+impl CustomColors {
+    pub fn is_empty(&self) -> bool {
+        self.bg.is_none()
+            && self.surface.is_none()
+            && self.surface2.is_none()
+            && self.border.is_none()
+            && self.text.is_none()
+            && self.accent.is_none()
+    }
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` (or 3-digit `#RGB`) hex color string into `0xRRGGBB`.
+pub fn parse_hex_color(input: &str) -> Option<u32> {
+    let s = input.trim().trim_start_matches('#');
+    match s.len() {
+        6 => u32::from_str_radix(s, 16).ok(),
+        3 => {
+            let mut full = String::with_capacity(6);
+            for ch in s.chars() {
+                if !ch.is_ascii_hexdigit() {
+                    return None;
+                }
+                full.push(ch);
+                full.push(ch);
+            }
+            u32::from_str_radix(&full, 16).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Formats `0xRRGGBB` as `#RRGGBB`.
+pub fn format_hex_color(hex: u32) -> String {
+    format!("#{:06X}", hex & 0x00FF_FFFF)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -35,6 +83,8 @@ pub struct Settings {
     pub glass_tint: String,
     /// Concept 5 tiling palette: "catppuccin" | "tokyo"
     pub tiling_palette: String,
+    /// Optional user-customized hex color overrides (from built-in color schemes or manual hex).
+    pub custom_colors: CustomColors,
     pub app_language: AppLanguage,
     pub accent: u32,
     pub ui_scale: f32,
@@ -106,6 +156,7 @@ impl Default for Settings {
             ui_preset: "obsidian".into(),
             glass_tint: "adaptive".into(),
             tiling_palette: "catppuccin".into(),
+            custom_colors: CustomColors::default(),
             app_language: AppLanguage::default(),
             accent: 0x3EA6FF,
             ui_scale: UI_SCALE_DEFAULT,
@@ -673,6 +724,16 @@ mod tests {
         assert_eq!(s.theme, "light");
         assert!(!s.hwdec);
         assert_eq!(s.volume, Settings::default().volume);
+    }
+
+    #[test]
+    fn hex_color_parsing_and_formatting_round_trips() {
+        assert_eq!(parse_hex_color("#38bdf8"), Some(0x38BDF8));
+        assert_eq!(parse_hex_color("5e6ad2"), Some(0x5E6AD2));
+        assert_eq!(parse_hex_color("#abc"), Some(0xAABBCC));
+        assert_eq!(parse_hex_color("not-a-color"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(format_hex_color(0x090B0E), "#090B0E");
     }
 
     #[test]
