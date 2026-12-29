@@ -137,6 +137,7 @@ fn main() {
                 window_bounds: Some(window_bounds),
                 display_id,
                 window_background,
+                window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some("StreamTV".into()),
                     appears_transparent: true,

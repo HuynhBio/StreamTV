@@ -236,6 +236,7 @@ fn open_pip(cx: &mut App, take_focus: bool) {
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
+        window_decorations: Some(WindowDecorations::Client),
         titlebar: None,
         kind: WindowKind::PopUp,
         is_resizable: true,
