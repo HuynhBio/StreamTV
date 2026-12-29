@@ -38,17 +38,18 @@
 
 ## Tính năng nổi bật
 
-### 1. Hệ thống 4 UI Presets, Tùy chỉnh màu sắc độc lập, Command Palette & Floating HUD
+### 1. Hệ thống 4 UI Presets, Studio Độ trong suốt & Màu sắc, Command Palette & Floating HUD
 - **4 bộ giao diện (UI Presets) đổi tức thì** từ nút trên thanh tiêu đề, **Command Palette (`Ctrl+K`)** hoặc **Cài đặt → Giao diện** (tự lưu vào `settings.json`):
   - **Obsidian Native**: giao diện desktop sắc nét kiểu Zed với 4 tầng bề mặt tối (`#090B0E` → `#1F2532`), thanh tiêu đề `40px`, danh sách kênh `290px`, Floating HUD và ngăn EPG bên phải `310px`.
   - **Flat Glassmorphism**: các panel kính nổi bo góc `16px` cách lề `12px` trên nền khoảng hở trong suốt (bỏ viền DWM trên Windows 11, panel đặc 100% không xuyên thấu), thanh nổi `48px` (`GPUI · Vulkan`) kèm 3 sắc độ **Adaptive / Obsidian / Midnight**, thanh điều khiển căn giữa với nút Play tròn trắng.
   - **Soft Matte / Linear**: nền graphite phẳng tối giản nhấn Indigo, thanh tiêu đề dạng breadcrumb (`StreamTV / Tên kênh [720p25]`), danh sách kênh 1 dòng siêu gọn `250px` và **EPG Timeline ngang `205px`** ngay dưới khung video.
   - **Tiling Minimal**: phong cách Linux Tiling WM với khoảng hở trong suốt `8px`, thanh trạng thái `32px` (`[STREAMTV::WM] ws:1`), lưới `75% / 25%` có viền focus, khung `CHANNELS (j/k)` đánh số monospace, `EPG & KEYBINDS` cùng bảng màu **Catppuccin Mocha / Tokyo Night** và điều hướng phím Vim (`j`/`k`/`Tab`).
-- **Tùy chỉnh màu sắc & Bố cục tùy chỉnh độc lập (Custom Color Layouts)**:
+- **Studio Độ trong suốt & Màu sắc (kiểu Stream-Tube-Desktop) với Bố cục tùy chỉnh độc lập**:
+  - **Độ trong suốt thời gian thực cho cả 4 preset**: thanh trượt độ trong suốt tổng (`0%`–`100%`) kết hợp **4 lớp trong suốt độc lập** (*Nền cửa sổ*, *Thanh bên & Panel*, *Thẻ & Nút*, *Lớp phủ điều khiển*), xem trước mượt ngay khi kéo (không ghi đĩa liên tục) và tự động chuyển đổi khung cửa sổ trong suốt / khung không viền DWM trên Windows 11.
   - **6 bảng màu cộng đồng 1-click**: `Nord`, `Dracula`, `Gruvbox`, `Rosé Pine`, `One Dark`, `Solarized`.
-  - **6 ô chọn màu trực quan (`ColorPicker` + thanh trượt HSLA) kết hợp nhập mã Hex `#RRGGBB` thủ công** cho `Nền`, `Bề mặt`, `Thẻ nổi`, `Viền`, `Chữ chính`, và `Màu nhấn`.
-  - Khi chỉnh màu từ bất kỳ bố cục gốc nào, ứng dụng **tự động tạo một bố cục tùy chỉnh mới** (ví dụ `Glass · Nord`, `Obsidian · Custom`) mà **không làm thay đổi 4 bố cục gốc**; hỗ trợ chọn nhanh trên thanh tiêu đề, xóa, và **Xuất / Nhập tệp Theme JSON**.
-- **Thanh tiêu đề đáp ứng (Responsive Titlebar)**: tự động rút gọn các thành phần phụ khi thu nhỏ cửa sổ để luôn giữ đầy đủ nút tìm kiếm, Cài đặt và cụm điều khiển cửa sổ (`—`, `□`, `×`); toàn bộ trang **Cài đặt**, **Nguồn phát**, **Quản lý kênh** đồng bộ khung viền và màu sắc theo đúng preset hiện tại.
+  - **10 ô màu RGBA chia 4 nhóm** (*Bề mặt*, *Kiểu chữ*, *Khung viền*, *Màu nhấn*) kèm **trình chọn màu trực tiếp 4 thanh trượt H / S / L / Alpha**, ô nhập mã `#RRGGBB(AA)` thủ công (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`) và **28 màu gợi ý chọn nhanh**.
+  - Khi chỉnh màu hoặc độ trong suốt từ bất kỳ bố cục gốc nào, ứng dụng **tự động tạo một bố cục tùy chỉnh mới** (ví dụ `Glass · Nord`, `Obsidian · Custom`) mà **không làm thay đổi 4 bố cục gốc**; hỗ trợ chọn nhanh trên thanh tiêu đề, xóa, và **Xuất / Nhập tệp Theme JSON v2** (tương thích ngược tệp v1).
+- **Thanh tiêu đề đáp ứng (Responsive Titlebar) & CSD chuẩn trên Linux**: tự động rút gọn các thành phần phụ khi thu nhỏ cửa sổ để luôn giữ đầy đủ nút tìm kiếm, Cài đặt và cụm điều khiển cửa sổ (`—`, `□`, `×`); tắt thanh tiêu đề hệ điều hành trùng lặp trên Linux (`WindowDecorations::Client`); toàn bộ trang **Cài đặt**, **Nguồn phát**, **Quản lý kênh** đồng bộ khung viền và màu sắc theo đúng preset hiện tại.
 - **Command Palette (`Ctrl+K` / `Cmd+K`)**: tìm nhanh kênh truyền hình (hỗ trợ tiếng Việt không dấu, tên nhóm, số kênh) và thực thi các lệnh điều hướng ngay từ mọi màn hình bằng bàn phím (`↑`/`↓`/`Enter`/`Esc`).
 - **Danh sách kênh bên trái `290px`**: ô lọc nhanh, dải lọc **Tất cả / Yêu thích / Gần đây / Danh sách tùy chỉnh** và bộ lọc nhóm đóng/mở gọn; mỗi thẻ kênh hiển thị logo `36×36px` kèm thanh màu nhận diện dọc `2.5px`, huy hiệu chất lượng (`4K` Amber / `FHD` Cyan / `DRM` / `ACE`), tên chương trình đang phát + thanh tiến độ `2px`, sao yêu thích hiện khi rê chuột và chân thanh `28px` hiển thị trạng thái `libmpv` cùng số lượng kênh.
 - **Trình phát nổi (Floating HUD) & Bảng thông số `280px`**:
@@ -223,8 +224,9 @@ Các script đóng gói có sẵn trong thư mục [`packaging/`](packaging/):
 
 ```text
 src/
-├── main.rs                 # Khởi tạo ứng dụng GPUI, cửa sổ & vòng đời thoát sạch
-├── store.rs                # Cài đặt (settings.json), SQLite tự sửa lỗi, chế độ Portable & lưu trữ nguồn
+├── main.rs                 # Khởi tạo ứng dụng GPUI, cửa sổ (CSD), mimalloc & vòng đời thoát sạch
+├── theme.rs                # Engine độ trong suốt 4 lớp, 10 ô màu RGBA/HSLA, 28 swatch & JSON v2
+├── store.rs                # Cài đặt (settings.json, window.json), CustomLayout, SQLite & chế độ Portable
 ├── shortcuts.rs            # Bộ gán/tùy chỉnh phím tắt IPTV
 ├── i18n.rs & i18n/         # Song ngữ Tiếng Việt / Tiếng Anh
 ├── external.rs             # Dò trình phát ngoài (VLC/mpv/PotPlayer...) & FFmpeg
@@ -248,8 +250,8 @@ src/
 │   ├── proxy.rs            # Cầu nối HTTP-to-SOCKS5 nội bộ cho libmpv
 │   └── aspect.rs           # Tỷ lệ khung hình & tự động cắt viền đen
 └── ui/
-    ├── mod.rs              # Hệ thống Design Tokens, font Inter/JetBrains Mono, bounded worker pool & Toast
-    ├── preset.rs           # 4 UI Presets, 6 bảng màu cộng đồng & schema Xuất/Nhập Theme JSON
+    ├── mod.rs              # Hệ thống Design Tokens, live opacity/color preview, font Inter/JetBrains Mono & Toast
+    ├── preset.rs           # 4 UI Presets & 6 bảng màu cộng đồng 1-click
     ├── app.rs              # Responsive Titlebar, Command Palette (Ctrl+K), Miniplayer đổi cỡ & Auto-PiP
     ├── pip.rs              # Cửa sổ Picture-in-Picture đa màn hình đổi cỡ 8 cạnh-góc
     ├── preview.rs          # Cửa sổ Xem thử kênh độc lập tách biệt với trình phát chính
