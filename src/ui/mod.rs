@@ -14,9 +14,7 @@ pub mod widgets;
 
 use gpui_kit::*;
 pub use gpui_kit::prelude::*;
-pub use preset::{
-    COLOR_SCHEMES, GlassTint, PresetLayout, ThemeExportFile, TilingPalette, UiPreset,
-};
+pub use preset::{COLOR_SCHEMES, GlassTint, PresetLayout, TilingPalette, UiPreset};
 use std::sync::Arc;
 
 pub const UI_FONT: &str = "Inter";
@@ -330,40 +328,107 @@ impl Pal {
             },
         }
     }
-    pub fn apply_custom_colors(&mut self, c: &crate::store::CustomColors) {
+    /// Applies global opacity, per-layer opacity overrides, and 10-slot RGBA hex overrides.
+    pub fn apply_theme_and_opacity(
+        &mut self,
+        bg_opacity: f32,
+        layer_opacity: crate::theme::LayerOpacity,
+        c: &crate::theme::ThemeColors,
+    ) {
+        let bg_opacity = crate::theme::clamp_bg_opacity(bg_opacity);
+        let layers = layer_opacity.clamped();
+
+        let bg_a = layers.bg.unwrap_or(bg_opacity);
+        let surf_a = layers.surface.unwrap_or(bg_opacity);
+        let surf2_a = layers.surface2.unwrap_or_else(|| {
+            if bg_opacity >= 0.999 {
+                1.0
+            } else if bg_opacity <= 0.005 {
+                0.0
+            } else {
+                (bg_opacity * 1.12).min(1.0)
+            }
+        });
+        let hover_a = if surf2_a >= 0.999 {
+            1.0
+        } else if surf2_a <= 0.005 {
+            0.12
+        } else {
+            (surf2_a * 1.15).clamp(0.12, 1.0)
+        };
+        let hud_a = layers.hud.unwrap_or(self.hud.a);
+
+        // Apply opacity to base surfaces first
+        self.bg.a = bg_a;
+        self.surface.a = surf_a;
+        self.surface2.a = surf2_a;
+        self.chip.a = surf2_a;
+        self.hover.a = hover_a;
+        self.hud.a = hud_a;
+
         if c.is_empty() {
             return;
         }
-        if let Some(hex) = c.bg {
-            self.bg = rgb(hex).into();
+
+        let apply_surface = |slot: Option<&str>, dst: &mut Hsla, layer_a: f32| {
+            if let Some(hex) = slot
+                && let Some((r, g, b, a)) = crate::theme::parse_hex_rgba(hex)
+            {
+                let mut col = crate::theme::rgba8_to_hsla(r, g, b, a);
+                if a == 255 {
+                    col.a = layer_a;
+                }
+                *dst = col;
+            }
+        };
+        let apply_plain = |slot: Option<&str>, dst: &mut Hsla| {
+            if let Some(hex) = slot
+                && let Some(col) = crate::theme::hex_to_hsla(hex)
+            {
+                *dst = col;
+            }
+        };
+
+        apply_surface(c.bg.as_deref(), &mut self.bg, bg_a);
+        apply_surface(c.surface.as_deref(), &mut self.surface, surf_a);
+        if c.hud.is_some() {
+            apply_surface(c.hud.as_deref(), &mut self.hud, hud_a);
+        } else if c.surface.is_some() {
+            let mut h = self.surface;
+            h.a = hud_a;
+            self.hud = h;
         }
-        if let Some(hex) = c.surface {
-            let s: Hsla = rgb(hex).into();
-            self.surface = s;
-            self.hud = s.opacity(0.86);
+        apply_surface(c.surface2.as_deref(), &mut self.surface2, surf2_a);
+        if c.surface2.is_some() {
+            self.chip = self.surface2;
         }
-        if let Some(hex) = c.surface2 {
-            let s2: Hsla = rgb(hex).into();
-            self.surface2 = s2;
-            self.chip = s2;
-        }
-        if let Some(hex) = c.text {
-            self.text = rgb(hex).into();
-        }
+        apply_plain(c.text.as_deref(), &mut self.text);
         if c.surface2.is_some() || c.surface.is_some() {
-            self.hover = blend_color(self.surface2, self.text, 0.12);
+            let mut hv = blend_color(self.surface2, self.text, 0.12);
+            hv.a = hover_a;
+            self.hover = hv;
         }
-        if let Some(hex) = c.border {
-            let bd: Hsla = rgb(hex).into();
-            self.border = bd;
-            self.border_strong = blend_color(bd, self.text, 0.16);
+        apply_plain(c.border.as_deref(), &mut self.border);
+        if c.border_strong.is_some() {
+            apply_plain(c.border_strong.as_deref(), &mut self.border_strong);
+        } else if c.border.is_some() {
+            self.border_strong = blend_color(self.border, self.text, 0.16);
         }
-        if c.text.is_some() || c.surface.is_some() {
+        if c.text2.is_some() {
+            apply_plain(c.text2.as_deref(), &mut self.text2);
+        } else if c.text.is_some() || c.surface.is_some() {
             self.text2 = blend_color(self.text, self.surface, 0.34);
-            self.text3 = blend_color(self.text, self.surface, 0.56);
+            self.text2.a = 1.0;
         }
-        if let Some(hex) = c.accent {
-            let ac: Hsla = rgb(hex).into();
+        if c.text3.is_some() {
+            apply_plain(c.text3.as_deref(), &mut self.text3);
+        } else if c.text.is_some() || c.surface.is_some() {
+            self.text3 = blend_color(self.text, self.surface, 0.56);
+            self.text3.a = 1.0;
+        }
+        if let Some(hex) = c.accent.as_deref()
+            && let Some(ac) = crate::theme::hex_to_hsla(hex)
+        {
             self.accent = ac;
             self.link = ac;
             self.border_active = ac.opacity(0.48);
@@ -371,43 +436,87 @@ impl Pal {
             self.chip_active_fg = ac;
         }
     }
-}
 
-fn blend_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let ra = a.to_rgb();
-    let rb = b.to_rgb();
-    let inv = 1.0 - t;
-    Rgba {
-        r: ra.r * inv + rb.r * t,
-        g: ra.g * inv + rb.g * t,
-        b: ra.b * inv + rb.b * t,
-        a: ra.a * inv + rb.a * t,
+    /// Returns `true` when the window requires a transparent compositor surface
+    /// (either `Glass`/`Tiling` outer gaps OR any translucent background/panel layer).
+    pub fn is_transparent(&self) -> bool {
+        matches!(self.preset, UiPreset::Glass | UiPreset::Tiling)
+            || self.bg.a < 0.999
+            || self.surface.a < 0.999
+            || self.surface2.a < 0.999
     }
-    .into()
+
+    /// Reads the currently resolved color for a [`crate::theme::ThemeSlot`].
+    pub fn slot_color(&self, slot: crate::theme::ThemeSlot) -> Hsla {
+        use crate::theme::ThemeSlot;
+        match slot {
+            ThemeSlot::Bg => self.bg,
+            ThemeSlot::Surface => self.surface,
+            ThemeSlot::Surface2 => self.surface2,
+            ThemeSlot::Hud => self.hud,
+            ThemeSlot::Border => self.border,
+            ThemeSlot::BorderStrong => self.border_strong,
+            ThemeSlot::Text => self.text,
+            ThemeSlot::Text2 => self.text2,
+            ThemeSlot::Text3 => self.text3,
+            ThemeSlot::Accent => self.accent,
+        }
+    }
+
+    /// Captures all 10 resolved palette colors into a portable [`crate::theme::ThemeColors`].
+    /// Surface slots store opaque RGB so opacity sliders remain independently adjustable.
+    pub fn snapshot_colors(&self) -> crate::theme::ThemeColors {
+        use crate::theme::ThemeSlot;
+        let opaque_hex = |c: Hsla| {
+            let (r, g, b, _) = crate::theme::hsla_to_rgba8(c);
+            crate::theme::format_hex_rgba(r, g, b, 255)
+        };
+        let mut out = crate::theme::ThemeColors::default();
+        for &slot in ThemeSlot::ALL {
+            let c = self.slot_color(slot);
+            let hex = match slot {
+                ThemeSlot::Bg | ThemeSlot::Surface | ThemeSlot::Surface2 => opaque_hex(c),
+                _ => crate::theme::hsla_to_hex_string(c),
+            };
+            slot.set(&mut out, Some(hex));
+        }
+        out
+    }
 }
 
-pub fn hsla_to_hex(c: Hsla) -> u32 {
-    let rgba = c.to_rgb();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (r << 16) | (g << 8) | b
+pub fn window_background_for_pal(p: Pal) -> WindowBackgroundAppearance {
+    if p.is_transparent() {
+        WindowBackgroundAppearance::Transparent
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
 }
 
-pub fn pal(cx: &App) -> Pal {
-    *cx.global::<Pal>()
+fn sync_kit_theme(p: Pal, rem: Option<Pixels>, cx: &mut App) {
+    gpui_kit::component::Theme::update(cx, |t| {
+        t.caret = p.accent;
+        t.ring = p.accent;
+        t.selection = p.accent.opacity(0.35);
+        if let Some(rem) = rem {
+            t.font_size = rem;
+        }
+        if p.is_transparent() {
+            t.tokens.background = transparent_black().into();
+            t.window_border = transparent_black();
+        }
+    });
 }
 
-pub fn rem_size_for_scale(scale: f32) -> Pixels {
-    px(16.0 * scale.clamp(crate::store::UI_SCALE_MIN, crate::store::UI_SCALE_MAX))
-}
-
-pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
-    let s = crate::store::settings_snapshot();
+fn build_pal_for_settings(
+    s: &crate::store::Settings,
+    window: Option<&Window>,
+    bg_opacity: f32,
+    layer_opacity: crate::theme::LayerOpacity,
+    colors: &crate::theme::ThemeColors,
+) -> (Pal, bool) {
     let dark = match s.theme.as_str() {
         "light" => false,
         "system" => window
-            .as_ref()
             .map(|w| {
                 matches!(
                     w.appearance(),
@@ -434,7 +543,82 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
             .unwrap_or(&s.tiling_palette),
     );
     let mut p = Pal::new(dark, s.accent, preset, glass_tint, tiling_palette);
-    p.apply_custom_colors(&s.effective_custom_colors());
+    p.apply_theme_and_opacity(bg_opacity, layer_opacity, colors);
+    (p, dark)
+}
+
+/// Live preview while dragging the global opacity slider (zero disk I/O).
+pub fn preview_background_opacity(opacity: f32, window: &mut Window, cx: &mut App) {
+    let s = crate::store::settings_snapshot();
+    let (_, layers) = s.effective_opacity();
+    let colors = s.effective_theme_colors();
+    let (p, _) = build_pal_for_settings(&s, Some(window), opacity, layers, &colors);
+    cx.set_global(p);
+    sync_kit_theme(p, None, cx);
+    window.set_background_appearance(window_background_for_pal(p));
+    app::apply_transparent_frame(window, p.is_transparent());
+    cx.refresh_windows();
+}
+
+/// Live preview while dragging a per-layer opacity slider (zero disk I/O).
+pub fn preview_layer_opacity(
+    layer_opacity: crate::theme::LayerOpacity,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let s = crate::store::settings_snapshot();
+    let (bg_op, _) = s.effective_opacity();
+    let colors = s.effective_theme_colors();
+    let (p, _) = build_pal_for_settings(&s, Some(window), bg_op, layer_opacity, &colors);
+    cx.set_global(p);
+    sync_kit_theme(p, None, cx);
+    window.set_background_appearance(window_background_for_pal(p));
+    app::apply_transparent_frame(window, p.is_transparent());
+    cx.refresh_windows();
+}
+
+/// Live preview while dragging an HSLA color slider in the Theme Studio (zero disk I/O).
+pub fn preview_theme_colors(
+    colors: &crate::theme::ThemeColors,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let s = crate::store::settings_snapshot();
+    let (bg_op, layers) = s.effective_opacity();
+    let (p, _) = build_pal_for_settings(&s, Some(window), bg_op, layers, colors);
+    cx.set_global(p);
+    sync_kit_theme(p, None, cx);
+    window.set_background_appearance(window_background_for_pal(p));
+    app::apply_transparent_frame(window, p.is_transparent());
+    cx.refresh_windows();
+}
+
+fn blend_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let ra = a.to_rgb();
+    let rb = b.to_rgb();
+    let inv = 1.0 - t;
+    Rgba {
+        r: ra.r * inv + rb.r * t,
+        g: ra.g * inv + rb.g * t,
+        b: ra.b * inv + rb.b * t,
+        a: ra.a * inv + rb.a * t,
+    }
+    .into()
+}
+
+pub fn pal(cx: &App) -> Pal {
+    *cx.global::<Pal>()
+}
+
+pub fn rem_size_for_scale(scale: f32) -> Pixels {
+    px(16.0 * scale.clamp(crate::store::UI_SCALE_MIN, crate::store::UI_SCALE_MAX))
+}
+
+pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
+    let s = crate::store::settings_snapshot();
+    let (bg_op, layers) = s.effective_opacity();
+    let colors = s.effective_theme_colors();
+    let (p, dark) = build_pal_for_settings(&s, window.as_deref(), bg_op, layers, &colors);
     cx.set_global(p);
     let rem = rem_size_for_scale(s.ui_scale);
     gpui_kit::component::Theme::change(
@@ -443,19 +627,14 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         } else {
             gpui_kit::component::ThemeMode::Light
         },
-        window,
+        window.as_deref_mut(),
         cx,
     );
-    gpui_kit::component::Theme::update(cx, |t| {
-        t.caret = p.accent;
-        t.ring = p.accent;
-        t.selection = p.accent.opacity(0.35);
-        t.font_size = rem;
-        if matches!(preset, UiPreset::Glass | UiPreset::Tiling) {
-            t.tokens.background = transparent_black().into();
-            t.window_border = transparent_black();
-        }
-    });
+    sync_kit_theme(p, Some(rem), cx);
+    if let Some(w) = window {
+        w.set_background_appearance(window_background_for_pal(p));
+        app::apply_transparent_frame(w, p.is_transparent());
+    }
 }
 
 // ───────────────────────── icons ─────────────────────────

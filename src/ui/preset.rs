@@ -32,15 +32,6 @@ impl ColorScheme {
             accent: Some(self.accent),
         }
     }
-
-    pub fn matches(&self, c: &CustomColors) -> bool {
-        c.bg == Some(self.bg)
-            && c.surface == Some(self.surface)
-            && c.surface2 == Some(self.surface2)
-            && c.border == Some(self.border)
-            && c.text == Some(self.text)
-            && c.accent == Some(self.accent)
-    }
 }
 
 pub const COLOR_SCHEMES: &[ColorScheme] = &[

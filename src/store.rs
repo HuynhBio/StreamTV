@@ -47,34 +47,18 @@ impl CustomColors {
     }
 }
 
-/// Parses a `#RRGGBB` or `RRGGBB` (or 3-digit `#RGB`) hex color string into `0xRRGGBB`.
-pub fn parse_hex_color(input: &str) -> Option<u32> {
-    let s = input.trim().trim_start_matches('#');
-    match s.len() {
-        6 => u32::from_str_radix(s, 16).ok(),
-        3 => {
-            let mut full = String::with_capacity(6);
-            for ch in s.chars() {
-                if !ch.is_ascii_hexdigit() {
-                    return None;
-                }
-                full.push(ch);
-                full.push(ch);
-            }
-            u32::from_str_radix(&full, 16).ok()
-        }
-        _ => None,
-    }
-}
-
 /// Formats `0xRRGGBB` as `#RRGGBB`.
 pub fn format_hex_color(hex: u32) -> String {
     format!("#{:06X}", hex & 0x00FF_FFFF)
 }
 
+fn default_opacity() -> f32 {
+    1.0
+}
+
 /// A user-created UI layout profile pairing a base built-in layout (`obsidian`/`glass`/`matte`/`tiling`)
-/// with its own isolated custom colors so built-in presets remain untouched.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// with its own isolated custom colors and per-layer opacity so built-in presets remain untouched.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomLayout {
     pub id: String,
@@ -82,7 +66,15 @@ pub struct CustomLayout {
     pub base_preset: String,
     pub glass_tint: String,
     pub tiling_palette: String,
+    /// Legacy v1 6-slot hex colors (migrated automatically into `theme_colors` when present).
     pub colors: CustomColors,
+    /// Full 10-slot RGBA hex overrides (`#RRGGBB` / `#RRGGBBAA`).
+    pub theme_colors: crate::theme::ThemeColors,
+    /// Global window/surface opacity (`0.0..=1.0`, default `1.0`).
+    #[serde(default = "default_opacity")]
+    pub background_opacity: f32,
+    /// Optional per-layer opacity overrides (`0.0..=1.0`).
+    pub layer_opacity: crate::theme::LayerOpacity,
 }
 
 impl Default for CustomLayout {
@@ -94,6 +86,22 @@ impl Default for CustomLayout {
             glass_tint: "adaptive".into(),
             tiling_palette: "catppuccin".into(),
             colors: CustomColors::default(),
+            theme_colors: crate::theme::ThemeColors::default(),
+            background_opacity: 1.0,
+            layer_opacity: crate::theme::LayerOpacity::default(),
+        }
+    }
+}
+
+impl CustomLayout {
+    /// Returns the resolved 10-slot `ThemeColors`, seamlessly falling back to legacy `colors`.
+    pub fn resolved_theme_colors(&self) -> crate::theme::ThemeColors {
+        if !self.theme_colors.is_empty() {
+            self.theme_colors.clone()
+        } else if !self.colors.is_empty() {
+            crate::theme::ThemeColors::from_legacy(&self.colors)
+        } else {
+            crate::theme::ThemeColors::default()
         }
     }
 }
@@ -239,13 +247,39 @@ impl Settings {
         self.custom_layouts.iter().find(|l| l.id == id)
     }
 
-    /// Returns the color overrides effective for the current layout:
-    /// - When a custom layout is active, returns that layout's isolated colors.
-    /// - When a built-in preset is active, always returns empty defaults so built-in presets stay untouched.
+    /// Returns a mutable reference to the currently active custom layout, if any.
+    pub fn active_custom_layout_mut(&mut self) -> Option<&mut CustomLayout> {
+        let id = self.active_custom_layout.clone()?;
+        self.custom_layouts.iter_mut().find(|l| l.id == id)
+    }
+
+    /// Returns the legacy color overrides effective for the current layout.
+    #[allow(dead_code)]
     pub fn effective_custom_colors(&self) -> CustomColors {
         self.active_custom_layout_ref()
             .map(|l| l.colors.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the 10-slot RGBA theme colors effective for the current layout
+    /// (always empty on built-in presets so built-in presets stay untouched).
+    pub fn effective_theme_colors(&self) -> crate::theme::ThemeColors {
+        self.active_custom_layout_ref()
+            .map(CustomLayout::resolved_theme_colors)
+            .unwrap_or_default()
+    }
+
+    /// Returns `(background_opacity, layer_opacity)` effective for the current layout
+    /// (always `(1.0, default)` on built-in presets).
+    pub fn effective_opacity(&self) -> (f32, crate::theme::LayerOpacity) {
+        self.active_custom_layout_ref()
+            .map(|l| {
+                (
+                    crate::theme::clamp_bg_opacity(l.background_opacity),
+                    l.layer_opacity.clamped(),
+                )
+            })
+            .unwrap_or((1.0, crate::theme::LayerOpacity::default()))
     }
 
     fn next_custom_layout_id(&self) -> String {
@@ -311,6 +345,9 @@ impl Settings {
             glass_tint: self.glass_tint.clone(),
             tiling_palette: self.tiling_palette.clone(),
             colors: CustomColors::default(),
+            theme_colors: crate::theme::ThemeColors::default(),
+            background_opacity: 1.0,
+            layer_opacity: crate::theme::LayerOpacity::default(),
         };
         self.custom_layouts.push(layout);
         self.active_custom_layout = Some(id);
@@ -318,7 +355,8 @@ impl Settings {
         (&mut self.custom_layouts[last], true)
     }
 
-    /// Appends a new custom layout (e.g. from JSON import) and activates it without altering built-in presets.
+    /// Appends a new custom layout (e.g. from legacy v1 JSON import) and activates it.
+    #[allow(dead_code)]
     pub fn add_custom_layout(
         &mut self,
         name: String,
@@ -326,6 +364,30 @@ impl Settings {
         glass_tint: String,
         tiling_palette: String,
         colors: CustomColors,
+    ) -> &CustomLayout {
+        let theme_colors = crate::theme::ThemeColors::from_legacy(&colors);
+        self.add_custom_layout_v2(
+            name,
+            base_preset,
+            glass_tint,
+            tiling_palette,
+            theme_colors,
+            1.0,
+            crate::theme::LayerOpacity::default(),
+        )
+    }
+
+    /// Appends a new custom layout (with full 10-slot RGBA colors and per-layer opacity) and activates it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_custom_layout_v2(
+        &mut self,
+        name: String,
+        base_preset: String,
+        glass_tint: String,
+        tiling_palette: String,
+        theme_colors: crate::theme::ThemeColors,
+        background_opacity: f32,
+        layer_opacity: crate::theme::LayerOpacity,
     ) -> &CustomLayout {
         let id = self.next_custom_layout_id();
         let unique_name = self.unique_custom_layout_name(&name);
@@ -335,7 +397,10 @@ impl Settings {
             base_preset: base_preset.clone(),
             glass_tint: glass_tint.clone(),
             tiling_palette: tiling_palette.clone(),
-            colors,
+            colors: CustomColors::default(),
+            theme_colors,
+            background_opacity: crate::theme::clamp_bg_opacity(background_opacity),
+            layer_opacity: layer_opacity.clamped(),
         };
         self.custom_layouts.push(layout);
         self.ui_preset = base_preset;
@@ -908,13 +973,9 @@ mod tests {
     }
 
     #[test]
-    fn hex_color_parsing_and_formatting_round_trips() {
-        assert_eq!(parse_hex_color("#38bdf8"), Some(0x38BDF8));
-        assert_eq!(parse_hex_color("5e6ad2"), Some(0x5E6AD2));
-        assert_eq!(parse_hex_color("#abc"), Some(0xAABBCC));
-        assert_eq!(parse_hex_color("not-a-color"), None);
-        assert_eq!(parse_hex_color("#12345"), None);
+    fn hex_color_formatting_works() {
         assert_eq!(format_hex_color(0x090B0E), "#090B0E");
+        assert_eq!(format_hex_color(0x38BDF8), "#38BDF8");
     }
 
     #[test]
@@ -968,13 +1029,16 @@ mod tests {
             .clone();
         assert_eq!(s.custom_layouts.len(), 2);
         assert_eq!(s.active_custom_layout.as_deref(), Some(imported_id.as_str()));
-        assert_eq!(s.effective_custom_colors().accent, Some(0xBD93F9));
+        assert_eq!(
+            s.effective_theme_colors().accent.as_deref(),
+            Some("#BD93F9")
+        );
 
         // Deleting the active custom layout cleanly reverts to its base built-in preset
         assert!(s.delete_custom_layout(&imported_id));
         assert!(s.active_custom_layout.is_none());
         assert_eq!(s.ui_preset, "tiling");
-        assert!(s.effective_custom_colors().is_empty());
+        assert!(s.effective_theme_colors().is_empty());
         assert_eq!(s.custom_layouts.len(), 1);
         assert_eq!(s.custom_layouts[0].id, custom_id);
     }

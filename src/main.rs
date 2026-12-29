@@ -20,6 +20,7 @@ mod perf;
 mod player;
 mod shortcuts;
 mod store;
+mod theme;
 #[cfg(windows)]
 mod tray;
 mod ui;
@@ -122,15 +123,10 @@ fn main() {
             gpui_kit::init(cx);
             i18n::apply_component_locale();
             ui::apply_theme(None, cx);
-            let init_preset = ui::pal(cx).preset;
+            let window_background = ui::window_background_for_pal(ui::pal(cx));
             player::controller::init(cx);
             perf::mark("player init");
 
-            let window_background = if matches!(init_preset, ui::UiPreset::Glass | ui::UiPreset::Tiling) {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Opaque
-            };
             let (window_bounds, display_id) = saved_window_placement(cx);
             let opts = WindowOptions {
                 app_id: Some("streamtv".into()),

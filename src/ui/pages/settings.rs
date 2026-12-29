@@ -3,10 +3,15 @@ use crate::i18n::{AppLanguage, t, tf};
 use crate::player::{aspect, controller as player_ctrl, mpv};
 use crate::shortcuts::{self, Action, Category, KeyBind};
 use crate::store::{self, Settings};
+use crate::theme::{
+    self, CURATED_SWATCHES, LayerOpacity, OpacityLayer, ThemeColors, ThemeExportV2, ThemeSlot,
+    ThemeSlotGroup,
+};
 use crate::ui::widgets::*;
 use crate::ui::*;
-use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use std::cell::Cell;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -25,57 +30,23 @@ const SECTIONS: &[(Section, &str, &str)] = &[
     (Section::Data, "Data & Portable", "hard-drive"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ColorSlot {
-    Bg,
-    Surface,
-    Surface2,
-    Border,
-    Text,
-    Accent,
-}
-
-impl ColorSlot {
-    fn set(self, c: &mut store::CustomColors, val: Option<u32>) {
-        match self {
-            Self::Bg => c.bg = val,
-            Self::Surface => c.surface = val,
-            Self::Surface2 => c.surface2 = val,
-            Self::Border => c.border = val,
-            Self::Text => c.text = val,
-            Self::Accent => c.accent = val,
-        }
-    }
-
-    fn get(self, c: &store::CustomColors) -> Option<u32> {
-        match self {
-            Self::Bg => c.bg,
-            Self::Surface => c.surface,
-            Self::Surface2 => c.surface2,
-            Self::Border => c.border,
-            Self::Text => c.text,
-            Self::Accent => c.accent,
-        }
-    }
-}
-
 pub struct SettingsPage {
     section: Section,
     focus: FocusHandle,
     scroll: ScrollHandle,
     recording: Option<Action>,
-    color_bg: Entity<InputState>,
-    color_surface: Entity<InputState>,
-    color_surface2: Entity<InputState>,
-    color_border: Entity<InputState>,
-    color_text: Entity<InputState>,
-    color_accent: Entity<InputState>,
-    picker_bg: Entity<ColorPickerState>,
-    picker_surface: Entity<ColorPickerState>,
-    picker_surface2: Entity<ColorPickerState>,
-    picker_border: Entity<ColorPickerState>,
-    picker_text: Entity<ColorPickerState>,
-    picker_accent: Entity<ColorPickerState>,
+    // Background & per-layer opacity sliders
+    bg_opacity_bounds: Rc<Cell<Bounds<Pixels>>>,
+    bg_opacity_drag: Option<f32>,
+    layer_opacity_bounds: [Rc<Cell<Bounds<Pixels>>>; 4],
+    layer_opacity_drag: Option<(OpacityLayer, f32)>,
+    // Stream-Tube-Desktop style inline Theme Studio
+    theme_slot: Option<ThemeSlot>,
+    theme_hex: Entity<InputState>,
+    theme_hex_error: bool,
+    theme_slider_bounds: [Rc<Cell<Bounds<Pixels>>>; 4],
+    theme_drag: Option<(ThemeSlot, u8, Hsla)>,
+    // Other inputs
     proxy_input: Entity<InputState>,
     udpxy_input: Entity<InputState>,
     acestream_url_input: Entity<InputState>,
@@ -102,36 +73,7 @@ impl SettingsPage {
             })
         };
 
-        let make_color_input =
-            |val: Option<u32>, window: &mut Window, cx: &mut Context<Self>| {
-                cx.new(|cx| {
-                    let mut i = InputState::new(window, cx).placeholder("#RRGGBB");
-                    if let Some(hex) = val {
-                        i.set_value(store::format_hex_color(hex), window, cx);
-                    }
-                    i
-                })
-            };
-
-        let cur_pal = pal(cx);
-        let make_color_picker = |val: Hsla, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| ColorPickerState::new(window, cx).default_value(val))
-        };
-
-        let eff_colors = s.effective_custom_colors();
-        let color_bg = make_color_input(eff_colors.bg, window, cx);
-        let color_surface = make_color_input(eff_colors.surface, window, cx);
-        let color_surface2 = make_color_input(eff_colors.surface2, window, cx);
-        let color_border = make_color_input(eff_colors.border, window, cx);
-        let color_text = make_color_input(eff_colors.text, window, cx);
-        let color_accent = make_color_input(eff_colors.accent, window, cx);
-
-        let picker_bg = make_color_picker(cur_pal.bg, window, cx);
-        let picker_surface = make_color_picker(cur_pal.surface, window, cx);
-        let picker_surface2 = make_color_picker(cur_pal.surface2, window, cx);
-        let picker_border = make_color_picker(cur_pal.border, window, cx);
-        let picker_text = make_color_picker(cur_pal.text, window, cx);
-        let picker_accent = make_color_picker(cur_pal.accent, window, cx);
+        let theme_hex = cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB / #RRGGBBAA"));
 
         let proxy_input = make_input(
             s.proxy.clone(),
@@ -296,115 +238,31 @@ impl SettingsPage {
             },
         ));
 
-        for (slot, input_entity, picker_entity) in [
-            (ColorSlot::Bg, &color_bg, &picker_bg),
-            (ColorSlot::Surface, &color_surface, &picker_surface),
-            (ColorSlot::Surface2, &color_surface2, &picker_surface2),
-            (ColorSlot::Border, &color_border, &picker_border),
-            (ColorSlot::Text, &color_text, &picker_text),
-            (ColorSlot::Accent, &color_accent, &picker_accent),
-        ] {
-            let picker_for_input = picker_entity.clone();
-            subs.push(cx.subscribe_in(
-                input_entity,
-                window,
-                move |this: &mut Self, st, ev: &InputEvent, window, cx| {
-                    if !matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                        return;
-                    }
-                    let raw = st.read(cx).value().trim().to_string();
-                    if raw.is_empty() {
-                        store::update_settings(|s| {
-                            if let Some(active_id) = s.active_custom_layout.as_deref()
-                                && let Some(l) =
-                                    s.custom_layouts.iter_mut().find(|l| l.id == active_id)
-                            {
-                                slot.set(&mut l.colors, None);
-                            }
-                        });
-                        apply_theme(Some(window), cx);
-                        this.sync_color_inputs(window, cx);
-                        cx.refresh_windows();
-                        return;
-                    }
-                    if let Some(hex) = store::parse_hex_color(&raw) {
-                        let formatted = store::format_hex_color(hex);
-                        if raw != formatted {
-                            st.update(cx, |i, cx| i.set_value(formatted, window, cx));
-                        }
-                        let mut created_name: Option<String> = None;
-                        store::update_settings(|s| {
-                            let base_lbl = UiPreset::from_id(&s.ui_preset).short_label();
-                            let (layout, created) =
-                                s.ensure_active_custom_layout(base_lbl, "Custom");
-                            slot.set(&mut layout.colors, Some(hex));
-                            if created {
-                                created_name = Some(layout.name.clone());
-                            }
-                        });
-                        picker_for_input.update(cx, |p, cx| p.set_value(rgb(hex), window, cx));
-                        apply_theme(Some(window), cx);
-                        if let Some(name) = created_name {
-                            toast(cx, tf!("Created custom layout: {0}", name));
-                        }
-                        cx.refresh_windows();
-                    } else if matches!(ev, InputEvent::PressEnter { .. }) {
-                        toast(cx, t("Invalid hex color (use #RRGGBB)"));
-                    }
-                },
-            ));
-
-            let input_for_picker = input_entity.clone();
-            subs.push(cx.subscribe_in(
-                picker_entity,
-                window,
-                move |_, _, ev: &ColorPickerEvent, window, cx| {
-                    let ColorPickerEvent::Change(Some(color)) = ev else {
-                        return;
-                    };
-                    let hex = hsla_to_hex(*color);
-                    let cur = store::settings_snapshot();
-                    let eff = cur.effective_custom_colors();
-                    if slot.get(&eff) == Some(hex) {
-                        return;
-                    }
-                    let mut created_name: Option<String> = None;
-                    store::update_settings(|s| {
-                        let base_lbl = UiPreset::from_id(&s.ui_preset).short_label();
-                        let (layout, created) = s.ensure_active_custom_layout(base_lbl, "Custom");
-                        slot.set(&mut layout.colors, Some(hex));
-                        if created {
-                            created_name = Some(layout.name.clone());
-                        }
-                    });
-                    let formatted = store::format_hex_color(hex);
-                    input_for_picker.update(cx, |i, cx| i.set_value(formatted, window, cx));
-                    apply_theme(Some(window), cx);
-                    if let Some(name) = created_name {
-                        toast(cx, tf!("Created custom layout: {0}", name));
-                    }
-                    cx.refresh_windows();
-                },
-            ));
-        }
+        subs.push(cx.subscribe_in(
+            &theme_hex,
+            window,
+            |this: &mut Self, st, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let raw = st.read(cx).value().to_string();
+                    this.apply_hex_input(&raw, window, cx);
+                }
+            },
+        ));
 
         let mut page = Self {
             section: Section::Appearance,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             recording: None,
-            color_bg,
-            color_surface,
-            color_surface2,
-            color_border,
-            color_text,
-            color_accent,
-            picker_bg,
-            picker_surface,
-            picker_surface2,
-            picker_border,
-            picker_text,
-            picker_accent,
+            bg_opacity_bounds: Rc::new(Cell::new(Bounds::default())),
+            bg_opacity_drag: None,
+            layer_opacity_bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
+            layer_opacity_drag: None,
+            theme_slot: None,
+            theme_hex,
+            theme_hex_error: false,
+            theme_slider_bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
+            theme_drag: None,
             proxy_input,
             udpxy_input,
             acestream_url_input,
@@ -423,51 +281,153 @@ impl SettingsPage {
     }
 
     fn sync_color_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let snap = store::settings_snapshot();
-        let eff = snap.effective_custom_colors();
-        let c = &eff;
-        let cur_pal = pal(cx);
-        for (slot, entity, picker, resolved) in [
-            (ColorSlot::Bg, &self.color_bg, &self.picker_bg, cur_pal.bg),
-            (
-                ColorSlot::Surface,
-                &self.color_surface,
-                &self.picker_surface,
-                cur_pal.surface,
-            ),
-            (
-                ColorSlot::Surface2,
-                &self.color_surface2,
-                &self.picker_surface2,
-                cur_pal.surface2,
-            ),
-            (
-                ColorSlot::Border,
-                &self.color_border,
-                &self.picker_border,
-                cur_pal.border,
-            ),
-            (
-                ColorSlot::Text,
-                &self.color_text,
-                &self.picker_text,
-                cur_pal.text,
-            ),
-            (
-                ColorSlot::Accent,
-                &self.color_accent,
-                &self.picker_accent,
-                cur_pal.accent,
-            ),
-        ] {
-            let txt = slot
-                .get(c)
-                .map(store::format_hex_color)
-                .unwrap_or_default();
-            entity.update(cx, |i, cx| i.set_value(txt, window, cx));
-            picker.update(cx, |p, cx| p.set_value(resolved, window, cx));
+        if let Some(slot) = self.theme_slot {
+            let hex = theme::hsla_to_hex_string(pal(cx).slot_color(slot));
+            self.theme_hex_error = false;
+            self.theme_hex
+                .update(cx, |i, cx| i.set_value(hex, window, cx));
         }
         cx.notify();
+    }
+
+    fn finish_bg_opacity_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(val) = self.bg_opacity_drag.take() {
+            let val = theme::clamp_bg_opacity(val);
+            let mut created_name: Option<String> = None;
+            store::update_settings(|s| {
+                let base_lbl = UiPreset::from_id(&s.ui_preset).short_label();
+                let (layout, created) = s.ensure_active_custom_layout(base_lbl, "Glass");
+                layout.background_opacity = val;
+                if created {
+                    created_name = Some(layout.name.clone());
+                }
+            });
+            apply_theme(Some(window), cx);
+            if let Some(name) = created_name {
+                toast(cx, tf!("Created custom layout: {0}", name));
+            }
+            self.sync_color_inputs(window, cx);
+            cx.refresh_windows();
+        }
+    }
+
+    fn finish_layer_opacity_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((layer, val)) = self.layer_opacity_drag.take() {
+            let val = theme::clamp_bg_opacity(val);
+            let mut created_name: Option<String> = None;
+            store::update_settings(|s| {
+                let base_lbl = UiPreset::from_id(&s.ui_preset).short_label();
+                let (layout, created) = s.ensure_active_custom_layout(base_lbl, "Glass");
+                layer.set(&mut layout.layer_opacity, Some(val));
+                // Keep RGB if an explicit #RRGGBBAA was stored so the layer slider owns alpha cleanly.
+                let slot = layer.slot();
+                if let Some(hex) = slot.get(&layout.theme_colors).map(str::to_string)
+                    && let Some((r, g, b, a)) = theme::parse_hex_rgba(&hex)
+                    && a < 255
+                {
+                    slot.set(
+                        &mut layout.theme_colors,
+                        Some(theme::format_hex_rgba(r, g, b, 255)),
+                    );
+                }
+                if created {
+                    created_name = Some(layout.name.clone());
+                }
+            });
+            apply_theme(Some(window), cx);
+            if let Some(name) = created_name {
+                toast(cx, tf!("Created custom layout: {0}", name));
+            }
+            self.sync_color_inputs(window, cx);
+            cx.refresh_windows();
+        }
+    }
+
+    fn commit_slot_hex(
+        &mut self,
+        slot: ThemeSlot,
+        hex: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut created_name: Option<String> = None;
+        store::update_settings(|s| {
+            let base_lbl = UiPreset::from_id(&s.ui_preset).short_label();
+            let (layout, created) = s.ensure_active_custom_layout(base_lbl, "Custom");
+            if layout.theme_colors.is_empty() && !layout.colors.is_empty() {
+                layout.theme_colors = ThemeColors::from_legacy(&layout.colors);
+            }
+            slot.set(&mut layout.theme_colors, hex.clone());
+            if let Some(layer) = OpacityLayer::from_slot(slot) {
+                let next_alpha = hex
+                    .as_deref()
+                    .and_then(theme::parse_hex_rgba)
+                    .and_then(|(_, _, _, a)| {
+                        (a < 255).then(|| (f32::from(a) / 255.0 * 100.0).round() / 100.0)
+                    });
+                if let Some(a_val) = next_alpha {
+                    layer.set(&mut layout.layer_opacity, Some(a_val));
+                } else if hex.is_none() {
+                    layer.set(&mut layout.layer_opacity, None);
+                }
+            }
+            if created {
+                created_name = Some(layout.name.clone());
+            }
+        });
+        apply_theme(Some(window), cx);
+        if let Some(name) = created_name {
+            toast(cx, tf!("Created custom layout: {0}", name));
+        }
+        let resolved_hex = theme::hsla_to_hex_string(pal(cx).slot_color(slot));
+        self.theme_hex_error = false;
+        self.theme_hex
+            .update(cx, |i, cx| i.set_value(resolved_hex, window, cx));
+        cx.refresh_windows();
+    }
+
+    fn apply_hex_input(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.theme_slot else {
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.commit_slot_hex(slot, None, window, cx);
+            return;
+        }
+        if let Some((r, g, b, a)) = theme::parse_hex_rgba(trimmed) {
+            let formatted = theme::format_hex_rgba(r, g, b, a);
+            self.theme_hex_error = false;
+            self.commit_slot_hex(slot, Some(formatted), window, cx);
+        } else {
+            self.theme_hex_error = true;
+            toast(cx, t("Invalid hex color (use #RRGGBB or #RRGGBBAA)"));
+            cx.notify();
+        }
+    }
+
+    fn preview_slot_hsla(
+        &mut self,
+        slot: ThemeSlot,
+        c: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hex = theme::hsla_to_hex_string(c);
+        let mut draft = store::settings_snapshot().effective_theme_colors();
+        slot.set(&mut draft, Some(hex.clone()));
+        crate::ui::preview_theme_colors(&draft, window, cx);
+        self.theme_hex_error = false;
+        self.theme_hex
+            .update(cx, |i, cx| i.set_value(hex, window, cx));
+        cx.notify();
+    }
+
+    fn finish_theme_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((slot, _, c)) = self.theme_drag.take() {
+            let hex = theme::hsla_to_hex_string(c);
+            self.commit_slot_hex(slot, Some(hex), window, cx);
+        }
     }
 
     fn sync_inputs_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -593,9 +553,10 @@ impl SettingsPage {
                     let id_sel = cl.id.clone();
                     let id_del = cl.id.clone();
                     let dot_col = cl
-                        .colors
+                        .resolved_theme_colors()
                         .accent
-                        .map(|h| Hsla::from(rgb(h)))
+                        .as_deref()
+                        .and_then(theme::hex_to_hsla)
                         .unwrap_or(p.accent);
                     div()
                         .id(SharedString::from(format!("clayout-{}", cl.id)))
@@ -755,11 +716,9 @@ impl SettingsPage {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             store::update_settings(|s| {
                                 s.accent = hex;
-                                if let Some(active_id) = s.active_custom_layout.as_deref()
-                                    && let Some(l) =
-                                        s.custom_layouts.iter_mut().find(|l| l.id == active_id)
-                                {
+                                if let Some(l) = s.active_custom_layout_mut() {
                                     l.colors.accent = None;
+                                    l.theme_colors.accent = None;
                                 }
                             });
                             apply_theme(Some(window), cx);
@@ -771,53 +730,737 @@ impl SettingsPage {
             cx,
         ));
 
-        // Custom Colors card: Community Color Schemes + 6 Visual ColorPickers & Hex Inputs + Export/Import JSON
-        let custom = s.effective_custom_colors();
-        let has_custom = !custom.is_empty();
-        let color_rows = [
-            (
-                "Background",
-                ColorSlot::Bg,
-                self.color_bg.clone(),
-                self.picker_bg.clone(),
-                p.bg,
-            ),
-            (
-                "Surface",
-                ColorSlot::Surface,
-                self.color_surface.clone(),
-                self.picker_surface.clone(),
-                p.surface,
-            ),
-            (
-                "Elevated",
-                ColorSlot::Surface2,
-                self.color_surface2.clone(),
-                self.picker_surface2.clone(),
-                p.surface2,
-            ),
-            (
-                "Border",
-                ColorSlot::Border,
-                self.color_border.clone(),
-                self.picker_border.clone(),
-                p.border,
-            ),
-            (
-                "Text",
-                ColorSlot::Text,
-                self.color_text.clone(),
-                self.picker_text.clone(),
-                p.text,
-            ),
-            (
-                "Accent",
-                ColorSlot::Accent,
-                self.color_accent.clone(),
-                self.picker_accent.clone(),
-                p.accent,
-            ),
-        ];
+        // Background & Per-Layer Opacity card (Stream-Tube-Desktop style)
+        let (eff_bg_opacity, eff_layers) = s.effective_opacity();
+        let cur_bg_op = theme::clamp_bg_opacity(self.bg_opacity_drag.unwrap_or(eff_bg_opacity));
+        let bg_pct = (cur_bg_op * 100.0).round() as u32;
+        let bg_bounds = self.bg_opacity_bounds.clone();
+        let bg_at = |this: &Self, x: Pixels| {
+            let b = this.bg_opacity_bounds.get();
+            let w: f32 = b.size.width.into();
+            let dx: f32 = (x - b.origin.x).into();
+            let raw = if w > 0.0 { (dx / w).clamp(0.0, 1.0) } else { 1.0 };
+            (raw * 100.0).round() / 100.0
+        };
+        let layer_drag = self.layer_opacity_drag;
+
+        let mut layer_rows = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(if p.preset == UiPreset::Glass {
+                px(10.)
+            } else {
+                p.layout.card_radius
+            })
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.border);
+
+        for &layer in OpacityLayer::ALL {
+            let idx = layer.index();
+            let is_custom = layer.get(&eff_layers).is_some();
+            let cur = layer_drag
+                .filter(|(l, _)| *l == layer)
+                .map(|(_, v)| v)
+                .or_else(|| layer.get(&eff_layers))
+                .unwrap_or_else(|| p.slot_color(layer.slot()).a)
+                .clamp(0.0, 1.0);
+            let pct = (cur * 100.0).round() as u32;
+            let bounds = self.layer_opacity_bounds[idx].clone();
+            let val_at = move |this: &Self, x: Pixels| {
+                let b = this.layer_opacity_bounds[idx].get();
+                let w: f32 = b.size.width.into();
+                let dx: f32 = (x - b.origin.x).into();
+                let raw = if w > 0.0 { (dx / w).clamp(0.0, 1.0) } else { cur };
+                (raw * 100.0).round() / 100.0
+            };
+
+            layer_rows = layer_rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(155.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(if is_custom {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_custom { p.text } else { p.text2 })
+                            .child(div().truncate().child(t(layer.label()).to_string()))
+                            .when(is_custom, |d| {
+                                d.child(div().flex_none().size(px(5.)).rounded_full().bg(p.accent))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("lo-sl-{}", layer.key())))
+                            .relative()
+                            .flex_1()
+                            .py_2()
+                            .cursor_pointer()
+                            .child(
+                                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                                    .absolute()
+                                    .size_full(),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(p.border_strong)
+                                    .child(div().h_full().rounded_full().w(relative(cur)).bg(p.accent))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-5.))
+                                            .left(relative(cur))
+                                            .ml(px(-7.))
+                                            .size(px(14.))
+                                            .rounded_full()
+                                            .bg(p.accent),
+                                    ),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    let v = val_at(this, ev.position.x);
+                                    this.layer_opacity_drag = Some((layer, v));
+                                    let mut draft = store::settings_snapshot().effective_opacity().1;
+                                    layer.set(&mut draft, Some(v));
+                                    crate::ui::preview_layer_opacity(draft, window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |this, ev: &MouseMoveEvent, window, cx| {
+                                    if !matches!(this.layer_opacity_drag, Some((l, _)) if l == layer)
+                                    {
+                                        return;
+                                    }
+                                    if ev.pressed_button != Some(MouseButton::Left) {
+                                        this.finish_layer_opacity_drag(window, cx);
+                                        return;
+                                    }
+                                    let v = val_at(this, ev.position.x);
+                                    if this
+                                        .layer_opacity_drag
+                                        .is_none_or(|(_, prev)| (prev - v).abs() > 0.005)
+                                    {
+                                        this.layer_opacity_drag = Some((layer, v));
+                                        let mut draft =
+                                            store::settings_snapshot().effective_opacity().1;
+                                        layer.set(&mut draft, Some(v));
+                                        crate::ui::preview_layer_opacity(draft, window, cx);
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                    this.finish_layer_opacity_drag(window, cx);
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                    this.finish_layer_opacity_drag(window, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(38.))
+                            .flex_none()
+                            .text_right()
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(format!("{pct}%")),
+                    )
+                    .child(div().w(px(24.)).flex_none().flex().justify_end().when(
+                        is_custom,
+                        |d| {
+                            d.child(
+                                icon_button(
+                                    SharedString::from(format!("lo-rst-{}", layer.key())),
+                                    "rotate-ccw",
+                                    cx,
+                                )
+                                .size_6()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    store::update_settings(|s| {
+                                        if let Some(l) = s.active_custom_layout_mut() {
+                                            layer.set(&mut l.layer_opacity, None);
+                                        }
+                                    });
+                                    apply_theme(Some(window), cx);
+                                    this.sync_color_inputs(window, cx);
+                                    cx.refresh_windows();
+                                })),
+                            )
+                        },
+                    )),
+            );
+        }
+
+        if eff_layers.any_custom() || eff_bg_opacity < 0.999 {
+            layer_rows = layer_rows.child(div().flex().justify_end().pt_1().child(small_btn(
+                "lo-reset-all",
+                t("Reset opacity"),
+                cx,
+                |window, cx| {
+                    store::update_settings(|s| {
+                        if let Some(l) = s.active_custom_layout_mut() {
+                            l.background_opacity = 1.0;
+                            l.layer_opacity = LayerOpacity::default();
+                        }
+                    });
+                    apply_theme(Some(window), cx);
+                    cx.refresh_windows();
+                },
+            )));
+        }
+
+        col = col.child(
+            div()
+                .p_4()
+                .rounded(p.layout.card_radius)
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child(t("Window & layer opacity").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text2)
+                                        .child(
+                                            t("Adjust global transparency (0%–100%) or fine-tune each surface layer independently")
+                                                .to_string(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_2p5()
+                                .child(div().font_family(MONO_FONT).text_xs().text_color(p.text3).child("0%"))
+                                .child(
+                                    div()
+                                        .id("bg-opacity-slider")
+                                        .relative()
+                                        .w(px(180.))
+                                        .py_2()
+                                        .cursor_pointer()
+                                        .child(
+                                            canvas(move |b, _, _| bg_bounds.set(b), |_, _, _, _| {})
+                                                .absolute()
+                                                .size_full(),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .h(px(4.))
+                                                .rounded_full()
+                                                .bg(p.border_strong)
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .rounded_full()
+                                                        .w(relative(cur_bg_op))
+                                                        .bg(p.accent),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(-5.))
+                                                        .left(relative(cur_bg_op))
+                                                        .ml(px(-7.))
+                                                        .size(px(14.))
+                                                        .rounded_full()
+                                                        .bg(p.accent),
+                                                ),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                                let val = bg_at(this, ev.position.x);
+                                                this.bg_opacity_drag = Some(val);
+                                                crate::ui::preview_background_opacity(val, window, cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .on_mouse_move(cx.listener(
+                                            move |this, ev: &MouseMoveEvent, window, cx| {
+                                                if this.bg_opacity_drag.is_none() {
+                                                    return;
+                                                }
+                                                if ev.pressed_button != Some(MouseButton::Left) {
+                                                    this.finish_bg_opacity_drag(window, cx);
+                                                    return;
+                                                }
+                                                let val = bg_at(this, ev.position.x);
+                                                if this
+                                                    .bg_opacity_drag
+                                                    .is_none_or(|prev| (prev - val).abs() > 0.005)
+                                                {
+                                                    this.bg_opacity_drag = Some(val);
+                                                    crate::ui::preview_background_opacity(
+                                                        val, window, cx,
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                                this.finish_bg_opacity_drag(window, cx);
+                                            }),
+                                        )
+                                        .on_mouse_up_out(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                                this.finish_bg_opacity_drag(window, cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(38.))
+                                        .text_right()
+                                        .font_family(MONO_FONT)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(format!("{bg_pct}%")),
+                                ),
+                        ),
+                )
+                .child(layer_rows),
+        );
+
+        // Theme Studio card: Community Schemes + 10 Grouped Color Tiles + Inline HSLA/Hex/Swatch Editor + Export/Import
+        let eff_theme_colors = s.effective_theme_colors();
+        let has_custom = !eff_theme_colors.is_empty();
+        let selected_slot = self.theme_slot;
+        let drag_state = self.theme_drag;
+        let hex_err = self.theme_hex_error;
+
+        let mut groups_col = div().flex().flex_col().gap_3();
+        for &grp in ThemeSlotGroup::ALL {
+            let mut grid_el = div().flex().flex_wrap().gap_2();
+            for &slot in ThemeSlot::ALL.iter().filter(|sl| sl.group() == grp) {
+                let is_selected = selected_slot == Some(slot);
+                let color = drag_state
+                    .filter(|(sl, _, _)| *sl == slot)
+                    .map(|(_, _, c)| c)
+                    .unwrap_or_else(|| p.slot_color(slot));
+                let hex_label = theme::hsla_to_hex_string(color);
+                let is_overridden = slot.get(&eff_theme_colors).is_some();
+                grid_el = grid_el.child(
+                    div()
+                        .id(SharedString::from(format!("ct-slot-{}", slot.key())))
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .w(px(236.))
+                        .px_2p5()
+                        .py_2()
+                        .rounded(if p.preset == UiPreset::Glass {
+                            px(10.)
+                        } else {
+                            p.layout.card_radius
+                        })
+                        .border_1()
+                        .border_color(if is_selected { p.border_active } else { p.border })
+                        .bg(if is_selected {
+                            p.accent.opacity(0.14)
+                        } else {
+                            p.bg
+                        })
+                        .cursor_pointer()
+                        .hover(move |st| {
+                            st.bg(if is_selected {
+                                p.accent.opacity(0.18)
+                            } else {
+                                p.hover
+                            })
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .bg(color)
+                                .border_1()
+                                .border_color(p.border_strong),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(t(slot.label()).to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.))
+                                        .text_color(p.text3)
+                                        .child(hex_label)
+                                        .when(is_overridden, |d| {
+                                            d.child(div().size(px(5.)).rounded_full().bg(p.accent))
+                                        }),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.theme_slot == Some(slot) {
+                                this.theme_slot = None;
+                                this.theme_drag = None;
+                            } else {
+                                this.theme_slot = Some(slot);
+                                this.theme_drag = None;
+                                this.theme_hex_error = false;
+                                let hex = theme::hsla_to_hex_string(pal(cx).slot_color(slot));
+                                this.theme_hex
+                                    .update(cx, |i, cx| i.set_value(hex, window, cx));
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            groups_col = groups_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text3)
+                            .child(t(grp.label()).to_uppercase()),
+                    )
+                    .child(grid_el),
+            );
+        }
+
+        let inline_editor = selected_slot.map(|slot| {
+            let cur_color = drag_state
+                .filter(|(sl, _, _)| *sl == slot)
+                .map(|(_, _, c)| c)
+                .unwrap_or_else(|| p.slot_color(slot));
+            let (h, sat, l, a) = (
+                cur_color.h.rem_euclid(1.0),
+                cur_color.s.clamp(0.0, 1.0),
+                cur_color.l.clamp(0.0, 1.0),
+                cur_color.a.clamp(0.0, 1.0),
+            );
+
+            let make_hsla_slider = |ch: u8,
+                                    label: &'static str,
+                                    val: f32,
+                                    val_text: String,
+                                    track_bg: Hsla,
+                                    cx: &mut Context<Self>| {
+                let bounds = self.theme_slider_bounds[ch as usize].clone();
+                let frac_for = move |this: &Self, x: Pixels| {
+                    let b = this.theme_slider_bounds[ch as usize].get();
+                    let w: f32 = b.size.width.into();
+                    let dx: f32 = (x - b.origin.x).into();
+                    if w > 0.0 { (dx / w).clamp(0.0, 1.0) } else { val }
+                };
+                let updated_hsla = move |base: Hsla, f: f32| match ch {
+                    0 => hsla(f, base.s.max(0.01), base.l.clamp(0.05, 0.95), base.a),
+                    1 => hsla(base.h, f, base.l, base.a),
+                    2 => hsla(base.h, base.s, f, base.a),
+                    _ => hsla(base.h, base.s, base.l, f),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(74.))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(p.text2)
+                            .child(t(label).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("ct-sl-{ch}")))
+                            .relative()
+                            .flex_1()
+                            .py_2()
+                            .cursor_pointer()
+                            .child(
+                                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                                    .absolute()
+                                    .size_full(),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(p.border_strong)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .w(relative(val))
+                                            .bg(track_bg),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-4.))
+                                            .left(relative(val))
+                                            .ml(px(-7.))
+                                            .size(px(14.))
+                                            .rounded_full()
+                                            .bg(white())
+                                            .border_2()
+                                            .border_color(p.accent),
+                                    ),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    let f = frac_for(this, ev.position.x);
+                                    let base = this
+                                        .theme_drag
+                                        .filter(|(sl, _, _)| *sl == slot)
+                                        .map(|(_, _, c)| c)
+                                        .unwrap_or_else(|| pal(cx).slot_color(slot));
+                                    let next = updated_hsla(base, f);
+                                    this.theme_drag = Some((slot, ch, next));
+                                    this.preview_slot_hsla(slot, next, window, cx);
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |this, ev: &MouseMoveEvent, window, cx| {
+                                    if !matches!(this.theme_drag, Some((sl, c_i, _)) if sl == slot && c_i == ch)
+                                    {
+                                        return;
+                                    }
+                                    if ev.pressed_button != Some(MouseButton::Left) {
+                                        this.finish_theme_drag(window, cx);
+                                        return;
+                                    }
+                                    let f = frac_for(this, ev.position.x);
+                                    let base = this
+                                        .theme_drag
+                                        .map(|(_, _, c)| c)
+                                        .unwrap_or_else(|| pal(cx).slot_color(slot));
+                                    let next = updated_hsla(base, f);
+                                    this.theme_drag = Some((slot, ch, next));
+                                    this.preview_slot_hsla(slot, next, window, cx);
+                                },
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                    this.finish_theme_drag(window, cx);
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                    this.finish_theme_drag(window, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .flex_none()
+                            .text_right()
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(p.text2)
+                            .child(val_text),
+                    )
+            };
+
+            div()
+                .p_3()
+                .rounded(if p.preset == UiPreset::Glass {
+                    px(10.)
+                } else {
+                    p.layout.card_radius
+                })
+                .bg(p.bg)
+                .border_1()
+                .border_color(p.border_active)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(22.))
+                                        .rounded(px(6.))
+                                        .bg(cur_color)
+                                        .border_1()
+                                        .border_color(p.border_strong),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(t(slot.label()).to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(136.))
+                                        .rounded(px(6.))
+                                        .when(hex_err, |d| d.border_1().border_color(p.status_rec))
+                                        .font_family(MONO_FONT)
+                                        .child(Input::new(&self.theme_hex)),
+                                )
+                                .child(small_btn("ct-slot-reset", t("Reset"), cx, {
+                                    let sp = cx.entity().downgrade();
+                                    move |window, cx| {
+                                        if let Some(pg) = sp.upgrade() {
+                                            pg.update(cx, |this, cx| {
+                                                this.commit_slot_hex(slot, None, window, cx);
+                                            });
+                                        }
+                                    }
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(make_hsla_slider(
+                            0,
+                            "Hue",
+                            h,
+                            format!("{}°", (h * 360.0).round() as u32),
+                            hsla(h, 0.85, 0.55, 1.0),
+                            cx,
+                        ))
+                        .child(make_hsla_slider(
+                            1,
+                            "Saturation",
+                            sat,
+                            format!("{}%", (sat * 100.0).round() as u32),
+                            hsla(h, sat.max(0.2), 0.55, 1.0),
+                            cx,
+                        ))
+                        .child(make_hsla_slider(
+                            2,
+                            "Lightness",
+                            l,
+                            format!("{}%", (l * 100.0).round() as u32),
+                            hsla(h, sat, l.clamp(0.15, 0.85), 1.0),
+                            cx,
+                        ))
+                        .child(make_hsla_slider(
+                            3,
+                            "Alpha",
+                            a,
+                            format!("{}%", (a * 100.0).round() as u32),
+                            cur_color,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(CURATED_SWATCHES.iter().copied().enumerate().map(|(si, sw)| {
+                            div()
+                                .id(SharedString::from(format!("ct-sw-{si}")))
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .bg(rgb(sw))
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .cursor_pointer()
+                                .hover(move |st| st.border_color(p.accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let r = ((sw >> 16) & 0xff) as u8;
+                                    let g = ((sw >> 8) & 0xff) as u8;
+                                    let b = (sw & 0xff) as u8;
+                                    let hex = theme::format_hex_rgba(r, g, b, 255);
+                                    this.commit_slot_hex(slot, Some(hex), window, cx);
+                                }))
+                        })),
+                )
+        });
 
         col = col.child(
             div()
@@ -853,7 +1496,7 @@ impl SettingsPage {
                                         .text_size(px(11.5))
                                         .text_color(p.text2)
                                         .child(
-                                            t("Pick a community color scheme, fine-tune individual hex values (#RRGGBB), or export/import a theme JSON")
+                                            t("Pick a community color scheme, click any token tile to edit HSLA / Hex (#RRGGBBAA), or export/import JSON")
                                                 .to_string(),
                                         ),
                                 ),
@@ -876,14 +1519,9 @@ impl SettingsPage {
                                     .child(t("Reset colors").to_string())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         store::update_settings(|s| {
-                                            if let Some(active_id) =
-                                                s.active_custom_layout.as_deref()
-                                                && let Some(l) = s
-                                                    .custom_layouts
-                                                    .iter_mut()
-                                                    .find(|l| l.id == active_id)
-                                            {
+                                            if let Some(l) = s.active_custom_layout_mut() {
                                                 l.colors = store::CustomColors::default();
+                                                l.theme_colors = ThemeColors::default();
                                             }
                                         });
                                         apply_theme(Some(window), cx);
@@ -933,7 +1571,10 @@ impl SettingsPage {
                                 })),
                         )
                         .children(COLOR_SCHEMES.iter().copied().map(|scheme| {
-                            let active = scheme.matches(&custom);
+                            let scheme_tc = ThemeColors::from_legacy(&scheme.to_custom_colors());
+                            let active = eff_theme_colors.bg == scheme_tc.bg
+                                && eff_theme_colors.surface == scheme_tc.surface
+                                && eff_theme_colors.accent == scheme_tc.accent;
                             div()
                                 .id(SharedString::from(format!("scheme-{}", scheme.id)))
                                 .px(px(10.))
@@ -989,7 +1630,9 @@ impl SettingsPage {
                                             UiPreset::from_id(&s.ui_preset).short_label();
                                         let (layout, created) =
                                             s.ensure_active_custom_layout(base_lbl, scheme.name);
-                                        layout.colors = scheme.to_custom_colors();
+                                        layout.colors = store::CustomColors::default();
+                                        layout.theme_colors =
+                                            ThemeColors::from_legacy(&scheme.to_custom_colors());
                                         if created {
                                             created_name = Some(layout.name.clone());
                                         }
@@ -1003,149 +1646,11 @@ impl SettingsPage {
                                 }))
                         })),
                 )
-                // Row 2: 6 Visual Color Pickers + Manual Hex Inputs
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(10.))
-                        .children(color_rows.into_iter().map(
-                            |(lbl, slot, input, picker, resolved)| {
-                                let is_overridden = slot.get(&custom).is_some();
-                                let resolved_hex = store::format_hex_color(hsla_to_hex(resolved));
-                                let featured = vec![
-                                    rgb(0x090B0E).into(),
-                                    rgb(0x11141A).into(),
-                                    rgb(0x171B24).into(),
-                                    rgb(0x1F2532).into(),
-                                    rgb(0x282A36).into(),
-                                    rgb(0x2E3440).into(),
-                                    rgb(0x38BDF8).into(),
-                                    rgb(0x6366F1).into(),
-                                    rgb(0x5E6AD2).into(),
-                                    rgb(0x10B981).into(),
-                                    rgb(0xF59E0B).into(),
-                                    rgb(0xEF4444).into(),
-                                ];
-                                div()
-                                    .w(px(230.))
-                                    .p(px(8.))
-                                    .rounded(if p.preset == UiPreset::Glass {
-                                        px(10.)
-                                    } else {
-                                        p.layout.card_radius
-                                    })
-                                    .bg(p.bg)
-                                    .border_1()
-                                    .border_color(if is_overridden {
-                                        p.border_active
-                                    } else {
-                                        p.border
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(p.text)
-                                                    .child(t(lbl).to_string()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .child(
-                                                        div()
-                                                            .font_family(MONO_FONT)
-                                                            .text_size(px(10.))
-                                                            .text_color(p.text3)
-                                                            .child(resolved_hex),
-                                                    )
-                                                    .when(is_overridden, |r| {
-                                                        r.child(
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "clr-rst-{lbl}"
-                                                                )))
-                                                                .size(px(16.))
-                                                                .rounded(px(4.))
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .cursor_pointer()
-                                                                .hover(move |st| st.bg(p.hover))
-                                                                .child(
-                                                                    icon("x")
-                                                                        .size(px(10.))
-                                                                        .text_color(p.text2),
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        store::update_settings(
-                                                                            |s| {
-                                                                                if let Some(
-                                                                                    active_id,
-                                                                                ) = s
-                                                                                    .active_custom_layout
-                                                                                    .as_deref()
-                                                                                    && let Some(l) = s
-                                                                                        .custom_layouts
-                                                                                        .iter_mut()
-                                                                                        .find(|l| {
-                                                                                            l.id == active_id
-                                                                                        })
-                                                                                {
-                                                                                    slot.set(
-                                                                                        &mut l.colors,
-                                                                                        None,
-                                                                                    );
-                                                                                }
-                                                                            },
-                                                                        );
-                                                                        apply_theme(
-                                                                            Some(window),
-                                                                            cx,
-                                                                        );
-                                                                        this.sync_color_inputs(
-                                                                            window, cx,
-                                                                        );
-                                                                        cx.refresh_windows();
-                                                                    },
-                                                                )),
-                                                        )
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                ColorPicker::new(&picker)
-                                                    .featured_colors(featured),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .font_family(MONO_FONT)
-                                                    .child(Input::new(&input)),
-                                            ),
-                                    )
-                            },
-                        )),
-                )
-                // Row 3: Export / Import Theme JSON
+                // Row 2: 10 Grouped Color Tiles
+                .child(groups_col)
+                // Row 3: Inline HSLA + Hex + Swatch Editor for selected tile
+                .when_some(inline_editor, |d, ed| d.child(ed))
+                // Row 4: Export / Import Theme JSON (v2 with opacity + colors, v1 compatible)
                 .child(
                     div()
                         .pt_2()
@@ -1163,24 +1668,22 @@ impl SettingsPage {
                                 let snap = store::settings_snapshot();
                                 let cur_pal = pal(cx);
                                 let active_cl = snap.active_custom_layout_ref();
-                                let eff = snap.effective_custom_colors();
-                                let colors = if eff.is_empty() {
-                                    store::CustomColors {
-                                        bg: Some(hsla_to_hex(cur_pal.bg)),
-                                        surface: Some(hsla_to_hex(cur_pal.surface)),
-                                        surface2: Some(hsla_to_hex(cur_pal.surface2)),
-                                        border: Some(hsla_to_hex(cur_pal.border)),
-                                        text: Some(hsla_to_hex(cur_pal.text)),
-                                        accent: Some(hsla_to_hex(cur_pal.accent)),
-                                    }
+                                let (bg_op, layers) = snap.effective_opacity();
+                                let eff = snap.effective_theme_colors();
+                                let theme_colors = if eff.is_empty() {
+                                    cur_pal.snapshot_colors()
                                 } else {
                                     eff
                                 };
                                 let export_name = active_cl
                                     .map(|l| l.name.clone())
-                                    .unwrap_or_else(|| format!("StreamTV {}", cur_pal.preset.label()));
-                                let payload = ThemeExportFile {
-                                    version: 1,
+                                    .unwrap_or_else(|| {
+                                        format!("StreamTV {}", cur_pal.preset.label())
+                                    });
+                                let default_file = theme::export_filename(&export_name);
+                                let payload = ThemeExportV2 {
+                                    format: theme::THEME_FORMAT.into(),
+                                    version: theme::THEME_VERSION,
                                     name: export_name,
                                     ui_preset: Some(
                                         active_cl
@@ -1197,11 +1700,12 @@ impl SettingsPage {
                                             .map(|l| l.tiling_palette.clone())
                                             .unwrap_or_else(|| snap.tiling_palette.clone()),
                                     ),
-                                    colors,
+                                    background_opacity: Some(bg_op),
+                                    layer_opacity: layers,
+                                    theme_colors,
                                 };
                                 let dir = store::data_dir();
-                                let rx =
-                                    cx.prompt_for_new_path(&dir, Some("streamtv-theme.json"));
+                                let rx = cx.prompt_for_new_path(&dir, Some(&default_file));
                                 cx.spawn(async move |cx| {
                                     if let Ok(Ok(Some(path))) = rx.await {
                                         let p_str = path.to_string_lossy().into_owned();
@@ -1242,40 +1746,14 @@ impl SettingsPage {
                                         if let Ok(Ok(Some(paths))) = rx.await
                                             && let Some(path) = paths.into_iter().next()
                                         {
-                                            let res = blocking(move || -> anyhow::Result<ThemeExportFile> {
-                                                let meta = std::fs::metadata(&path)?;
-                                                if meta.len() > 256 * 1024 {
-                                                    anyhow::bail!("theme file too large");
-                                                }
-                                                let raw = std::fs::read_to_string(&path)?;
-                                                if let Ok(tf) =
-                                                    serde_json::from_str::<ThemeExportFile>(&raw)
-                                                {
-                                                    Ok(tf)
-                                                } else {
-                                                    let colors =
-                                                        serde_json::from_str::<store::CustomColors>(
-                                                            &raw,
-                                                        )?;
-                                                    Ok(ThemeExportFile {
-                                                        version: 1,
-                                                        name: path
-                                                            .file_stem()
-                                                            .map(|s| {
-                                                                s.to_string_lossy().into_owned()
-                                                            })
-                                                            .unwrap_or_else(|| "Custom".into()),
-                                                        ui_preset: None,
-                                                        glass_tint: None,
-                                                        tiling_palette: None,
-                                                        colors,
-                                                    })
-                                                }
+                                            let res = blocking(move || {
+                                                theme::import_theme_from_path(&path)
                                             })
                                             .await;
                                             cx.update(|cx| match res {
                                                 Ok(imported) => {
-                                                    let raw_name = if imported.name.trim().is_empty() {
+                                                    let raw_name = if imported.name.trim().is_empty()
+                                                    {
                                                         "Custom".to_string()
                                                     } else {
                                                         imported.name
@@ -1286,24 +1764,43 @@ impl SettingsPage {
                                                         let base_preset = imported
                                                             .ui_preset
                                                             .as_deref()
-                                                            .map(|p| UiPreset::from_id(p).id().to_string())
+                                                            .map(|p| {
+                                                                UiPreset::from_id(p).id().to_string()
+                                                            })
                                                             .unwrap_or_else(|| s.ui_preset.clone());
                                                         let glass_tint = imported
                                                             .glass_tint
                                                             .as_deref()
-                                                            .map(|g| GlassTint::from_id(g).id().to_string())
-                                                            .unwrap_or_else(|| s.glass_tint.clone());
+                                                            .map(|g| {
+                                                                GlassTint::from_id(g)
+                                                                    .id()
+                                                                    .to_string()
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                s.glass_tint.clone()
+                                                            });
                                                         let tiling_palette = imported
                                                             .tiling_palette
                                                             .as_deref()
-                                                            .map(|tp| TilingPalette::from_id(tp).id().to_string())
-                                                            .unwrap_or_else(|| s.tiling_palette.clone());
-                                                        let created = s.add_custom_layout(
+                                                            .map(|tp| {
+                                                                TilingPalette::from_id(tp)
+                                                                    .id()
+                                                                    .to_string()
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                s.tiling_palette.clone()
+                                                            });
+                                                        let bg_op = imported
+                                                            .background_opacity
+                                                            .unwrap_or(1.0);
+                                                        let created = s.add_custom_layout_v2(
                                                             raw_name,
                                                             base_preset,
                                                             glass_tint,
                                                             tiling_palette,
-                                                            imported.colors,
+                                                            imported.theme_colors,
+                                                            bg_op,
+                                                            imported.layer_opacity,
                                                         );
                                                         new_id = created.id.clone();
                                                         final_name = created.name.clone();
@@ -1319,7 +1816,10 @@ impl SettingsPage {
                                                             });
                                                         }
                                                     });
-                                                    toast(cx, tf!("Theme imported: {0}", final_name));
+                                                    toast(
+                                                        cx,
+                                                        tf!("Theme imported: {0}", final_name),
+                                                    );
                                                     cx.refresh_windows();
                                                 }
                                                 Err(e) => {

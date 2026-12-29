@@ -45,7 +45,7 @@ pub struct UiState {
 impl Global for UiState {}
 
 #[cfg(windows)]
-fn apply_transparent_frame(window: &Window, transparent: bool) {
+pub(crate) fn apply_transparent_frame(window: &Window, transparent: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     #[link(name = "dwmapi")]
     unsafe extern "system" {
@@ -96,7 +96,7 @@ fn apply_transparent_frame(window: &Window, transparent: bool) {
 }
 
 #[cfg(not(windows))]
-fn apply_transparent_frame(_window: &Window, _transparent: bool) {}
+pub(crate) fn apply_transparent_frame(_window: &Window, _transparent: bool) {}
 
 pub fn set_ui_preset(preset: UiPreset, window: &mut Window, cx: &mut App) {
     store::update_settings(|s| {
@@ -104,20 +104,12 @@ pub fn set_ui_preset(preset: UiPreset, window: &mut Window, cx: &mut App) {
         s.active_custom_layout = None;
     });
     apply_theme(Some(window), cx);
-    let transparent = matches!(preset, UiPreset::Glass | UiPreset::Tiling);
-    let bg_mode = if transparent {
-        WindowBackgroundAppearance::Transparent
-    } else {
-        WindowBackgroundAppearance::Opaque
-    };
-    window.set_background_appearance(bg_mode);
-    apply_transparent_frame(window, transparent);
     toast(cx, tf!("Preset: {0}", preset.label()));
     cx.refresh_windows();
 }
 
 pub fn set_custom_layout(id: &str, window: &mut Window, cx: &mut App) {
-    let mut activated: Option<(UiPreset, String)> = None;
+    let mut activated: Option<String> = None;
     store::update_settings(|s| {
         if let Some(layout) = s.custom_layouts.iter().find(|l| l.id == id).cloned() {
             let base = UiPreset::from_id(&layout.base_preset);
@@ -125,19 +117,11 @@ pub fn set_custom_layout(id: &str, window: &mut Window, cx: &mut App) {
             s.glass_tint = layout.glass_tint;
             s.tiling_palette = layout.tiling_palette;
             s.active_custom_layout = Some(layout.id);
-            activated = Some((base, layout.name));
+            activated = Some(layout.name);
         }
     });
-    if let Some((base, name)) = activated {
+    if let Some(name) = activated {
         apply_theme(Some(window), cx);
-        let transparent = matches!(base, UiPreset::Glass | UiPreset::Tiling);
-        let bg_mode = if transparent {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
-        window.set_background_appearance(bg_mode);
-        apply_transparent_frame(window, transparent);
         toast(cx, tf!("Preset: {0}", name));
         cx.refresh_windows();
     }
@@ -490,7 +474,7 @@ impl Shell {
         });
         crate::idle_inhibit::set_main_window(cx, window);
         crate::ui::pip::set_main_display(window, cx);
-        let init_transparent = matches!(pal(cx).preset, UiPreset::Glass | UiPreset::Tiling);
+        let init_transparent = pal(cx).is_transparent();
         apply_transparent_frame(window, init_transparent);
 
         let _activation = cx.observe_window_activation(window, |_, window, cx| {
@@ -596,7 +580,7 @@ impl Render for Shell {
         let mini_total_h = mh + MINI_BAR_HEIGHT;
         let mini_resizing = self.mini_drag.is_some();
 
-        let transparent_gaps = matches!(p.preset, UiPreset::Glass | UiPreset::Tiling);
+        let transparent_gaps = p.is_transparent();
 
         div()
             .relative()
