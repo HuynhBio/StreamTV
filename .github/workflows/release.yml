@@ -45,7 +45,7 @@ jobs:
           name: minimal-mpv-win64
           path: third_party/mpv
 
-      - name: Build Windows binary, Portable .7z & Inno Setup installer
+      - name: Build Windows executable, Portable .7z & Inno Setup installer
         shell: pwsh
         env:
           STREAMTV_SKIP_DLL_FETCH: "1"
@@ -54,11 +54,14 @@ jobs:
           if (-not $ver -and "${{ github.ref_type }}" -eq "tag") {
             $ver = "${{ github.ref_name }}".TrimStart("v")
           }
-          if ($ver) {
-            .\scripts\build-windows.ps1 -Version $ver -Target all -PortableFormat 7z
-          } else {
-            .\scripts\build-windows.ps1 -Target all -PortableFormat 7z
+          if (-not $ver) { $ver = "0.1.0" }
+          .\scripts\build-windows.ps1
+          .\packaging\windows\build-portable.ps1 -Version $ver -SkipBuild -Format 7z
+          if (Get-Command iscc.exe -ErrorAction SilentlyContinue) {
+            iscc.exe "/DMyAppVersion=$ver" packaging\windows\streamtv.iss
           }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\streamtv.exe "dist\streamtv-$ver-win64.exe" -Force
 
       - uses: actions/upload-artifact@v4
         with:
@@ -82,18 +85,19 @@ jobs:
           sudo apt-get install -y \
             libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev pkg-config xz-utils dpkg-dev rpm
 
-      - name: Build Linux binary, portable .tar.xz, .deb & .rpm
+      - name: Build Linux executable, .deb & .rpm
         run: |
-          chmod +x scripts/build-linux.sh packaging/linux/build-deb.sh packaging/linux/build-rpm.sh packaging/linux/build-appimage.sh
+          chmod +x scripts/build-linux.sh packaging/linux/build-deb.sh packaging/linux/build-rpm.sh
           VER="${{ github.event.inputs.version }}"
           if [ -z "$VER" ] && [ "${{ github.ref_type }}" = "tag" ]; then
             VER="${{ github.ref_name#v }}"
           fi
-          if [ -n "$VER" ]; then
-            ./scripts/build-linux.sh --version "$VER" --target all
-          else
-            ./scripts/build-linux.sh --target all
-          fi
+          VER="${VER:-0.1.0}"
+          ./scripts/build-linux.sh
+          mkdir -p dist
+          install -m755 target/release/streamtv "dist/streamtv-${VER}-linux-$(uname -m)"
+          SKIP_BUILD=1 ./packaging/linux/build-deb.sh "$VER" amd64
+          SKIP_BUILD=1 ./packaging/linux/build-rpm.sh "$VER" 1
 
       - uses: actions/upload-artifact@v4
         with:
