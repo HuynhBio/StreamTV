@@ -1,12 +1,13 @@
 //! GPU video surface and IPTV OSD controls rendered directly over the `libmpv` frame.
 use super::aspect;
 use super::controller::{KeyboardFeedback, Player, VideoFrameState};
+use super::surface::{self, NativeVideoSurface, RenderBackend};
 use crate::i18n::{t as translate, tf};
 use crate::iptv::epg::{self, NowNext};
 use crate::store;
 use crate::ui::*;
 use gpui_kit::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ struct VideoSurfaceView {
     video_frame: Entity<VideoFrameState>,
     surface_flags: Rc<Cell<(bool, bool)>>,
     mini_flag: Rc<Cell<bool>>,
+    native_surface: Rc<RefCell<Option<NativeVideoSurface>>>,
     _frame_sub: Subscription,
 }
 
@@ -40,19 +42,79 @@ impl VideoSurfaceView {
             video_frame,
             surface_flags,
             mini_flag,
+            native_surface: Rc::new(RefCell::new(None)),
             _frame_sub,
+        }
+    }
+
+    fn sync_native_surface(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !surface::native_gpu_requested() {
+            return;
+        }
+        let (pip, preview) = self.surface_flags.get();
+        let (disabled, in_pip) = {
+            let pl = self.player.read(cx);
+            (pl.native_gpu_disabled(), pl.is_in_pip())
+        };
+        if disabled {
+            *self.native_surface.borrow_mut() = None;
+            return;
+        }
+        let reparent_err = if let Some(surf) = self.native_surface.borrow_mut().as_mut() {
+            let err = if let Some(cur_parent) = surface::parent_handle_id(window)
+                && surf.parent_id() != Some(cur_parent)
+            {
+                surf.reparent(window).err().map(|e| e.to_string())
+            } else {
+                None
+            };
+            Some(err)
+        } else {
+            None
+        };
+        if let Some(err) = reparent_err {
+            if let Some(msg) = err {
+                *self.native_surface.borrow_mut() = None;
+                self.player
+                    .update(cx, |pl, _| pl.record_native_surface_error(&msg));
+            }
+            return;
+        }
+        match NativeVideoSurface::create_child(window) {
+            Ok(surf) => {
+                if pip || preview || !in_pip {
+                    let wid = surf.wid();
+                    self.player
+                        .update(cx, |pl, _| pl.set_native_wid(Some(wid)));
+                }
+                *self.native_surface.borrow_mut() = Some(surf);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.player
+                    .update(cx, |pl, _| pl.record_native_surface_error(&msg));
+            }
         }
     }
 }
 
 impl Render for VideoSurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_native_surface(window, cx);
         let vf = self.video_frame.read(cx);
         let frame = vf.frame.clone();
         let auto_trim = vf.auto_trim;
-        let pl = self.player.read(cx);
-        let mpv = pl.mpv();
-        let vsize = pl.video_size;
+        let (mpv, vsize, backend, has_stream, has_error, in_pip) = {
+            let pl = self.player.read(cx);
+            (
+                pl.mpv(),
+                pl.video_size,
+                pl.render_backend(),
+                pl.current.is_some(),
+                pl.error.is_some(),
+                pl.is_in_pip(),
+            )
+        };
         let (pip, preview) = self.surface_flags.get();
         let compact_chrome = pip || preview;
         let mini = !compact_chrome && self.mini_flag.get();
@@ -66,10 +128,31 @@ impl Render for VideoSurfaceView {
         let img_corners = Corners::all(corner_r);
         let aspect_mode = aspect::Mode::parse(&store::settings_snapshot().aspect_mode);
         let scale = window.scale_factor();
+        let show_native = backend == RenderBackend::NativeGpu
+            && has_stream
+            && !has_error
+            && (pip || preview || !in_pip);
+        let native_surface = self.native_surface.clone();
 
         canvas(
             move |bounds, _, _| {
-                if let Some(m) = &mpv {
+                if let Some(surf) = native_surface.borrow_mut().as_mut() {
+                    if show_native {
+                        surf.set_bounds(
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                            scale,
+                        );
+                        surf.set_visible(true);
+                    } else {
+                        surf.set_visible(false);
+                    }
+                }
+                if backend == RenderBackend::Software
+                    && let Some(m) = &mpv
+                {
                     let aw = (f32::from(bounds.size.width) * scale).max(16.0);
                     let ah = (f32::from(bounds.size.height) * scale).max(16.0);
                     let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
@@ -82,6 +165,9 @@ impl Render for VideoSurfaceView {
                 }
             },
             move |bounds, _, window, _| {
+                if show_native {
+                    return;
+                }
                 if let Some(f) = frame {
                     let dims = f.size(0);
                     let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);

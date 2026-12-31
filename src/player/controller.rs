@@ -2,6 +2,7 @@
 //! `LastPlay` persistence, AceStream session lifecycle, `track-list` control, and frame delivery.
 use super::mpv::{Mpv, MpvEvent, PropValue};
 use super::proxy;
+use super::surface::{self, RenderBackend};
 use crate::i18n::{t as translate, tf};
 use crate::iptv::acestream::{self, AceSession};
 use crate::iptv::m3u::{DrmScheme, StreamKind, resolve_multicast_url};
@@ -255,11 +256,23 @@ pub fn build_cache_options(
 pub struct VideoFrameState {
     pub frame: Option<Arc<RenderImage>>,
     pub auto_trim: (f32, f32),
-    old_frames: Vec<Arc<RenderImage>>,
+    old_frame: Option<Arc<RenderImage>>,
+}
+
+impl VideoFrameState {
+    /// Installs `next`, retaining at most one previous frame for GPUI atlas teardown.
+    fn replace_frame(&mut self, next: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+        self.frame
+            .replace(next)
+            .and_then(|prev| self.old_frame.replace(prev))
+    }
 }
 
 pub struct Player {
     mpv: Option<Arc<Mpv>>,
+    render_backend: RenderBackend,
+    native_wid: Option<i64>,
+    native_gpu_disabled: bool,
     pub init_error: Option<String>,
     pub current: Option<StreamTarget>,
     pub active_channel: Option<ChannelRecord>,
@@ -326,6 +339,9 @@ impl Player {
         let video_frame = cx.new(|_| VideoFrameState::default());
         Self {
             mpv: None,
+            render_backend: RenderBackend::Software,
+            native_wid: None,
+            native_gpu_disabled: false,
             init_error: None,
             current: None,
             active_channel: None,
@@ -367,6 +383,33 @@ impl Player {
 
     pub fn mpv(&self) -> Option<Arc<Mpv>> {
         self.mpv.clone()
+    }
+
+    /// Returns the active rendering backend (`NativeGpu` or `Software`).
+    pub fn render_backend(&self) -> RenderBackend {
+        self.render_backend
+    }
+
+    /// Returns `true` after native GPU surface creation or init failed and fell back to `"sw"`.
+    pub fn native_gpu_disabled(&self) -> bool {
+        self.native_gpu_disabled
+    }
+
+    /// Stores the OS child surface handle (`wid`) before `libmpv` is initialized.
+    pub fn set_native_wid(&mut self, wid: Option<i64>) {
+        if self.mpv.is_none() {
+            self.native_wid = wid;
+        }
+    }
+
+    /// Records a native surface error and latches automatic fallback to `"sw"`.
+    pub fn record_native_surface_error(&mut self, reason: &str) {
+        self.render_backend = surface::select_render_backend(true, Err(anyhow::anyhow!("{reason}")));
+        self.native_wid = None;
+        self.native_gpu_disabled = true;
+        if crate::perf::on() {
+            eprintln!("[mpv] native GPU surface unavailable ({reason}); falling back to sw");
+        }
     }
 
     pub fn is_live(&self) -> bool {
@@ -462,16 +505,13 @@ impl Player {
             return Some(m.clone());
         }
         let s = store::settings_snapshot();
-        let hwdec = if s.hwdec { "auto-copy" } else { "no" };
         let deinterlace = if s.deinterlace { "yes" } else { "no" };
         let timeout = s.stream_timeout_secs.to_string();
         let vol = format!("{:.0}", self.volume);
         let af = eq_filter(&s.eq_preset);
         let cache = build_cache_options(false, s.timeshift_mb, &mpv_cache_dir());
 
-        let mut opts: Vec<(&str, &str)> = vec![
-            ("vo", "libmpv"),
-            ("hwdec", hwdec),
+        let mut base_opts: Vec<(&str, &str)> = vec![
             ("deinterlace", deinterlace),
             ("keep-open", "yes"),
             ("cache", "yes"),
@@ -489,20 +529,57 @@ impl Player {
             ("terminal", "no"),
         ];
         if !af.is_empty() {
-            opts.push(("af", af));
+            base_opts.push(("af", af));
         }
         if s.auto_reconnect {
-            opts.push((
+            base_opts.push((
                 "stream-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
             ));
         }
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
-        match Mpv::new(&opts, move |ev| {
-            let _ = tx.unbounded_send(ev);
-        }) {
+        let tx_native = tx.clone();
+        let mut init_res: Option<anyhow::Result<Arc<Mpv>>> = None;
+        let native_candidate =
+            (!self.native_gpu_disabled && surface::native_gpu_requested())
+                .then_some(self.native_wid)
+                .flatten();
+        if let Some(wid) = native_candidate {
+            let mut gpu_opts = base_opts.clone();
+            gpu_opts.push(("vo", "gpu"));
+            gpu_opts.push(("gpu-context", surface::native_gpu_context()));
+            gpu_opts.push((
+                "hwdec",
+                surface::hwdec_option(RenderBackend::NativeGpu, s.hwdec),
+            ));
+            match Mpv::new_native(&gpu_opts, wid, move |ev| {
+                let _ = tx_native.unbounded_send(ev);
+            }) {
+                Ok(m) => {
+                    self.render_backend = surface::select_render_backend(true, Ok(()));
+                    init_res = Some(Ok(m));
+                }
+                Err(e) => {
+                    self.record_native_surface_error(&e.to_string());
+                }
+            }
+        }
+        let init_res = init_res.unwrap_or_else(|| {
+            self.render_backend = RenderBackend::Software;
+            let mut sw_opts = base_opts;
+            sw_opts.push(("vo", "libmpv"));
+            sw_opts.push((
+                "hwdec",
+                surface::hwdec_option(RenderBackend::Software, s.hwdec),
+            ));
+            Mpv::new(&sw_opts, move |ev| {
+                let _ = tx.unbounded_send(ev);
+            })
+        });
+        match init_res {
             Ok(m) => {
+                self.render_backend = m.backend();
                 self.init_error = None;
                 self.timeshift_cache_active = false;
                 self.mpv = Some(m.clone());
@@ -720,12 +797,8 @@ impl Player {
                     )]));
                     self.video_frame.update(cx, |vf_state, cx| {
                         vf_state.auto_trim = auto_trim;
-                        if let Some(prev) = vf_state.frame.replace(img) {
-                            vf_state.old_frames.push(prev);
-                            if vf_state.old_frames.len() > 2 {
-                                let drop_img = vf_state.old_frames.remove(0);
-                                cx.drop_image(drop_img, None);
-                            }
+                        if let Some(drop_img) = vf_state.replace_frame(img) {
+                            cx.drop_image(drop_img, None);
                         }
                         cx.notify();
                     });
@@ -1140,8 +1213,8 @@ impl Player {
             if let Some(prev) = vf.frame.take() {
                 cx.drop_image(prev, None);
             }
-            for img in vf.old_frames.drain(..) {
-                cx.drop_image(img, None);
+            if let Some(prev) = vf.old_frame.take() {
+                cx.drop_image(prev, None);
             }
             cx.notify();
         });
@@ -1210,7 +1283,10 @@ impl Player {
     pub fn apply_settings(&mut self) {
         let s = store::settings_snapshot();
         if let Some(mpv) = &self.mpv {
-            mpv.set("hwdec", if s.hwdec { "auto-copy" } else { "no" });
+            mpv.set(
+                "hwdec",
+                surface::hwdec_option(self.render_backend, s.hwdec),
+            );
             mpv.set("deinterlace", if s.deinterlace { "yes" } else { "no" });
             mpv.set("af", eq_filter(&s.eq_preset));
         }
@@ -1603,5 +1679,24 @@ mod tests {
         assert_eq!(clamped_lo.max_back_bytes, "16MiB");
         let clamped_hi = build_cache_options(true, 2048, std::path::Path::new("/tmp/st-cache"));
         assert_eq!(clamped_hi.max_back_bytes, "512MiB");
+    }
+
+    #[::core::prelude::v1::test]
+    fn video_frame_state_retains_at_most_one_previous_frame() {
+        let make = || {
+            Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                image::RgbaImage::new(2, 2)
+            )]))
+        };
+        let mut state = VideoFrameState::default();
+        let f1 = make();
+        let f2 = make();
+        let f3 = make();
+        assert!(state.replace_frame(f1.clone()).is_none());
+        assert!(state.replace_frame(f2.clone()).is_none());
+        let evicted = state.replace_frame(f3.clone()).expect("first frame evicted");
+        assert!(Arc::ptr_eq(&evicted, &f1));
+        assert!(Arc::ptr_eq(state.old_frame.as_ref().unwrap(), &f2));
+        assert!(Arc::ptr_eq(state.frame.as_ref().unwrap(), &f3));
     }
 }

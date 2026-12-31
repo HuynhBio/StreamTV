@@ -4,5 +4,6 @@ mod captions;
 pub mod controller;
 pub mod mpv;
 pub mod proxy;
+pub mod surface;
 pub mod view;
 

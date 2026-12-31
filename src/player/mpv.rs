@@ -138,6 +138,7 @@ const EV_PROPERTY_CHANGE: c_int = 22;
 const RP_API_TYPE: c_int = 1;
 const RP_NEXT_FRAME_INFO: c_int = 11;
 const RP_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const RP_SKIP_RENDERING: c_int = 13;
 const RP_SW_SIZE: c_int = 17;
 const RP_SW_FORMAT: c_int = 18;
 const RP_SW_STRIDE: c_int = 19;
@@ -550,6 +551,7 @@ struct RenderShared {
 
 pub struct Mpv {
     h: Arc<Handle>,
+    backend: super::surface::RenderBackend,
     render: Arc<RenderShared>,
     stop_events: Arc<AtomicBool>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -573,12 +575,44 @@ unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
 struct Block([u8; 64]);
 
 impl Mpv {
+    /// Initializes `libmpv` using the software render API (`"sw"`) composited inside GPUI.
     pub fn new(
         options: &[(&str, &str)],
         events: impl Fn(MpvEvent) + Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
+        Self::new_inner(options, None, events)
+    }
+
+    /// Initializes `libmpv` attached directly to a native child window handle (`wid`) with
+    /// zero-copy GPU presentation (`vo=gpu`).
+    pub fn new_native(
+        options: &[(&str, &str)],
+        wid: i64,
+        events: impl Fn(MpvEvent) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
+        if wid == 0 {
+            return Err(anyhow!("native video surface wid is zero"));
+        }
+        Self::new_inner(options, Some(wid), events)
+    }
+
+    /// Returns the active rendering backend for this `libmpv` instance.
+    pub fn backend(&self) -> super::surface::RenderBackend {
+        self.backend
+    }
+
+    fn new_inner(
+        options: &[(&str, &str)],
+        wid: Option<i64>,
+        events: impl Fn(MpvEvent) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
         let (_, f) = lib()?;
         let events = Arc::new(events);
+        let backend = if wid.is_some() {
+            super::surface::RenderBackend::NativeGpu
+        } else {
+            super::surface::RenderBackend::Software
+        };
         // SAFETY: All FFI pointers are valid CStrings or stack-pinned structs for the call duration.
         unsafe {
             let h_raw = (f.create)();
@@ -591,6 +625,14 @@ impl Mpv {
                 let k = CString::new(*k)?;
                 let v = CString::new(*v)?;
                 (f.set_option_string)(h, k.as_ptr(), v.as_ptr());
+            }
+            if let Some(w) = wid {
+                let k = CString::new("wid")?;
+                let v = CString::new(w.to_string())?;
+                let rc = (f.set_option_string)(h, k.as_ptr(), v.as_ptr());
+                if rc < 0 {
+                    return Err(anyhow!("mpv wid option failed: {}", err_str(rc)));
+                }
             }
             let rc = (f.initialize)(h);
             if rc < 0 {
@@ -609,30 +651,40 @@ impl Mpv {
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
             });
-            let api = CString::new("sw")?;
-            let mut params = [
-                mpv_render_param {
-                    kind: RP_API_TYPE,
-                    data: api.as_ptr() as *mut c_void,
-                },
-                mpv_render_param {
-                    kind: 0,
-                    data: std::ptr::null_mut(),
-                },
-            ];
-            let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
-            let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
-            if rc < 0 || rctx.is_null() {
-                return Err(anyhow!("render context: {}", err_str(rc)));
-            }
-            let cb_ctx = Arc::into_raw(render.clone());
-            let rc_ptr = RenderCtx { ptr: rctx, cb_ctx };
-            (f.rc_set_update_callback)(rc_ptr.ptr, Some(on_render_update), cb_ctx as *mut c_void);
+            let rc_ptr = if wid.is_none() {
+                let api = CString::new("sw")?;
+                let mut params = [
+                    mpv_render_param {
+                        kind: RP_API_TYPE,
+                        data: api.as_ptr() as *mut c_void,
+                    },
+                    mpv_render_param {
+                        kind: 0,
+                        data: std::ptr::null_mut(),
+                    },
+                ];
+                let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
+                let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
+                if rc < 0 || rctx.is_null() {
+                    return Err(anyhow!("render context: {}", err_str(rc)));
+                }
+                let cb_ctx = Arc::into_raw(render.clone());
+                let rc_ptr = RenderCtx { ptr: rctx, cb_ctx };
+                (f.rc_set_update_callback)(
+                    rc_ptr.ptr,
+                    Some(on_render_update),
+                    cb_ctx as *mut c_void,
+                );
+                Some(rc_ptr)
+            } else {
+                None
+            };
 
             let handle = Arc::new(Handle(init_h.into_raw()));
             let stop_events = Arc::new(AtomicBool::new(false));
             let mpv = Arc::new(Mpv {
                 h: handle.clone(),
+                backend,
                 render: render.clone(),
                 stop_events: stop_events.clone(),
                 threads: Mutex::new(Vec::new()),
@@ -732,159 +784,201 @@ impl Mpv {
             let t1 = match t1 {
                 Ok(t) => t,
                 Err(e) => {
-                    rc_ptr.free_now(f);
+                    if let Some(rc) = rc_ptr {
+                        rc.free_now(f);
+                    }
                     return Err(e.into());
                 }
             };
             mpv.threads.lock().push(t1);
 
-            let r = render.clone();
-            let frame_cb = events.clone();
-            let t2 = std::thread::Builder::new()
-                .name("mpv-render".into())
-                .spawn(move || {
-                    let rc_ptr = rc_ptr;
-                    let Ok((_, f)) = lib() else { return };
-                    let mut buf: Vec<Block> = Vec::new();
-                    let mut last_size = (0u32, 0u32);
-                    let mut last_bar_scan = std::time::Instant::now()
-                        .checked_sub(std::time::Duration::from_secs(1))
-                        .unwrap_or_else(std::time::Instant::now);
-                    let fmt = CString::new("bgr0").expect("static cstring");
-                    loop {
-                        {
-                            let mut w = r.wake.lock();
-                            while !*w && !r.stop.load(Ordering::Relaxed) {
-                                r.cv.wait(&mut w);
+            if let Some(rc_ptr) = rc_ptr {
+                let r = render.clone();
+                let frame_cb = events.clone();
+                let t2 = std::thread::Builder::new()
+                    .name("mpv-render".into())
+                    .spawn(move || {
+                        let rc_ptr = rc_ptr;
+                        let Ok((_, f)) = lib() else { return };
+                        // Allocated lazily only if the allocator returns a pointer not aligned to 4 bytes.
+                        let mut aligned_scratch: Vec<Block> = Vec::new();
+                        let mut spare_buf: Vec<u8> = Vec::new();
+                        let mut last_size = (0u32, 0u32);
+                        let mut last_bar_scan = std::time::Instant::now()
+                            .checked_sub(std::time::Duration::from_secs(1))
+                            .unwrap_or_else(std::time::Instant::now);
+                        let fmt = CString::new("bgr0").expect("static cstring");
+                        loop {
+                            {
+                                let mut w = r.wake.lock();
+                                while !*w && !r.stop.load(Ordering::Relaxed) {
+                                    r.cv.wait(&mut w);
+                                }
+                                *w = false;
                             }
-                            *w = false;
-                        }
-                        if r.stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let flags = (f.rc_update)(rc_ptr.ptr);
-                        let forced = r.force.swap(false, Ordering::Relaxed);
-                        if flags & RENDER_UPDATE_FRAME == 0 && !forced {
-                            continue;
-                        }
-                        let (tw, th) = *r.target.lock();
-                        let w = tw.max(16).div_ceil(16) * 16;
-                        let h = th.max(16);
-                        let stride = w as usize * 4;
-                        let bytes = stride * h as usize;
-                        let blocks = bytes.div_ceil(64);
-                        if (w, h) != last_size {
+                            if r.stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let flags = (f.rc_update)(rc_ptr.ptr);
+                            let forced = r.force.swap(false, Ordering::Relaxed);
+                            if flags & RENDER_UPDATE_FRAME == 0 && !forced {
+                                continue;
+                            }
+                            let (tw, th) = *r.target.lock();
+                            let w = tw.max(16).div_ceil(16) * 16;
+                            let h = th.max(16);
+                            let stride = w as usize * 4;
+                            let bytes = stride * h as usize;
+                            let mut info = RenderFrameInfo::default();
+                            let info_param = mpv_render_param {
+                                kind: RP_NEXT_FRAME_INFO,
+                                data: (&mut info as *mut RenderFrameInfo).cast(),
+                            };
+                            let info_result = (f.rc_get_info)(rc_ptr.ptr, info_param);
+                            let new_picture = if info_result >= 0 {
+                                info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT)
+                                    == FRAME_PRESENT
+                            } else {
+                                flags & RENDER_UPDATE_FRAME != 0
+                            };
+                            let presented = r.presented_frames.load(Ordering::Relaxed);
+                            if should_skip_sw_frame(
+                                new_picture,
+                                forced,
+                                (w, h) == last_size,
+                                presented,
+                            ) {
+                                let mut skip: c_int = 1;
+                                let mut no_block: c_int = 0;
+                                let mut skip_params = [
+                                    mpv_render_param {
+                                        kind: RP_SKIP_RENDERING,
+                                        data: &mut skip as *mut c_int as *mut c_void,
+                                    },
+                                    mpv_render_param {
+                                        kind: RP_BLOCK_FOR_TARGET_TIME,
+                                        data: &mut no_block as *mut c_int as *mut c_void,
+                                    },
+                                    mpv_render_param {
+                                        kind: 0,
+                                        data: std::ptr::null_mut(),
+                                    },
+                                ];
+                                let _ = (f.rc_render)(rc_ptr.ptr, skip_params.as_mut_ptr());
+                                continue;
+                            }
+
+                            let mut data = r
+                                .frame
+                                .lock()
+                                .take()
+                                .map(|f| f.data)
+                                .filter(|d| d.capacity() >= bytes)
+                                .or_else(|| {
+                                    (spare_buf.capacity() >= bytes)
+                                        .then(|| std::mem::take(&mut spare_buf))
+                                })
+                                .unwrap_or_default();
+                            if data.len() != bytes {
+                                data.resize(bytes, 0);
+                            }
+
+                            let direct_aligned = data.as_ptr().cast::<u32>().is_aligned();
+                            let out_ptr = if direct_aligned {
+                                data.as_mut_ptr() as *mut c_void
+                            } else {
+                                let blocks = bytes.div_ceil(64);
+                                if aligned_scratch.len() != blocks {
+                                    aligned_scratch.resize(blocks, Block([0; 64]));
+                                }
+                                aligned_scratch.as_mut_ptr() as *mut c_void
+                            };
+
+                            let mut size = [w as c_int, h as c_int];
+                            let mut stride_v: usize = stride;
+                            let mut no_block: c_int = 0;
+                            let mut params = [
+                                mpv_render_param {
+                                    kind: RP_SW_SIZE,
+                                    data: size.as_mut_ptr() as *mut c_void,
+                                },
+                                mpv_render_param {
+                                    kind: RP_SW_FORMAT,
+                                    data: fmt.as_ptr() as *mut c_void,
+                                },
+                                mpv_render_param {
+                                    kind: RP_SW_STRIDE,
+                                    data: &mut stride_v as *mut usize as *mut c_void,
+                                },
+                                mpv_render_param {
+                                    kind: RP_SW_POINTER,
+                                    data: out_ptr,
+                                },
+                                mpv_render_param {
+                                    kind: RP_BLOCK_FOR_TARGET_TIME,
+                                    data: &mut no_block as *mut c_int as *mut c_void,
+                                },
+                                mpv_render_param {
+                                    kind: 0,
+                                    data: std::ptr::null_mut(),
+                                },
+                            ];
+                            let t0 = std::time::Instant::now();
+                            let rc = (f.rc_render)(rc_ptr.ptr, params.as_mut_ptr());
+                            crate::perf::add(
+                                &crate::perf::MPV_RENDER_US,
+                                t0.elapsed().as_micros() as u64,
+                            );
+                            crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+                            if rc < 0 {
+                                spare_buf = data;
+                                continue;
+                            }
+                            if !direct_aligned {
+                                let src =
+                                    std::slice::from_raw_parts(aligned_scratch.as_ptr() as *const u8, bytes);
+                                data.copy_from_slice(src);
+                            }
+                            mask_alpha_opaque_in_place(&mut data);
                             last_size = (w, h);
-                            buf.clear();
-                            buf.resize(blocks, Block([0; 64]));
-                        }
-                        let mut size = [w as c_int, h as c_int];
-                        let mut stride_v: usize = stride;
-                        let mut no_block: c_int = 0;
-                        let mut params = [
-                            mpv_render_param {
-                                kind: RP_SW_SIZE,
-                                data: size.as_mut_ptr() as *mut c_void,
-                            },
-                            mpv_render_param {
-                                kind: RP_SW_FORMAT,
-                                data: fmt.as_ptr() as *mut c_void,
-                            },
-                            mpv_render_param {
-                                kind: RP_SW_STRIDE,
-                                data: &mut stride_v as *mut usize as *mut c_void,
-                            },
-                            mpv_render_param {
-                                kind: RP_SW_POINTER,
-                                data: buf.as_mut_ptr() as *mut c_void,
-                            },
-                            mpv_render_param {
-                                kind: RP_BLOCK_FOR_TARGET_TIME,
-                                data: &mut no_block as *mut c_int as *mut c_void,
-                            },
-                            mpv_render_param {
-                                kind: 0,
-                                data: std::ptr::null_mut(),
-                            },
-                        ];
-                        let t0 = std::time::Instant::now();
-                        let mut info = RenderFrameInfo::default();
-                        let param = mpv_render_param {
-                            kind: RP_NEXT_FRAME_INFO,
-                            data: (&mut info as *mut RenderFrameInfo).cast(),
-                        };
-                        let info_result = (f.rc_get_info)(rc_ptr.ptr, param);
-                        let rc = (f.rc_render)(rc_ptr.ptr, params.as_mut_ptr());
-                        crate::perf::add(
-                            &crate::perf::MPV_RENDER_US,
-                            t0.elapsed().as_micros() as u64,
-                        );
-                        crate::perf::add(&crate::perf::MPV_FRAMES, 1);
-                        if rc < 0 {
-                            continue;
-                        }
-                        let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
-                        let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                        let mut data = r
-                            .frame
-                            .lock()
-                            .take()
-                            .map(|f| f.data)
-                            .filter(|d| d.capacity() >= bytes)
-                            .unwrap_or_default();
-                        data.clear();
-                        data.reserve_exact(bytes);
-                        for (d, s) in data.spare_capacity_mut()[..bytes]
-                            .as_chunks_mut::<4>()
-                            .0
-                            .iter_mut()
-                            .zip(src)
-                        {
-                            for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
-                                o.write(b);
-                            }
-                        }
-                        // SAFETY: All `bytes` elements were initialized in the loop above.
-                        data.set_len(bytes);
-                        let new_picture = if info_result >= 0 {
-                            info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT)
-                                == FRAME_PRESENT
-                        } else {
-                            flags & RENDER_UPDATE_FRAME != 0
-                        };
-                        let picture_serial = if new_picture {
-                            r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
-                        } else {
-                            r.presented_frames.load(Ordering::Relaxed)
-                        };
-                        let detected_bars =
-                            if last_bar_scan.elapsed() >= std::time::Duration::from_millis(333) {
-                                last_bar_scan = std::time::Instant::now();
-                                if crate::store::settings_snapshot().aspect_mode == "auto" {
-                                    Some(crate::player::aspect::detect_bars(&data, w, h))
+                            let picture_serial = if new_picture {
+                                r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
+                            } else {
+                                presented
+                            };
+                            let detected_bars =
+                                if last_bar_scan.elapsed() >= std::time::Duration::from_millis(333)
+                                {
+                                    last_bar_scan = std::time::Instant::now();
+                                    if crate::store::settings_snapshot().aspect_mode == "auto" {
+                                        Some(crate::player::aspect::detect_bars(&data, w, h))
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
-                                }
-                            } else {
-                                None
-                            };
-                        *r.frame.lock() = Some(VideoFrame {
-                            width: w,
-                            height: h,
-                            data,
-                            picture_serial,
-                            detected_bars,
-                        });
-                        frame_cb(MpvEvent::Frame);
-                    }
-                    rc_ptr.free_now(f);
-                })?;
-            mpv.threads.lock().push(t2);
+                                };
+                            *r.frame.lock() = Some(VideoFrame {
+                                width: w,
+                                height: h,
+                                data,
+                                picture_serial,
+                                detected_bars,
+                            });
+                            frame_cb(MpvEvent::Frame);
+                        }
+                        rc_ptr.free_now(f);
+                    })?;
+                mpv.threads.lock().push(t2);
+            }
             Ok(mpv)
         }
     }
 
     pub fn set_render_size(&self, w: u32, h: u32) {
+        if self.backend == super::surface::RenderBackend::NativeGpu {
+            return;
+        }
         let mut t = self.render.target.lock();
         let (w, h) = (w.clamp(16, 3840), h.clamp(16, 2160));
         if *t != (w, h) {
@@ -895,6 +989,9 @@ impl Mpv {
     }
 
     pub fn redraw(&self) {
+        if self.backend == super::surface::RenderBackend::NativeGpu {
+            return;
+        }
         self.render.force.store(true, Ordering::Relaxed);
         let mut w = self.render.wake.lock();
         *w = true;
@@ -1123,5 +1220,53 @@ fn err_str(rc: c_int) -> String {
             (!p.is_null()).then(|| unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() })
         })
         .unwrap_or_else(|| rc.to_string())
+}
+
+/// Forces the alpha byte of every 4-byte BGRA pixel in `buf` to `0xFF` in-place
+/// using 64-bit word operations (two pixels per iteration).
+pub(crate) fn mask_alpha_opaque_in_place(buf: &mut [u8]) {
+    const ALPHA_U64: u64 = u64::from_ne_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
+    let (chunks, rem) = buf.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let v = u64::from_ne_bytes(*chunk) | ALPHA_U64;
+        *chunk = v.to_ne_bytes();
+    }
+    if let Some(px) = rem.get_mut(..4) {
+        px[3] = 0xFF;
+    }
+}
+
+/// Returns `true` when `sw` rendering can skip rasterizing and pushing a duplicate frame.
+pub(crate) fn should_skip_sw_frame(
+    new_picture: bool,
+    forced: bool,
+    same_size: bool,
+    presented_frames: u64,
+) -> bool {
+    !new_picture && !forced && same_size && presented_frames > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_alpha_opaque_handles_even_and_odd_pixel_counts() {
+        let mut pixels = vec![10, 20, 30, 0, 40, 50, 60, 12, 70, 80, 90, 0];
+        mask_alpha_opaque_in_place(&mut pixels);
+        assert_eq!(
+            pixels,
+            vec![10, 20, 30, 0xFF, 40, 50, 60, 0xFF, 70, 80, 90, 0xFF]
+        );
+    }
+
+    #[test]
+    fn skip_sw_frame_only_skips_unchanged_repeat_after_first_frame() {
+        assert!(!should_skip_sw_frame(true, false, true, 1));
+        assert!(!should_skip_sw_frame(false, true, true, 5));
+        assert!(!should_skip_sw_frame(false, false, false, 5));
+        assert!(!should_skip_sw_frame(false, false, true, 0));
+        assert!(should_skip_sw_frame(false, false, true, 5));
+    }
 }
 
