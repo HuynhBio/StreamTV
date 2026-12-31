@@ -892,7 +892,7 @@ pub(crate) fn db() -> &'static Mutex<Connection> {
         let db_path = data_dir().join("streamtv.db");
         let conn = open_checked(&db_path);
         conn.execute_batch(&format!(
-            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;\n{}",
+            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2000; PRAGMA temp_store=FILE;\n{}",
             all_tables_sql()
         ))
         .expect("init db");
@@ -921,6 +921,22 @@ pub fn init_settings_only() {
 /// Opens SQLite and runs schema migrations (safe to call from a background executor).
 pub fn init_db() {
     let _ = db();
+}
+
+/// Returns unused SQLite page-cache memory and forces `mimalloc` to purge idle arenas back to
+/// the OS. Call after bulk playlist/EPG imports to keep steady-state RSS minimal.
+pub fn reclaim_memory() {
+    if is_db_ready() {
+        let _ = db().lock().execute_batch("PRAGMA shrink_memory;");
+    }
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect` is statically linked via the global `mimalloc` allocator and is
+    // thread-safe to invoke at any time.
+    unsafe {
+        mi_collect(true);
+    }
 }
 
 #[allow(dead_code)]
@@ -1041,6 +1057,22 @@ mod tests {
         assert!(s.effective_theme_colors().is_empty());
         assert_eq!(s.custom_layouts.len(), 1);
         assert_eq!(s.custom_layouts[0].id, custom_id);
+    }
+
+    #[test]
+    fn sqlite_pragmas_and_reclaim_memory_succeed() {
+        init_db();
+        let conn = db().lock();
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .expect("cache_size");
+        let temp_store: i64 = conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .expect("temp_store");
+        drop(conn);
+        assert_eq!(cache_size, -2000);
+        assert_eq!(temp_store, 1); // FILE
+        reclaim_memory();
     }
 }
 

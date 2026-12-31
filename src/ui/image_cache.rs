@@ -10,13 +10,14 @@ use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-const MAX_PIXELS: u64 = 512 * 512;
+const MAX_PIXELS: u64 = 96 * 96;
 const MAX_SOURCE_DIM: u32 = 4096;
-const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
-const BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024;
+const MAX_DECODE_ALLOC: u64 = 8 * 1024 * 1024;
+const BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FAILED_ENTRIES: usize = 512;
-const MAX_QUEUE_LEN: usize = 64;
+const MAX_QUEUE_LEN: usize = 32;
+const IMAGE_WORKERS: usize = 2;
 const OFF_SCREEN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
 type LoadResult = Result<Arc<RenderImage>, ImageCacheError>;
@@ -112,11 +113,7 @@ async fn fetch_in_background(url: String) -> anyhow::Result<Arc<RenderImage>> {
             jobs: Mutex::new(Vec::new()),
             cv: Condvar::new(),
         });
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 4);
-        for i in 0..workers {
+        for i in 0..IMAGE_WORKERS {
             let s = s.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("streamtv-img-{i}"))
@@ -160,22 +157,21 @@ async fn fetch_in_background(url: String) -> anyhow::Result<Arc<RenderImage>> {
 fn fetch_decode(url: &str) -> anyhow::Result<Arc<RenderImage>> {
     let bytes = crate::http::get_image_bytes(url, MAX_DOWNLOAD_BYTES)?;
     let mut reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+    let fmt = reader
+        .format()
+        .ok_or_else(|| anyhow::anyhow!("unrecognized image format"))?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_DIM);
     limits.max_image_height = Some(MAX_SOURCE_DIM);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
+    reader.limits(limits.clone());
 
     let (w, h) = reader.into_dimensions()?;
     if w == 0 || h == 0 || w > MAX_SOURCE_DIM || h > MAX_SOURCE_DIM {
         anyhow::bail!("image dimensions out of bounds: {w}x{h}");
     }
 
-    let mut reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SOURCE_DIM);
-    limits.max_image_height = Some(MAX_SOURCE_DIM);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), fmt);
     reader.limits(limits);
 
     let img = reader.decode()?;
@@ -379,6 +375,20 @@ impl LruImageCache {
             }
         }
         freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn image_cache_constants_fit_compact_memory_budget() {
+        assert!(MAX_PIXELS <= 96 * 96);
+        assert!(BUDGET_BYTES <= 4 * 1024 * 1024);
+        assert!(MAX_DECODE_ALLOC <= 8 * 1024 * 1024);
+        assert!(MAX_DOWNLOAD_BYTES <= 1024 * 1024);
+        assert_eq!(IMAGE_WORKERS, 2);
     }
 }
 
