@@ -65,8 +65,8 @@ endian = 'little'
 [built-in options]
 c_args = ['-Os', '-ffunction-sections', '-fdata-sections']
 cpp_args = ['-Os', '-ffunction-sections', '-fdata-sections']
-c_link_args = ['-Wl,--gc-sections', '-static-libgcc']
-cpp_link_args = ['-Wl,--gc-sections', '-static-libgcc', '-static-libstdc++']
+c_link_args = ['-Wl,--gc-sections', '-static-libgcc', '-static-libstdc++', '-Wl,-Bstatic', '-lstdc++', '-lwinpthread', '-Wl,-Bdynamic']
+cpp_link_args = ['-Wl,--gc-sections', '-static-libgcc', '-static-libstdc++', '-Wl,-Bstatic', '-lwinpthread', '-Wl,-Bdynamic']
 EOF
 fi
 
@@ -106,6 +106,7 @@ else
 echo "==> [2/4] Reusing already-built FFmpeg in $PREFIX (set FORCE_REBUILD=1 to rebuild)."
 fi
 
+if [ "${FORCE_REBUILD:-0}" -eq 1 ] || [ ! -f "$PREFIX/lib/pkgconfig/libplacebo.pc" ]; then
 echo "==> [3/4] Building minimal libplacebo (core only — no Vulkan/shaderc/spirv-cross)..."
 cd "$WORK_DIR/libplacebo"
 rm -rf build
@@ -125,6 +126,9 @@ meson setup build \
   -Ddemos=false \
   -Dtests=false
 ninja -C build -j"$JOBS" install
+else
+echo "==> [3/4] Reusing already-built libplacebo in $PREFIX (set FORCE_REBUILD=1 to rebuild)."
+fi
 
 echo "==> [4/4] Building minimal IPTV libmpv-2.dll..."
 cd "$WORK_DIR/mpv"
@@ -134,7 +138,7 @@ if [ "$IS_MSYS" -eq 1 ]; then
   EXTRA_MPV_ARGS=(
     -Dprefer_static=true
     -Dc_args="-Os -ffunction-sections -fdata-sections"
-    -Dc_link_args="-Wl,--gc-sections -static-libgcc -static-libstdc++"
+    -Dc_link_args="-Wl,--gc-sections -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic"
   )
 fi
 meson setup build \
