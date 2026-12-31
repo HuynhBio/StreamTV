@@ -137,7 +137,7 @@ switch ($Backend) {
 
         if ($InstallDeps) {
             Write-Host "`n[MSYS2] Installing MINGW64 build toolchain ($Msys2Root)..." -ForegroundColor Yellow
-            & $MsysBash -lc "pacman -S --needed --noconfirm git make diffutils mingw-w64-x86_64-toolchain mingw-w64-x86_64-meson mingw-w64-x86_64-ninja mingw-w64-x86_64-nasm mingw-w64-x86_64-yasm mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cmake mingw-w64-x86_64-zlib mingw-w64-x86_64-libass mingw-w64-x86_64-python-jinja"
+            & $MsysBash -lc "pacman -S --needed --noconfirm git make diffutils mingw-w64-x86_64-toolchain mingw-w64-x86_64-meson mingw-w64-x86_64-ninja mingw-w64-x86_64-nasm mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cmake mingw-w64-x86_64-zlib mingw-w64-x86_64-libass mingw-w64-x86_64-python-jinja"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
 

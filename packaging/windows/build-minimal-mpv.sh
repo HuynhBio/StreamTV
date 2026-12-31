@@ -3,7 +3,7 @@
 # ~4.5-5.5 MiB compressed with LZMA2) using D3D11/DXVA2 hardware decoding and Windows SChannel TLS.
 #
 # Supported host environments:
-#   1. Native Windows MSYS2 MINGW64 (pacman -S mingw-w64-x86_64-{toolchain,meson,ninja,nasm,yasm,pkgconf,cmake} git make)
+#   1. Native Windows MSYS2 MINGW64 (pacman -S mingw-w64-x86_64-{toolchain,meson,ninja,nasm,pkgconf,cmake,zlib,libass,python-jinja} git make diffutils)
 #   2. Linux / WSL / Docker cross-compile (apt install mingw-w64 meson ninja-build nasm yasm pkg-config git cmake python3)
 #
 # Usage: ./packaging/windows/build-minimal-mpv.sh [output_dir]
