@@ -6,7 +6,7 @@ use crate::iptv::health::HealthStatus;
 use crate::iptv::store::{self as iptv_store, ChannelQuery, ChannelRecord, FavoriteListRecord};
 use crate::player::controller::player;
 use crate::ui::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use crate::ui::text_input::{Input, InputEvent, InputState};
 use std::collections::HashMap;
 use std::sync::Arc;
 

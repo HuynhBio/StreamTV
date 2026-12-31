@@ -11,7 +11,7 @@ use crate::store;
 use crate::ui::widgets::*;
 use crate::ui::*;
 use chrono::{Local, TimeZone, Utc};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use crate::ui::text_input::{Input, InputEvent, InputState};
 use std::collections::HashMap;
 use std::time::Duration;
 

@@ -9,6 +9,7 @@ pub mod preset;
 pub mod preview;
 pub mod scrollbar;
 pub mod slot;
+pub mod text_input;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod topbar_drag;
 pub mod widgets;

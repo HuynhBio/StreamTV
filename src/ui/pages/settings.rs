@@ -9,7 +9,7 @@ use crate::theme::{
 };
 use crate::ui::widgets::*;
 use crate::ui::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use crate::ui::text_input::{Input, InputEvent, InputState};
 use std::cell::Cell;
 use std::rc::Rc;
 

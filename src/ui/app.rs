@@ -14,7 +14,7 @@ use crate::player::controller::{KeyboardFeedback, player};
 use crate::player::view::PlayerView;
 use crate::shortcuts::{self, Action};
 use crate::store;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use crate::ui::text_input::{Input, InputEvent, InputState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 

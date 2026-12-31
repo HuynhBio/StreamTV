@@ -9,7 +9,7 @@ use crate::iptv::store::{self as iptv_store, SourceRecord};
 use crate::iptv::xtream;
 use crate::ui::widgets::*;
 use crate::ui::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use crate::ui::text_input::{Input, InputEvent, InputState};
 use std::collections::HashSet;
 use std::sync::Arc;
 
