@@ -328,6 +328,7 @@ pub struct EpgSourceRecord {
     pub last_error: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpgChannelEntry {
     pub xml_id: String,
@@ -362,6 +363,7 @@ pub struct NowNext {
     pub next: Option<EpgProgramme>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct ParsedXmltv {
     pub channels: Vec<EpgChannelEntry>,
@@ -712,6 +714,7 @@ fn stream_xmltv_events_tx<R: BufRead>(
 
 /// Decompresses single- or multi-member gzip bytes when the gzip magic header (`1f 8b`) is present,
 /// failing explicitly if the uncompressed payload exceeds `MAX_DECOMPRESSED_XMLTV_BYTES`.
+#[cfg(test)]
 pub fn maybe_gunzip(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         let mut decoder = MultiGzDecoder::new(bytes);
@@ -754,6 +757,7 @@ fn read_bounded_epg_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Parses XMLTV XML bytes (`.xml` or `.xml.gz`), skipping programmes that ended before `min_stop_ts`.
+#[cfg(test)]
 pub fn parse_xmltv_bytes(bytes: &[u8], min_stop_ts: i64) -> Result<ParsedXmltv> {
     let raw = maybe_gunzip(bytes)?;
     let xml = String::from_utf8_lossy(&raw);
@@ -761,6 +765,7 @@ pub fn parse_xmltv_bytes(bytes: &[u8], min_stop_ts: i64) -> Result<ParsedXmltv> 
 }
 
 /// Streaming XMLTV parser using `quick-xml`.
+#[cfg(test)]
 pub fn parse_xmltv_str(xml: &str, min_stop_ts: i64) -> ParsedXmltv {
     let mut reader = Reader::from_str(xml);
 
@@ -991,6 +996,7 @@ fn now_unix() -> i64 {
     Utc::now().timestamp()
 }
 
+#[cfg(test)]
 pub fn upsert_epg_source(
     name: &str,
     location: &str,
@@ -1228,11 +1234,13 @@ fn set_epg_stored_path(id: i64, stored_path: &str) {
 }
 
 /// Saves parsed XMLTV data into SQLite for `source_id` and prunes expired programmes.
+#[cfg(test)]
 pub fn save_parsed_epg(source_id: i64, parsed: &ParsedXmltv) -> Result<usize> {
     let mut conn = db().lock();
     save_parsed_epg_in(&mut conn, source_id, parsed, now_unix())
 }
 
+#[cfg(test)]
 pub(crate) fn save_parsed_epg_in(
     conn: &mut Connection,
     source_id: i64,

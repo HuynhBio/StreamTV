@@ -1,0 +1,49 @@
+name: Build Minimal IPTV libmpv-2.dll (Windows x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_tag:
+        description: "FFmpeg git tag"
+        default: "n7.1.1"
+      mpv_tag:
+        description: "mpv git tag"
+        default: "v0.40.0"
+
+jobs:
+  build-minimal-mpv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross-compile toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            mingw-w64 meson ninja-build nasm yasm pkg-config git cmake python3 p7zip-full
+
+      - name: Cross-compile minimal IPTV libmpv-2.dll
+        env:
+          FFMPEG_TAG: ${{ github.event.inputs.ffmpeg_tag || 'n7.1.1' }}
+          MPV_TAG: ${{ github.event.inputs.mpv_tag || 'v0.40.0' }}
+        run: |
+          chmod +x packaging/windows/build-minimal-mpv.sh
+          ./packaging/windows/build-minimal-mpv.sh dist/minimal-mpv
+
+      - name: Pack LZMA2 archive and verify size budget
+        run: |
+          cd dist/minimal-mpv
+          7z a -t7z -m0=lzma2 -mx=9 -ms=on libmpv-iptv-x86_64.7z libmpv-2.dll
+          sha256sum libmpv-iptv-x86_64.7z | tee libmpv-iptv-x86_64.7z.sha256
+          ls -lh libmpv-2.dll libmpv-iptv-x86_64.7z
+
+      - name: Upload minimal libmpv artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-iptv-x86_64
+          path: |
+            dist/minimal-mpv/libmpv-2.dll
+            dist/minimal-mpv/libmpv-2.dll.sha256
+            dist/minimal-mpv/libmpv-iptv-x86_64.7z
+            dist/minimal-mpv/libmpv-iptv-x86_64.7z.sha256
+

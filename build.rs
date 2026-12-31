@@ -6,10 +6,10 @@ fn main() {
         println!("cargo:rerun-if-changed=assets/streamtv.ico");
         println!("cargo:rerun-if-changed=assets/accent");
         println!("cargo:rerun-if-changed=third_party/mpv/libmpv-2.dll");
-        println!("cargo:rerun-if-changed=third_party/vulkan/vulkan-1.dll");
         println!("cargo:rerun-if-changed=assets/licenses/libmpv-LICENSE.txt");
-        println!("cargo:rerun-if-changed=assets/licenses/vulkan-LICENSE.txt");
         println!("cargo:rerun-if-env-changed=STREAMTV_SKIP_DLL_FETCH");
+        println!("cargo:rerun-if-env-changed=STREAMTV_MPV_URL");
+        println!("cargo:rerun-if-env-changed=STREAMTV_MPV_SHA256");
         let _ = embed_resource::compile("assets/streamtv.rc", embed_resource::NONE);
         windows_dlls::ensure_runtime_dlls();
     }
@@ -33,29 +33,17 @@ mod windows_dlls {
             || std::env::var_os("GITHUB_ACTIONS").is_some();
 
         let mpv_dll = ensure_libmpv(&manifest, skip_fetch);
-        let vulkan_dll = ensure_vulkan(&manifest);
         let mpv_lic = ensure_license(
             &manifest.join("assets").join("licenses").join("libmpv-LICENSE.txt"),
             &manifest.join("third_party").join("mpv").join("LICENSE.txt"),
         );
-        let vulkan_lic = ensure_license(
-            &manifest.join("assets").join("licenses").join("vulkan-LICENSE.txt"),
-            &manifest.join("third_party").join("vulkan").join("LICENSE.txt"),
-        );
 
-        if let Some(target_dir) = target_profile_dir() {
-            if let Some(src) = mpv_dll {
-                copy_if_different(&src, &target_dir.join("libmpv-2.dll"));
-                if let Some(lic) = mpv_lic {
-                    copy_if_different(&lic, &target_dir.join("libmpv-LICENSE.txt"));
-                }
-            }
-            if let Some(src) = vulkan_dll {
-                let vk_dir = target_dir.join("vulkan");
-                copy_if_different(&src, &vk_dir.join("vulkan-1.dll"));
-                if let Some(lic) = vulkan_lic {
-                    copy_if_different(&lic, &vk_dir.join("LICENSE.txt"));
-                }
+        if let Some(target_dir) = target_profile_dir()
+            && let Some(src) = mpv_dll
+        {
+            copy_if_different(&src, &target_dir.join("libmpv-2.dll"));
+            if let Some(lic) = mpv_lic {
+                copy_if_different(&lic, &target_dir.join("libmpv-LICENSE.txt"));
             }
         }
     }
@@ -152,11 +140,13 @@ mod windows_dlls {
                 Remove-Item -Force -LiteralPath $env:ST_MPV_ARCHIVE -ErrorAction SilentlyContinue; \
                 throw \"SHA256 mismatch: $h\" \
             }";
+        let mpv_url = std::env::var("STREAMTV_MPV_URL").unwrap_or_else(|_| MPV_URL.to_string());
+        let mpv_sha = std::env::var("STREAMTV_MPV_SHA256").unwrap_or_else(|_| MPV_SHA256.to_string());
         let dl_ok = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", DL_SCRIPT])
-            .env("ST_MPV_URL", MPV_URL)
+            .env("ST_MPV_URL", &mpv_url)
             .env("ST_MPV_ARCHIVE", &archive)
-            .env("ST_MPV_SHA256", MPV_SHA256)
+            .env("ST_MPV_SHA256", &mpv_sha)
             .status()
             .is_ok_and(|s| s.success());
         if !dl_ok {
@@ -207,35 +197,6 @@ mod windows_dlls {
             .arg("libmpv-2.dll")
             .status()
             .is_ok_and(|s| s.success())
-    }
-
-    fn ensure_vulkan(manifest: &Path) -> Option<PathBuf> {
-        let dst = manifest.join("third_party").join("vulkan").join("vulkan-1.dll");
-        if dst.is_file() {
-            return Some(dst);
-        }
-
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(sys_root) = std::env::var_os("SystemRoot") {
-            candidates.push(PathBuf::from(sys_root).join("System32").join("vulkan-1.dll"));
-        }
-        if let Some(sdk) = std::env::var_os("VULKAN_SDK") {
-            candidates.push(PathBuf::from(sdk).join("Bin").join("vulkan-1.dll"));
-        }
-        if let Some(p) = find_in_path("vulkan-1.dll") {
-            candidates.push(p);
-        }
-        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-            copy_if_different(&found, &dst);
-            if dst.is_file() {
-                return Some(dst);
-            }
-        }
-
-        println!(
-            "cargo:warning=vulkan-1.dll not found on this machine. Install GPU drivers or Vulkan Runtime if libmpv fails to load."
-        );
-        None
     }
 }
 

@@ -180,6 +180,7 @@ impl SurfaceGeometry {
     }
 
     /// Returns the current `(x, y, w, h)` physical bounds if initialized.
+    #[cfg(test)]
     pub fn bounds(&self) -> Option<(i32, i32, u32, u32)> {
         self.initialized.then_some((self.x, self.y, self.w, self.h))
     }

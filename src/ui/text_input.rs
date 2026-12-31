@@ -24,6 +24,7 @@ pub struct TextBuffer {
 }
 
 impl TextBuffer {
+    #[cfg(test)]
     pub fn new(initial: &str) -> Self {
         let text = Self::sanitize_single_line(initial);
         let len = text.len();

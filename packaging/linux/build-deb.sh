@@ -10,6 +10,14 @@ cd "$ROOT"
 
 cargo build --release
 
+BIN_BYTES=$(stat -c%s "$ROOT/target/release/streamtv")
+MAX_BYTES=$((10 * 1024 * 1024))
+echo "streamtv binary size: ${BIN_BYTES} B"
+if [ "$BIN_BYTES" -ge "$MAX_BYTES" ]; then
+  echo "ERROR: streamtv binary (${BIN_BYTES} B) exceeds 10 MiB budget" >&2
+  exit 1
+fi
+
 PKG_DIR="$ROOT/dist/streamtv_${VERSION}_${ARCH}"
 rm -rf "$PKG_DIR"
 mkdir -p "$PKG_DIR/DEBIAN" \
@@ -37,6 +45,11 @@ Description: Standalone GPU-accelerated IPTV desktop player
 EOF
 
 OUT="$ROOT/dist/streamtv_${VERSION}_${ARCH}.deb"
-dpkg-deb --build --root-owner-group "$PKG_DIR" "$OUT"
-echo "Debian package ready: $OUT"
+dpkg-deb -Zxz -z9 --build --root-owner-group "$PKG_DIR" "$OUT"
+DEB_BYTES=$(stat -c%s "$OUT")
+echo "Debian package ready: $OUT (${DEB_BYTES} B)"
+if [ "$DEB_BYTES" -ge "$MAX_BYTES" ]; then
+  echo "ERROR: .deb package (${DEB_BYTES} B) exceeds 10 MiB budget" >&2
+  exit 1
+fi
 
