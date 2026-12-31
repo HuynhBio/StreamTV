@@ -64,8 +64,13 @@ mod windows_dlls {
 
     fn target_profile_dir() -> Option<PathBuf> {
         let out_dir = PathBuf::from(std::env::var_os("OUT_DIR")?);
-        // OUT_DIR = <target>/<profile>/build/<crate>-<hash>/out
-        out_dir.ancestors().nth(3).map(Path::to_path_buf)
+        // Handles both legacy `<target>/<profile>/build/<crate>-<hash>/out`
+        // and Cargo 1.101+ `<target>/<profile>/build/<crate>/<hash>/out`.
+        out_dir
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "build"))
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
     }
 
     fn copy_if_different(src: &Path, dst: &Path) {

@@ -57,7 +57,6 @@ CREATE TABLE IF NOT EXISTS channels (
 );
 CREATE INDEX IF NOT EXISTS idx_channels_group ON channels(group_name);
 CREATE INDEX IF NOT EXISTS idx_channels_search ON channels(search_name);
-CREATE INDEX IF NOT EXISTS idx_channels_eff_search ON channels(eff_search_name);
 CREATE TABLE IF NOT EXISTS channel_streams (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
@@ -2671,6 +2670,9 @@ mod tests {
         )
         .unwrap();
 
+        // Must match `crate::store::db()` startup order: `all_tables_sql()` runs BEFORE `migrate_schema`.
+        conn.execute_batch(&crate::store::all_tables_sql())
+            .expect("all_tables_sql must succeed on pre-existing v0.1.0 DB before migrate_schema");
         migrate_schema(&conn);
         set_channel_override_in(&conn, "vtv1", Some("Thời Sự Quốc Gia"), Some(10)).unwrap();
 

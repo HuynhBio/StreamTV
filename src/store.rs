@@ -738,7 +738,7 @@ fn system_data_dir() -> PathBuf {
 
 const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 
-fn all_tables_sql() -> String {
+pub(crate) fn all_tables_sql() -> String {
     format!(
         "{TABLES}\n{}\n{}\n{}",
         crate::iptv::store::IPTV_TABLES,

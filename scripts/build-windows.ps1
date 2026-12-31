@@ -32,10 +32,10 @@ foreach ($tool in @("cargo", "rustc")) {
 Write-Host "  rustc: $(rustc --version)"
 Write-Host "  cargo: $(cargo --version)"
 
-# 2. Check minimal libmpv-2.dll (<= 25 MiB); if missing or full desktop build, check deps & build it
+# 2. Check minimal libmpv-2.dll (<= 45 MiB); if missing or full desktop build (~116 MiB), check deps & build it
 Write-Host "`n[2/3] Checking minimal libmpv-2.dll..." -ForegroundColor Yellow
 $MpvDll = Join-Path $Root "third_party\mpv\libmpv-2.dll"
-$MaxMinimalBytes = 25 * 1024 * 1024
+$MaxMinimalBytes = 45 * 1024 * 1024
 $NeedMinimalMpv = $ForceRebuildMpv.IsPresent
 
 if (-not (Test-Path $MpvDll)) {
@@ -44,7 +44,7 @@ if (-not (Test-Path $MpvDll)) {
 } elseif (-not $NeedMinimalMpv) {
     $MpvBytes = (Get-Item $MpvDll).Length
     if ($MpvBytes -gt $MaxMinimalBytes) {
-        Write-Host ("  Found full libmpv-2.dll ({0:N2} MiB > 25 MiB) -> building minimal IPTV libmpv-2.dll..." -f ($MpvBytes / 1MB)) -ForegroundColor DarkYellow
+        Write-Host ("  Found full libmpv-2.dll ({0:N2} MiB > 45 MiB) -> building minimal IPTV libmpv-2.dll..." -f ($MpvBytes / 1MB)) -ForegroundColor DarkYellow
         $NeedMinimalMpv = $true
     } else {
         Write-Host ("  Minimal libmpv-2.dll ready: {0:N0} B ({1:N2} MiB)" -f $MpvBytes, ($MpvBytes / 1MB)) -ForegroundColor Green
