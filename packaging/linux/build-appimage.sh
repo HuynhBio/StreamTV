@@ -7,7 +7,17 @@ VERSION="${1:-0.1.0}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-cargo build --release
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  cargo build --release
+fi
+
+BIN_BYTES=$(stat -c%s "$ROOT/target/release/streamtv")
+MAX_BYTES=$((10 * 1024 * 1024))
+echo "streamtv binary size: ${BIN_BYTES} B"
+if [ "$BIN_BYTES" -ge "$MAX_BYTES" ]; then
+  echo "ERROR: streamtv binary (${BIN_BYTES} B) exceeds 10 MiB budget" >&2
+  exit 1
+fi
 
 APPDIR="$ROOT/dist/StreamTV.AppDir"
 rm -rf "$APPDIR"

@@ -8,7 +8,9 @@ ARCH="${2:-amd64}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-cargo build --release
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  cargo build --release
+fi
 
 BIN_BYTES=$(stat -c%s "$ROOT/target/release/streamtv")
 MAX_BYTES=$((10 * 1024 * 1024))

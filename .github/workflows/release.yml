@@ -1,0 +1,106 @@
+name: Build StreamTV (Windows & Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (defaults to Cargo.toml version)"
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  minimal-mpv-win64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross-compile toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            mingw-w64 meson ninja-build nasm yasm pkg-config git cmake python3
+
+      - name: Build minimal IPTV libmpv-2.dll
+        run: |
+          chmod +x packaging/windows/build-minimal-mpv.sh
+          ./packaging/windows/build-minimal-mpv.sh dist/minimal-mpv
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minimal-mpv-win64
+          path: dist/minimal-mpv/libmpv-2.dll
+
+  build-windows:
+    needs: minimal-mpv-win64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: minimal-mpv-win64
+          path: third_party/mpv
+
+      - name: Build Windows binary, Portable .7z & Inno Setup installer
+        shell: pwsh
+        env:
+          STREAMTV_SKIP_DLL_FETCH: "1"
+        run: |
+          $ver = "${{ github.event.inputs.version }}"
+          if (-not $ver -and "${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          }
+          if ($ver) {
+            .\scripts\build-windows.ps1 -Version $ver -Target all -PortableFormat 7z
+          } else {
+            .\scripts\build-windows.ps1 -Target all -PortableFormat 7z
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamtv-windows-x86_64
+          path: |
+            dist/streamtv-*-win64.exe
+            dist/StreamTV-*-win64-portable.7z
+            dist/StreamTV-*-win64-setup.exe
+            dist/SHA256SUMS-windows.txt
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev pkg-config xz-utils dpkg-dev
+
+      - name: Build Linux binary, portable .tar.xz & .deb
+        run: |
+          chmod +x scripts/build-linux.sh packaging/linux/build-deb.sh packaging/linux/build-appimage.sh
+          VER="${{ github.event.inputs.version }}"
+          if [ -z "$VER" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            VER="${{ github.ref_name#v }}"
+          fi
+          if [ -n "$VER" ]; then
+            ./scripts/build-linux.sh --version "$VER" --target all
+          else
+            ./scripts/build-linux.sh --target all
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamtv-linux-x86_64
+          path: |
+            dist/streamtv-*-linux-*
+            dist/StreamTV-*-linux-*.tar.xz
+            dist/streamtv_*_*.deb
+            dist/StreamTV-*-*.AppImage
+            dist/SHA256SUMS-linux.txt
