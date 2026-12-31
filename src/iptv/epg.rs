@@ -8,7 +8,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
 /// Maximum compressed or uncompressed EPG download size (64 MiB).
@@ -434,6 +434,281 @@ pub fn parse_xmltv_time(raw: &str) -> Option<i64> {
 }
 
 const MAX_DECOMPRESSED_XMLTV_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Wraps a `Read` stream and fails with `InvalidData` once total bytes read exceed `limit`.
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: Read> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed XMLTV payload exceeds {} byte safety limit",
+                    self.limit
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Streams XMLTV (`.xml` or `.xml.gz`) directly from `reader` into SQLite for `source_id`
+/// inside a single transaction, never materializing the full decompressed XML or programme list
+/// in memory. Returns `(channel_count, programme_count)`.
+///
+/// Rolls back cleanly if the decompressed stream exceeds `MAX_DECOMPRESSED_XMLTV_BYTES` or
+/// contains zero active programmes.
+pub fn stream_xmltv_into_db<R: BufRead>(
+    reader: R,
+    conn: &mut Connection,
+    source_id: i64,
+    min_stop_ts: i64,
+) -> Result<(usize, usize)> {
+    stream_xmltv_into_db_with_limit(
+        reader,
+        conn,
+        source_id,
+        min_stop_ts,
+        now_unix(),
+        MAX_DECOMPRESSED_XMLTV_BYTES,
+    )
+}
+
+pub(crate) fn stream_xmltv_into_db_with_limit<R: BufRead>(
+    mut reader: R,
+    conn: &mut Connection,
+    source_id: i64,
+    min_stop_ts: i64,
+    now_ts: i64,
+    max_decompressed_bytes: u64,
+) -> Result<(usize, usize)> {
+    let head = reader.fill_buf().context("failed to read XMLTV header")?;
+    let is_gz = head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b;
+    let tx = conn.transaction()?;
+    let counts = if is_gz {
+        let gz = MultiGzDecoder::new(reader);
+        let bounded = BoundedReader::new(gz, max_decompressed_bytes);
+        let xml_buf = BufReader::with_capacity(64 * 1024, bounded);
+        stream_xmltv_events_tx(xml_buf, &tx, source_id, min_stop_ts, now_ts)?
+    } else {
+        let bounded = BoundedReader::new(reader, max_decompressed_bytes);
+        let xml_buf = BufReader::with_capacity(64 * 1024, bounded);
+        stream_xmltv_events_tx(xml_buf, &tx, source_id, min_stop_ts, now_ts)?
+    };
+    tx.commit()?;
+    Ok(counts)
+}
+
+fn stream_xmltv_events_tx<R: BufRead>(
+    xml_reader: R,
+    tx: &rusqlite::Transaction<'_>,
+    source_id: i64,
+    min_stop_ts: i64,
+    now_ts: i64,
+) -> Result<(usize, usize)> {
+    tx.execute("DELETE FROM epg_channels WHERE source_id = ?1", [source_id])?;
+    tx.execute(
+        "DELETE FROM epg_programmes WHERE source_id = ?1",
+        [source_id],
+    )?;
+    tx.execute(
+        "DELETE FROM epg_programmes WHERE stop_ts < ?1",
+        [min_stop_ts],
+    )?;
+
+    let mut ins_ch = tx.prepare_cached(
+        "INSERT OR REPLACE INTO epg_channels (source_id, xml_id, norm_id, display_name, norm_name)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut ins_p = tx.prepare_cached(
+        "INSERT INTO epg_programmes (
+            source_id, xml_channel_id, norm_channel_id, start_ts, stop_ts,
+            title, search_title, description, category
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?;
+
+    let mut reader = Reader::from_reader(xml_reader);
+    let mut buf = Vec::with_capacity(4096);
+    let mut cur_channel_id: Option<String> = None;
+    let mut cur_channel_name: Option<String> = None;
+    let mut cur_prog: Option<EpgProgramme> = None;
+    let mut text_field: Option<u8> = None; // 1=DisplayName, 2=Title, 3=Desc, 4=Category
+    let mut text_buf = String::with_capacity(256);
+    let mut channel_count = 0usize;
+    let mut kept_programmes = 0usize;
+
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"channel" => {
+                    cur_channel_id = attr_str(e, b"id");
+                    cur_channel_name = None;
+                }
+                b"display-name" if cur_channel_id.is_some() => {
+                    text_field = Some(1);
+                    text_buf.clear();
+                }
+                b"programme" => {
+                    let ch = attr_str(e, b"channel").unwrap_or_default();
+                    let start = attr_str(e, b"start")
+                        .and_then(|s| parse_xmltv_time(&s))
+                        .unwrap_or(0);
+                    let stop = attr_str(e, b"stop")
+                        .and_then(|s| parse_xmltv_time(&s))
+                        .unwrap_or(start + 1800);
+                    if !ch.is_empty() && start > 0 && stop >= min_stop_ts {
+                        cur_prog = Some(EpgProgramme {
+                            channel_id: ch,
+                            start_ts: start,
+                            stop_ts: stop.max(start),
+                            title: gpui_kit::SharedString::default(),
+                            description: None,
+                            category: None,
+                        });
+                    } else {
+                        cur_prog = None;
+                    }
+                }
+                b"title" if cur_prog.is_some() => {
+                    text_field = Some(2);
+                    text_buf.clear();
+                }
+                b"desc" if cur_prog.is_some() => {
+                    text_field = Some(3);
+                    text_buf.clear();
+                }
+                b"category" if cur_prog.is_some() => {
+                    text_field = Some(4);
+                    text_buf.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if text_field.is_some() => {
+                let raw_txt = String::from_utf8_lossy(e.as_ref());
+                text_buf.push_str(&unescape_xml(&raw_txt));
+            }
+            Ok(Event::CData(ref e)) if text_field.is_some() => {
+                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::GeneralRef(ref e)) if text_field.is_some() => {
+                let ent = String::from_utf8_lossy(e.as_ref());
+                push_xml_entity(&mut text_buf, &ent);
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"channel" => {
+                    if let Some(id) = cur_channel_id.take() {
+                        let name = cur_channel_name.take().unwrap_or_else(|| id.clone());
+                        ins_ch.execute(params![
+                            source_id,
+                            id,
+                            norm_epg_key(&id),
+                            name,
+                            fold_vietnamese(&name),
+                        ])?;
+                        channel_count += 1;
+                    }
+                    text_field = None;
+                    text_buf.clear();
+                }
+                b"programme" => {
+                    if let Some(prog) = cur_prog.take()
+                        && !prog.title.is_empty()
+                    {
+                        ins_p.execute(params![
+                            source_id,
+                            prog.channel_id,
+                            norm_epg_key(&prog.channel_id),
+                            prog.start_ts,
+                            prog.stop_ts,
+                            prog.title.as_ref(),
+                            fold_vietnamese(&prog.title),
+                            prog.description,
+                            prog.category,
+                        ])?;
+                        kept_programmes += 1;
+                    }
+                    text_field = None;
+                    text_buf.clear();
+                }
+                b"display-name" | b"title" | b"desc" | b"category" => {
+                    if let Some(field) = text_field.take() {
+                        let text = text_buf.trim().to_string();
+                        if !text.is_empty() {
+                            match field {
+                                1 => {
+                                    if cur_channel_name.is_none() {
+                                        cur_channel_name = Some(text);
+                                    }
+                                }
+                                2 => {
+                                    if let Some(p) = &mut cur_prog
+                                        && p.title.is_empty()
+                                    {
+                                        p.title = text.into();
+                                    }
+                                }
+                                3 => {
+                                    if let Some(p) = &mut cur_prog
+                                        && p.description.is_none()
+                                    {
+                                        p.description = Some(text);
+                                    }
+                                }
+                                4 => {
+                                    if let Some(p) = &mut cur_prog
+                                        && p.category.is_none()
+                                    {
+                                        p.category = Some(text);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    text_buf.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(quick_xml::Error::Io(io_err)) => {
+                return Err(anyhow::anyhow!("XMLTV read error: {io_err}"));
+            }
+            Err(_) => break,
+            _ => {}
+        }
+    }
+
+    drop(ins_ch);
+    drop(ins_p);
+
+    if kept_programmes == 0 {
+        bail!("{}", crate::i18n::t("EPG source contains no programme data"));
+    }
+
+    tx.execute(
+        "UPDATE epg_sources SET updated_at = ?2, programme_count = ?3, last_error = NULL WHERE id = ?1",
+        params![source_id, now_ts, kept_programmes as i64],
+    )?;
+    Ok((channel_count, kept_programmes))
+}
 
 /// Decompresses single- or multi-member gzip bytes when the gzip magic header (`1f 8b`) is present,
 /// failing explicitly if the uncompressed payload exceeds `MAX_DECOMPRESSED_XMLTV_BYTES`.
@@ -1045,14 +1320,11 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
                     .stored_path
                     .as_deref()
                     .filter(|p| Path::new(p).is_file())
-                && let Ok(cached_bytes) = read_bounded_epg_file(Path::new(cached))
+                && let Ok(file) = std::fs::File::open(cached)
             {
                 let min_stop = now_unix() - PAST_RETENTION_SECS;
-                if let Ok(parsed) = parse_xmltv_bytes(&cached_bytes, min_stop)
-                    && !parsed.programmes.is_empty()
-                {
-                    let _ = save_parsed_epg(src.id, &parsed);
-                }
+                let mut conn = db().lock();
+                let _ = stream_xmltv_into_db(BufReader::new(file), &mut conn, src.id, min_stop);
             }
             let _ = db().lock().execute(
                 "UPDATE epg_sources SET last_error = ?2 WHERE id = ?1",
@@ -1063,8 +1335,12 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
     };
 
     let min_stop = now_unix() - PAST_RETENTION_SECS;
-    let parsed = match parse_xmltv_bytes(&bytes, min_stop) {
-        Ok(p) => p,
+    let stream_res = {
+        let mut conn = db().lock();
+        stream_xmltv_into_db(Cursor::new(&bytes), &mut conn, src.id, min_stop)
+    };
+    let (channel_count, kept) = match stream_res {
+        Ok(counts) => counts,
         Err(e) => {
             let _ = db().lock().execute(
                 "UPDATE epg_sources SET last_error = ?2 WHERE id = ?1",
@@ -1073,15 +1349,6 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
             return Err(e);
         }
     };
-
-    if parsed.programmes.is_empty() {
-        let msg = crate::i18n::t("EPG source contains no programme data").to_string();
-        let _ = db().lock().execute(
-            "UPDATE epg_sources SET last_error = ?2 WHERE id = ?1",
-            params![src.id, msg],
-        );
-        bail!("{msg}");
-    }
 
     // Only persist/overwrite the managed snapshot once we know the payload has valid EPG data
     let epg_dir = crate::store::epg_store_dir();
@@ -1104,10 +1371,12 @@ pub fn refresh_epg_source(src: &EpgSourceRecord) -> Result<EpgLoadSummary> {
         set_epg_stored_path(src.id, &saved.to_string_lossy());
     }
 
-    let kept = save_parsed_epg(src.id, &parsed)?;
+    drop(bytes);
+    crate::store::reclaim_memory();
+
     Ok(EpgLoadSummary {
         source_name: src.name.clone(),
-        channel_count: parsed.channels.len(),
+        channel_count,
         programme_count: kept,
     })
 }
@@ -1151,7 +1420,7 @@ pub fn import_epg_source(
             }
         });
 
-    // 1. Fetch/read and parse BEFORE saving to managed storage or registering in SQLite.
+    // 1. Fetch/read compressed/raw bytes (bounded by MAX_EPG_BYTES).
     let bytes = if is_local {
         read_bounded_epg_file(Path::new(trimmed))?
     } else {
@@ -1159,34 +1428,42 @@ pub fn import_epg_source(
             .with_context(|| format!("failed to fetch EPG {}", crate::http::redact_url(trimmed)))?
     };
 
+    // 2. Stream-parse directly into SQLite inside a single transaction (no full-file decompression
+    //    or Vec<EpgProgramme> in RAM). If the feed has 0 active programmes or exceeds safety limits,
+    //    the transaction rolls back and nothing is saved to SQLite or managed storage.
     let min_stop = now_unix() - PAST_RETENTION_SECS;
-    let parsed = parse_xmltv_bytes(&bytes, min_stop)?;
-    if parsed.programmes.is_empty() {
-        bail!(
-            "{}",
-            crate::i18n::t("EPG source contains no programme data (skipped)")
-        );
-    }
-
-    // 2. Payload is verified to contain EPG data — persist managed copy and index into SQLite.
+    let now_ts = now_unix();
     let epg_dir = crate::store::epg_store_dir();
-    let managed_path = if is_local {
-        let p = Path::new(trimmed);
-        let already_managed = std::fs::canonicalize(p)
+    let already_managed = is_local
+        && std::fs::canonicalize(Path::new(trimmed))
             .ok()
             .zip(std::fs::canonicalize(&epg_dir).ok())
             .is_some_and(|(cp, cd)| cp.starts_with(&cd));
-        if already_managed {
-            p.to_path_buf()
+
+    let (id, channel_count, kept) = {
+        let mut conn = db().lock();
+        let tx = conn.transaction()?;
+        let id = upsert_epg_source_in(&tx, &display, trimmed, is_local, offset_hours)?;
+        let mut cursor = Cursor::new(&bytes);
+        let head = cursor.fill_buf().context("failed to read XMLTV header")?;
+        let is_gz = head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b;
+        let (ch_count, prog_count) = if is_gz {
+            let gz = MultiGzDecoder::new(cursor);
+            let bounded = BoundedReader::new(gz, MAX_DECOMPRESSED_XMLTV_BYTES);
+            let xml_buf = BufReader::with_capacity(64 * 1024, bounded);
+            stream_xmltv_events_tx(xml_buf, &tx, id, min_stop, now_ts)?
         } else {
-            crate::store::save_managed_file(
-                &epg_dir,
-                trimmed,
-                &display,
-                epg_ext(trimmed, &bytes),
-                &bytes,
-            )?
-        }
+            let bounded = BoundedReader::new(cursor, MAX_DECOMPRESSED_XMLTV_BYTES);
+            let xml_buf = BufReader::with_capacity(64 * 1024, bounded);
+            stream_xmltv_events_tx(xml_buf, &tx, id, min_stop, now_ts)?
+        };
+        tx.commit()?;
+        (id, ch_count, prog_count)
+    };
+
+    // 3. Payload verified & indexed — persist managed copy and update stored_path/location.
+    let managed_path = if already_managed {
+        Path::new(trimmed).to_path_buf()
     } else {
         crate::store::save_managed_file(
             &epg_dir,
@@ -1197,18 +1474,21 @@ pub fn import_epg_source(
         )?
     };
     let managed_str = managed_path.to_string_lossy().into_owned();
-    let final_location = if is_local {
-        managed_str.clone()
+    if is_local && !already_managed {
+        let _ = db().lock().execute(
+            "UPDATE epg_sources SET location = ?2, stored_path = ?2 WHERE id = ?1",
+            params![id, managed_str],
+        );
     } else {
-        trimmed.to_string()
-    };
+        set_epg_stored_path(id, &managed_str);
+    }
 
-    let id = upsert_epg_source(&display, &final_location, is_local, offset_hours)?;
-    set_epg_stored_path(id, &managed_str);
-    let kept = save_parsed_epg(id, &parsed)?;
+    drop(bytes);
+    crate::store::reclaim_memory();
+
     Ok(EpgLoadSummary {
         source_name: display,
-        channel_count: parsed.channels.len(),
+        channel_count,
         programme_count: kept,
     })
 }
@@ -1762,6 +2042,56 @@ mod tests {
         let nn = now_next_for_channel_in(&conn, Some("vtv1"), "VTV1", now_ts, 0);
         assert!(nn.now.is_some());
         assert_eq!(nn.next.as_ref().map(|p| p.title.as_str()), Some("Upcoming Next"));
+    }
+
+    #[test]
+    fn test_streaming_xmltv_enforces_size_limit_and_rollback() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(EPG_TABLES).unwrap();
+        let sid = upsert_epg_source_in(&conn, "StreamEPG", "https://stream/epg.xml.gz", false, 0)
+            .unwrap();
+        let now_ts = parse_xmltv_time("20261223193000 +0700").unwrap();
+        let min_stop = now_ts - PAST_RETENTION_SECS;
+
+        let valid_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <channel id="vtv1"><display-name>VTV1</display-name></channel>
+  <programme start="20261223190000 +0700" stop="20261223200000 +0700" channel="vtv1">
+    <title>Thời sự 19h</title>
+  </programme>
+  <programme start="20261223200000 +0700" stop="20261223210000 +0700" channel="vtv1">
+    <title>Phim tối</title>
+  </programme>
+</tv>"#;
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(valid_xml.as_bytes()).unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let (ch_n, prog_n) =
+            stream_xmltv_into_db_with_limit(Cursor::new(&compressed), &mut conn, sid, min_stop, now_ts, MAX_DECOMPRESSED_XMLTV_BYTES)
+                .unwrap();
+        assert_eq!(ch_n, 1);
+        assert_eq!(prog_n, 2);
+
+        // Now stream a payload that exceeds a tiny limit (64 bytes): must error AND roll back,
+        // preserving the 2 existing programmes untouched!
+        let err = stream_xmltv_into_db_with_limit(
+            Cursor::new(&compressed),
+            &mut conn,
+            sid,
+            min_stop,
+            now_ts,
+            64,
+        );
+        assert!(err.is_err());
+        let count_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM epg_programmes WHERE source_id = ?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_after, 2);
     }
 }
 
