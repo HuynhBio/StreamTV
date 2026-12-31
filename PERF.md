@@ -1,0 +1,74 @@
+# StreamTV Performance & Size Ledger
+
+This ledger tracks every optimization experiment (kept or reverted) against the measured baseline for Windows (`x86_64`) and Linux (`x86_64`).
+
+## Quantitative Targets
+
+| Dimension | Baseline | Target |
+|---|---:|---|
+| Uncompressed `streamtv.exe` / `streamtv` | `26,022,912 B` (`24.82 MiB`) | `< 10 MB` (`6–8 MB`) |
+| Offline Windows `Setup.exe` / `.7z` / Linux `.deb` | `149,542,960 B` unpacked (`~55–60 MB` packed) | `< 10 MB` (`6.5–8.5 MB`), **no UPX** |
+| Startup, channel switch, search, EPG import | Measured per phase | `>= 2x` faster |
+| Steady-state playback RAM & CPU | Measured per phase | `>= 80%` reduction (`<= 20%` of baseline) |
+
+---
+
+## Baseline Measurements (2026-12-31)
+
+Measured on Windows `x86_64` prior to optimization work (`Task 1`):
+
+| Artifact / Metric | Baseline Value | Notes |
+|---|---:|---|
+| `target/release/streamtv.exe` | `26,022,912 B` (`24.82 MiB`) | GPUI + `gpui-kit` release binary (`lto = "thin"`, `opt-level = 3`) |
+| `third_party/mpv/libmpv-2.dll` | `121,789,952 B` (`116.15 MiB`) | Unstripped full desktop FFmpeg/libmpv build |
+| `third_party/vulkan/vulkan-1.dll` | `1,730,096 B` (`1.65 MiB`) | Bundled Vulkan loader |
+| Unpacked runtime total | `149,542,960 B` (`142.62 MiB`) | `streamtv.exe + libmpv-2.dll + vulkan-1.dll` |
+| Telemetry hooks (`src/perf.rs`) | `current_rss_bytes()`, `record_channel_switch_start()`, `finish_channel_switch_ms()` | 2-second `STREAMTV_PERF=1` heartbeat now logs `rss {:.1} MiB` |
+
+---
+
+## Experiment Ledger (Before / After)
+
+| Task | Experiment | Status | Binary (B) | `libmpv` / Package (B) | Startup / Switch | Search / EPG | Steady RAM & CPU | Notes |
+|---:|---|---|---:|---:|---|---|---|---|
+| 1 | Baseline telemetry & benchmark harness | Kept | `26,022,912` | `libmpv-2.dll`: `121,789,952` / `vulkan-1.dll`: `1,730,096` | `perf::record_channel_switch_start` / `finish_channel_switch_ms` ready | — | `perf::current_rss_bytes` + `rss MiB` heartbeat added | Added `scripts/bench-perf.ps1` & `scripts/bench-perf.sh` |
+| 2 | — | Pending | — | — | — | — | — | — |
+| 3 | — | Pending | — | — | — | — | — | — |
+| 4 | — | Pending | — | — | — | — | — | — |
+| 5 | — | Pending | — | — | — | — | — | — |
+| 6 | — | Pending | — | — | — | — | — | — |
+| 7 | — | Pending | — | — | — | — | — | — |
+| 8 | — | Pending | — | — | — | — | — | — |
+| 9 | — | Pending | — | — | — | — | — | — |
+| 10 | — | Pending | — | — | — | — | — | — |
+| 11 | — | Pending | — | — | — | — | — | — |
+
+---
+
+## How to Run Benchmarks
+
+### Windows (PowerShell)
+
+```powershell
+.\scripts\bench-perf.ps1
+# Or skip release rebuild if target\release\streamtv.exe is already current:
+.\scripts\bench-perf.ps1 -SkipBuild
+```
+
+### Linux (Bash)
+
+```bash
+./scripts/bench-perf.sh
+# Or skip release rebuild:
+./scripts/bench-perf.sh --skip-build
+```
+
+### Live Playback & Startup Telemetry
+
+```powershell
+$env:STREAMTV_PERF = "1"
+.\target\release\streamtv.exe
+```
+
+Emits `[startup] <ms> <phase>` marks and a 2-second `[perf]` heartbeat containing `mpv` FPS, UI frame handling time, render counts, and process `rss <MiB>`.
+
