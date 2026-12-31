@@ -37,12 +37,13 @@ impl VideoSurfaceView {
             }
             cx.notify();
         });
+        let native_surface = player.read(cx).native_surface_slot();
         Self {
             player,
             video_frame,
             surface_flags,
             mini_flag,
-            native_surface: Rc::new(RefCell::new(None)),
+            native_surface,
             _frame_sub,
         }
     }
@@ -52,12 +53,22 @@ impl VideoSurfaceView {
             return;
         }
         let (pip, preview) = self.surface_flags.get();
-        let (disabled, in_pip) = {
+        let (has_mpv, backend, disabled, in_pip) = {
             let pl = self.player.read(cx);
-            (pl.native_gpu_disabled(), pl.is_in_pip())
+            (
+                pl.mpv().is_some(),
+                pl.render_backend(),
+                pl.native_gpu_disabled(),
+                pl.is_in_pip(),
+            )
         };
-        if disabled {
+        if disabled || (has_mpv && backend == RenderBackend::Software) {
             *self.native_surface.borrow_mut() = None;
+            return;
+        }
+        // While PiP is open, PiP owns the single shared native child surface for the main Player.
+        let active_owner = pip || preview || !in_pip;
+        if !active_owner {
             return;
         }
         let reparent_err = if let Some(surf) = self.native_surface.borrow_mut().as_mut() {
@@ -74,25 +85,26 @@ impl VideoSurfaceView {
         };
         if let Some(err) = reparent_err {
             if let Some(msg) = err {
-                *self.native_surface.borrow_mut() = None;
                 self.player
-                    .update(cx, |pl, _| pl.record_native_surface_error(&msg));
+                    .update(cx, |pl, cx| pl.record_native_surface_error(&msg, cx));
             }
+            return;
+        }
+        // Do not allocate a second unattached child surface if `mpv` is already running.
+        if has_mpv {
             return;
         }
         match NativeVideoSurface::create_child(window) {
             Ok(surf) => {
-                if pip || preview || !in_pip {
-                    let wid = surf.wid();
-                    self.player
-                        .update(cx, |pl, _| pl.set_native_wid(Some(wid)));
-                }
+                let wid = surf.wid();
                 *self.native_surface.borrow_mut() = Some(surf);
+                self.player
+                    .update(cx, |pl, _| pl.set_native_wid(Some(wid)));
             }
             Err(e) => {
                 let msg = e.to_string();
                 self.player
-                    .update(cx, |pl, _| pl.record_native_surface_error(&msg));
+                    .update(cx, |pl, cx| pl.record_native_surface_error(&msg, cx));
             }
         }
     }
@@ -104,12 +116,13 @@ impl Render for VideoSurfaceView {
         let vf = self.video_frame.read(cx);
         let frame = vf.frame.clone();
         let auto_trim = vf.auto_trim;
-        let (mpv, vsize, backend, has_stream, has_error, in_pip) = {
+        let (mpv, vsize, backend, bound_wid, has_stream, has_error, in_pip) = {
             let pl = self.player.read(cx);
             (
                 pl.mpv(),
                 pl.video_size,
                 pl.render_backend(),
+                pl.bound_wid(),
                 pl.current.is_some(),
                 pl.error.is_some(),
                 pl.is_in_pip(),
@@ -128,15 +141,27 @@ impl Render for VideoSurfaceView {
         let img_corners = Corners::all(corner_r);
         let aspect_mode = aspect::Mode::parse(&store::settings_snapshot().aspect_mode);
         let scale = window.scale_factor();
-        let show_native = backend == RenderBackend::NativeGpu
-            && has_stream
-            && !has_error
-            && (pip || preview || !in_pip);
+        let active_owner = pip || preview || !in_pip;
+        let view_wid = self
+            .native_surface
+            .borrow()
+            .as_ref()
+            .map(NativeVideoSurface::wid);
+        let show_native = surface::should_show_native_surface(
+            backend,
+            bound_wid,
+            view_wid,
+            has_stream,
+            has_error,
+            active_owner,
+        );
         let native_surface = self.native_surface.clone();
 
         canvas(
             move |bounds, _, _| {
-                if let Some(surf) = native_surface.borrow_mut().as_mut() {
+                if active_owner
+                    && let Some(surf) = native_surface.borrow_mut().as_mut()
+                {
                     if show_native {
                         surf.set_bounds(
                             f32::from(bounds.origin.x),

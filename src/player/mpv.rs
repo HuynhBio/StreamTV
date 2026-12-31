@@ -622,9 +622,12 @@ impl Mpv {
             let init_h = InitHandle(h_raw);
             let h = init_h.0;
             for (k, v) in options {
-                let k = CString::new(*k)?;
-                let v = CString::new(*v)?;
-                (f.set_option_string)(h, k.as_ptr(), v.as_ptr());
+                let kc = CString::new(*k)?;
+                let vc = CString::new(*v)?;
+                let rc = (f.set_option_string)(h, kc.as_ptr(), vc.as_ptr());
+                if wid.is_some() && is_required_native_option(k) && rc < 0 {
+                    return Err(anyhow!("mpv option {k}={v} failed: {}", err_str(rc)));
+                }
             }
             if let Some(w) = wid {
                 let k = CString::new("wid")?;
@@ -835,15 +838,17 @@ impl Mpv {
                                 data: (&mut info as *mut RenderFrameInfo).cast(),
                             };
                             let info_result = (f.rc_get_info)(rc_ptr.ptr, info_param);
-                            let new_picture = if info_result >= 0 {
-                                info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT)
-                                    == FRAME_PRESENT
-                            } else {
-                                flags & RENDER_UPDATE_FRAME != 0
+                            let info_flags = (info_result >= 0).then_some(info.flags);
+                            let new_picture = match info_flags {
+                                Some(f) => {
+                                    f & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT)
+                                        == FRAME_PRESENT
+                                }
+                                None => flags & RENDER_UPDATE_FRAME != 0,
                             };
                             let presented = r.presented_frames.load(Ordering::Relaxed);
                             if should_skip_sw_frame(
-                                new_picture,
+                                info_flags,
                                 forced,
                                 (w, h) == last_size,
                                 presented,
@@ -996,6 +1001,12 @@ impl Mpv {
         let mut w = self.render.wake.lock();
         *w = true;
         self.render.cv.notify_one();
+    }
+
+    /// Resets the presented frame counter on channel switch or stop so the next
+    /// stream's initial frame is never skipped by repeat suppression.
+    pub fn reset_presented_frames(&self) {
+        self.render.presented_frames.store(0, Ordering::Relaxed);
     }
 
     pub fn take_frame(&self) -> Option<VideoFrame> {
@@ -1236,14 +1247,30 @@ pub(crate) fn mask_alpha_opaque_in_place(buf: &mut [u8]) {
     }
 }
 
+/// Returns `true` for native GPU options whose `mpv_set_option_string` errors must
+/// trigger automatic fallback to `"sw"`.
+pub(crate) fn is_required_native_option(key: &str) -> bool {
+    matches!(key, "vo" | "gpu-context" | "hwdec" | "wid")
+}
+
 /// Returns `true` when `sw` rendering can skip rasterizing and pushing a duplicate frame.
+///
+/// Only skips when `mpv_render_context_get_info` succeeded, `FRAME_REDRAW` is clear,
+/// and the frame is either a repeat (`FRAME_REPEAT`) or empty (`flags == 0`). Never skips
+/// the first frame after init/reset, forced redraws, or size changes.
 pub(crate) fn should_skip_sw_frame(
-    new_picture: bool,
+    info_flags: Option<u64>,
     forced: bool,
     same_size: bool,
     presented_frames: u64,
 ) -> bool {
-    !new_picture && !forced && same_size && presented_frames > 0
+    let Some(flags) = info_flags else {
+        return false;
+    };
+    if forced || !same_size || presented_frames == 0 || flags & FRAME_REDRAW != 0 {
+        return false;
+    }
+    flags & FRAME_REPEAT != 0 || flags == 0
 }
 
 #[cfg(test)]
@@ -1261,12 +1288,45 @@ mod tests {
     }
 
     #[test]
-    fn skip_sw_frame_only_skips_unchanged_repeat_after_first_frame() {
-        assert!(!should_skip_sw_frame(true, false, true, 1));
-        assert!(!should_skip_sw_frame(false, true, true, 5));
-        assert!(!should_skip_sw_frame(false, false, false, 5));
-        assert!(!should_skip_sw_frame(false, false, true, 0));
-        assert!(should_skip_sw_frame(false, false, true, 5));
+    fn skip_sw_frame_never_suppresses_redraw_and_skips_unchanged_repeat() {
+        // New picture must render.
+        assert!(!should_skip_sw_frame(Some(FRAME_PRESENT), false, true, 5));
+        // Redraw must NEVER be skipped, even combined with PRESENT or REPEAT.
+        assert!(!should_skip_sw_frame(Some(FRAME_REDRAW), false, true, 5));
+        assert!(!should_skip_sw_frame(
+            Some(FRAME_PRESENT | FRAME_REDRAW),
+            false,
+            true,
+            5
+        ));
+        assert!(!should_skip_sw_frame(
+            Some(FRAME_REPEAT | FRAME_REDRAW),
+            false,
+            true,
+            5
+        ));
+        // Repeat or empty flags after first frame at same size may skip.
+        assert!(should_skip_sw_frame(Some(FRAME_REPEAT), false, true, 5));
+        assert!(should_skip_sw_frame(
+            Some(FRAME_PRESENT | FRAME_REPEAT),
+            false,
+            true,
+            5
+        ));
+        assert!(should_skip_sw_frame(Some(0), false, true, 5));
+        // Forced, size change, first frame, or missing frame info must render.
+        assert!(!should_skip_sw_frame(Some(FRAME_REPEAT), true, true, 5));
+        assert!(!should_skip_sw_frame(Some(FRAME_REPEAT), false, false, 5));
+        assert!(!should_skip_sw_frame(Some(FRAME_REPEAT), false, true, 0));
+        assert!(!should_skip_sw_frame(None, false, true, 5));
+    }
+
+    #[test]
+    fn required_native_options_cover_gpu_surface_contract() {
+        for key in ["vo", "gpu-context", "hwdec", "wid"] {
+            assert!(is_required_native_option(key), "{key}");
+        }
+        assert!(!is_required_native_option("osc"));
     }
 }
 

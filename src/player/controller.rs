@@ -2,7 +2,7 @@
 //! `LastPlay` persistence, AceStream session lifecycle, `track-list` control, and frame delivery.
 use super::mpv::{Mpv, MpvEvent, PropValue};
 use super::proxy;
-use super::surface::{self, RenderBackend};
+use super::surface::{self, NativeVideoSurface, RenderBackend};
 use crate::i18n::{t as translate, tf};
 use crate::iptv::acestream::{self, AceSession};
 use crate::iptv::m3u::{DrmScheme, StreamKind, resolve_multicast_url};
@@ -12,6 +12,8 @@ use crate::iptv::store::{
 use crate::store;
 use crate::ui::{blocking, toast};
 use gpui_kit::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -271,7 +273,9 @@ impl VideoFrameState {
 pub struct Player {
     mpv: Option<Arc<Mpv>>,
     render_backend: RenderBackend,
+    native_surface: Rc<RefCell<Option<NativeVideoSurface>>>,
     native_wid: Option<i64>,
+    bound_wid: Option<i64>,
     native_gpu_disabled: bool,
     pub init_error: Option<String>,
     pub current: Option<StreamTarget>,
@@ -340,7 +344,9 @@ impl Player {
         Self {
             mpv: None,
             render_backend: RenderBackend::Software,
+            native_surface: Rc::new(RefCell::new(None)),
             native_wid: None,
+            bound_wid: None,
             native_gpu_disabled: false,
             init_error: None,
             current: None,
@@ -390,6 +396,18 @@ impl Player {
         self.render_backend
     }
 
+    /// Returns the single shared native child surface slot owned by this `Player`.
+    /// Sharing one slot lets PiP reparent the active `NativeGpu` surface cleanly instead
+    /// of creating an unattached second child window.
+    pub fn native_surface_slot(&self) -> Rc<RefCell<Option<NativeVideoSurface>>> {
+        self.native_surface.clone()
+    }
+
+    /// Returns the OS `wid` currently bound to the live `libmpv` instance, if any.
+    pub fn bound_wid(&self) -> Option<i64> {
+        self.bound_wid
+    }
+
     /// Returns `true` after native GPU surface creation or init failed and fell back to `"sw"`.
     pub fn native_gpu_disabled(&self) -> bool {
         self.native_gpu_disabled
@@ -403,12 +421,38 @@ impl Player {
     }
 
     /// Records a native surface error and latches automatic fallback to `"sw"`.
-    pub fn record_native_surface_error(&mut self, reason: &str) {
+    ///
+    /// If `libmpv` is already running in `NativeGpu` mode, tears it down *before*
+    /// dropping the child surface (so `vo=gpu` never points at a destroyed `wid`) and
+    /// schedules an automatic restart of the active stream in `"sw"` mode.
+    pub fn record_native_surface_error(&mut self, reason: &str, cx: &mut Context<Self>) {
+        let should_restart = surface::needs_software_restart(
+            self.render_backend,
+            self.mpv.is_some(),
+            self.current.is_some(),
+        );
+        if self.render_backend == RenderBackend::NativeGpu {
+            // Drop `libmpv` before destroying the native child surface handle.
+            self.mpv = None;
+            self._event_task = None;
+        }
         self.render_backend = surface::select_render_backend(true, Err(anyhow::anyhow!("{reason}")));
+        self.bound_wid = None;
         self.native_wid = None;
         self.native_gpu_disabled = true;
+        *self.native_surface.borrow_mut() = None;
         if crate::perf::on() {
             eprintln!("[mpv] native GPU surface unavailable ({reason}); falling back to sw");
+        }
+        if should_restart {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |p, cx| {
+                    if let Some(target) = p.current.clone() {
+                        p.play_target(target, cx);
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -545,6 +589,7 @@ impl Player {
             (!self.native_gpu_disabled && surface::native_gpu_requested())
                 .then_some(self.native_wid)
                 .flatten();
+        let mut bound_wid = None;
         if let Some(wid) = native_candidate {
             let mut gpu_opts = base_opts.clone();
             gpu_opts.push(("vo", "gpu"));
@@ -558,15 +603,17 @@ impl Player {
             }) {
                 Ok(m) => {
                     self.render_backend = surface::select_render_backend(true, Ok(()));
+                    bound_wid = Some(wid);
                     init_res = Some(Ok(m));
                 }
                 Err(e) => {
-                    self.record_native_surface_error(&e.to_string());
+                    self.record_native_surface_error(&e.to_string(), cx);
                 }
             }
         }
         let init_res = init_res.unwrap_or_else(|| {
             self.render_backend = RenderBackend::Software;
+            bound_wid = None;
             let mut sw_opts = base_opts;
             sw_opts.push(("vo", "libmpv"));
             sw_opts.push((
@@ -580,6 +627,7 @@ impl Player {
         match init_res {
             Ok(m) => {
                 self.render_backend = m.backend();
+                self.bound_wid = bound_wid;
                 self.init_error = None;
                 self.timeshift_cache_active = false;
                 self.mpv = Some(m.clone());
@@ -819,6 +867,7 @@ impl Player {
         let Some(mpv) = self.ensure_mpv(cx) else {
             return;
         };
+        mpv.reset_presented_frames();
         self.apply_adaptive_cache(false);
         self.load_serial = self.load_serial.wrapping_add(1);
         let serial = self.load_serial;
@@ -1196,6 +1245,7 @@ impl Player {
         self.watchdog = None;
         self.stop_active_ace();
         if let Some(mpv) = &self.mpv {
+            mpv.reset_presented_frames();
             let _ = mpv.command(&["stop"]);
         }
         self.current = None;
@@ -1289,6 +1339,7 @@ impl Player {
             );
             mpv.set("deinterlace", if s.deinterlace { "yes" } else { "no" });
             mpv.set("af", eq_filter(&s.eq_preset));
+            mpv.redraw();
         }
     }
 
@@ -1296,6 +1347,7 @@ impl Player {
         self.rotation = (self.rotation + 90) % 360;
         if let Some(mpv) = &self.mpv {
             mpv.set("video-rotate", &self.rotation.to_string());
+            mpv.redraw();
         }
     }
 

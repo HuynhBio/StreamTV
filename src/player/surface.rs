@@ -99,6 +99,34 @@ pub fn native_gpu_context() -> &'static str {
     }
 }
 
+/// Returns `true` only when a view should hide GPUI's software image canvas and display
+/// the shared native child surface owned by `Player`.
+pub fn should_show_native_surface(
+    backend: RenderBackend,
+    bound_wid: Option<i64>,
+    view_wid: Option<i64>,
+    has_stream: bool,
+    has_error: bool,
+    visible_in_window: bool,
+) -> bool {
+    backend == RenderBackend::NativeGpu
+        && bound_wid.is_some()
+        && bound_wid == view_wid
+        && has_stream
+        && !has_error
+        && visible_in_window
+}
+
+/// Returns `true` when falling back from a failed native GPU surface requires tearing
+/// down the live `libmpv` instance and restarting the active stream in `"sw"` mode.
+pub fn needs_software_restart(
+    backend: RenderBackend,
+    has_mpv: bool,
+    has_stream: bool,
+) -> bool {
+    backend == RenderBackend::NativeGpu && has_mpv && has_stream
+}
+
 /// Cached physical-pixel bounds for a native child video surface.
 ///
 /// Calling [`Self::update`] suppresses redundant OS move/resize calls when the
@@ -229,6 +257,8 @@ impl NativeVideoSurface {
 #[cfg(windows)]
 struct PlatformSurface {
     raw_hwnd: isize,
+    // Win32 child HWNDs must be reparented/destroyed on the creating UI thread.
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
 
 #[cfg(windows)]
@@ -280,6 +310,7 @@ impl PlatformSurface {
         }
         Ok(Self {
             raw_hwnd: child.0 as isize,
+            _not_send_sync: std::marker::PhantomData,
         })
     }
 
@@ -376,7 +407,8 @@ impl PlatformSurface {
         let aux = CreateWindowAux::new()
             .background_pixel(screen.black_pixel)
             .event_mask(EventMask::NO_EVENT);
-        // `depth = 0` matches X11 `CopyFromParent` (`COPY_DEPTH_FROM_PARENT`).
+        // Both `depth = 0` (`CopyDepthFromParent`) and `visual = 0` (`CopyFromParent`)
+        // inherit the parent window's exact depth/visual (e.g. 32-bit ARGB), avoiding `BadMatch`.
         conn.create_window(
             0,
             window,
@@ -387,7 +419,7 @@ impl PlatformSurface {
             1,
             0,
             WindowClass::INPUT_OUTPUT,
-            screen.root_visual,
+            0,
             &aux,
         )?
         .check()?;
@@ -525,5 +557,45 @@ mod tests {
         assert_eq!(hwdec_option(RenderBackend::NativeGpu, true), "d3d11va");
         #[cfg(not(windows))]
         assert_eq!(hwdec_option(RenderBackend::NativeGpu, true), "auto-safe");
+    }
+
+    #[test]
+    fn test_native_surface_ownership_and_restart_guards() {
+        // PiP with an unattached/different wid must never set show_native = true.
+        assert!(!should_show_native_surface(
+            RenderBackend::NativeGpu,
+            Some(100),
+            Some(200),
+            true,
+            false,
+            true
+        ));
+        assert!(!should_show_native_surface(
+            RenderBackend::NativeGpu,
+            Some(100),
+            None,
+            true,
+            false,
+            true
+        ));
+        assert!(should_show_native_surface(
+            RenderBackend::NativeGpu,
+            Some(100),
+            Some(100),
+            true,
+            false,
+            true
+        ));
+        assert!(!should_show_native_surface(
+            RenderBackend::Software,
+            Some(100),
+            Some(100),
+            true,
+            false,
+            true
+        ));
+        assert!(needs_software_restart(RenderBackend::NativeGpu, true, true));
+        assert!(!needs_software_restart(RenderBackend::NativeGpu, true, false));
+        assert!(!needs_software_restart(RenderBackend::Software, true, true));
     }
 }
