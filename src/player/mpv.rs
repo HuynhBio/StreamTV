@@ -378,6 +378,21 @@ pub fn available() -> bool {
     lib().is_ok()
 }
 
+/// Pre-loads `libmpv` on a lightweight background thread at most once so the first
+/// channel zap avoids synchronous DLL loading on the UI thread.
+pub fn prewarm_library_async() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mpv-prewarm".into())
+        .spawn(|| {
+            let _ = lib();
+            crate::perf::mark("mpv prewarmed");
+        });
+}
+
 #[derive(Clone, Debug)]
 pub enum MpvEvent {
     FileLoaded,

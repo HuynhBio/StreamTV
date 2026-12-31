@@ -156,6 +156,7 @@ fn main() {
             .expect("failed to open window");
             perf::mark("window open");
             ui::app_icon::apply(cx);
+            player::mpv::prewarm_library_async();
 
             // Initialize SQLite and run schema migrations off the UI thread after window creation.
             cx.spawn(async move |cx| {

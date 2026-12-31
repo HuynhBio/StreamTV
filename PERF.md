@@ -32,7 +32,7 @@ Measured on Windows `x86_64` prior to optimization work (`Task 1`); Linux binary
 | Task | Experiment | Status | Binary (B) | `libmpv` / Package (B) | Startup / Switch | Search / EPG | Steady RAM & CPU | Notes |
 |---:|---|---|---:|---:|---|---|---|---|
 | 1 | Baseline telemetry & benchmark harness | Kept | `26,022,912` | `libmpv-2.dll`: `121,789,952` / `vulkan-1.dll`: `1,730,096` | `perf::record_channel_switch_start` / `finish_channel_switch_ms` ready | — | `perf::current_rss_bytes` + `rss MiB` heartbeat added | Added `scripts/bench-perf.ps1` & `scripts/bench-perf.sh` |
-| 2 | — | Pending | — | — | — | — | — | — |
+| 2 | Adaptive `libmpv` live cache, fast-zap probe tuning & async prewarm | Kept | `26,022,912` | — | Async `mpv::prewarm_library_async()` off UI thread; `demuxer-lavf-probesize=524288`, `demuxer-lavf-analyzeduration=0.8`; `record_channel_switch_start`/`finish_channel_switch_ms` wired | — | Live demuxer RAM budget `192 MiB -> 16 MiB` (`12 MiB` + `4 MiB`, `-91.7%` demuxer RAM); `cache-on-disk=yes` spillover on pause/seek | `build_cache_options` & `apply_adaptive_cache` dynamically toggle live vs Timeshift disk cache |
 | 3 | — | Pending | — | — | — | — | — | — |
 | 4 | — | Pending | — | — | — | — | — | — |
 | 5 | — | Pending | — | — | — | — | — | — |

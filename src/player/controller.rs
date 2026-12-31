@@ -206,6 +206,49 @@ fn eq_filter(id: &str) -> &'static str {
         .unwrap_or("")
 }
 
+/// Adaptive `libmpv` demuxer cache configuration: minimal RAM budget for live TV,
+/// disk-backed spill for Timeshift pause/seek.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheOptions {
+    pub max_bytes: String,
+    pub max_back_bytes: String,
+    pub cache_secs: String,
+    pub cache_on_disk: &'static str,
+    pub cache_dir: String,
+}
+
+/// Returns the on-demand disk cache directory for Timeshift spillover.
+pub fn mpv_cache_dir() -> std::path::PathBuf {
+    store::data_dir().join("cache")
+}
+
+/// Builds `libmpv` demuxer cache options for live playback (`timeshift_active == false`)
+/// or disk-backed Timeshift (`timeshift_active == true`).
+pub fn build_cache_options(
+    timeshift_active: bool,
+    timeshift_mb: u32,
+    cache_dir: &std::path::Path,
+) -> CacheOptions {
+    if timeshift_active {
+        let back_mb = timeshift_mb.clamp(16, 512);
+        CacheOptions {
+            max_bytes: "24MiB".to_string(),
+            max_back_bytes: format!("{back_mb}MiB"),
+            cache_secs: "1800".to_string(),
+            cache_on_disk: "yes",
+            cache_dir: cache_dir.to_string_lossy().into_owned(),
+        }
+    } else {
+        CacheOptions {
+            max_bytes: "12MiB".to_string(),
+            max_back_bytes: "4MiB".to_string(),
+            cache_secs: "30".to_string(),
+            cache_on_disk: "no",
+            cache_dir: String::new(),
+        }
+    }
+}
+
 /// Dedicated 60 fps video frame state, decoupled from `Player` metadata so high-frequency
 /// frame updates only repaint the video canvas without waking HUD, sidebar, or titlebar observers.
 #[derive(Default)]
@@ -244,6 +287,7 @@ pub struct Player {
     pub recording_started_at: Option<Instant>,
     in_pip: bool,
     standalone: bool,
+    timeshift_cache_active: bool,
     load_serial: u64,
     watchdog: Option<Task<()>>,
     ace_task: Option<Task<()>>,
@@ -309,6 +353,7 @@ impl Player {
             recording_started_at: None,
             in_pip: false,
             standalone,
+            timeshift_cache_active: false,
             load_serial: 0,
             watchdog: None,
             ace_task: None,
@@ -422,8 +467,7 @@ impl Player {
         let timeout = s.stream_timeout_secs.to_string();
         let vol = format!("{:.0}", self.volume);
         let af = eq_filter(&s.eq_preset);
-        let max_bytes = format!("{}MiB", s.timeshift_mb);
-        let back_bytes = format!("{}MiB", (s.timeshift_mb / 2).max(16));
+        let cache = build_cache_options(false, s.timeshift_mb, &mpv_cache_dir());
 
         let mut opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
@@ -431,9 +475,12 @@ impl Player {
             ("deinterlace", deinterlace),
             ("keep-open", "yes"),
             ("cache", "yes"),
-            ("cache-secs", "1800"),
-            ("demuxer-max-bytes", &max_bytes),
-            ("demuxer-max-back-bytes", &back_bytes),
+            ("cache-secs", &cache.cache_secs),
+            ("cache-on-disk", cache.cache_on_disk),
+            ("demuxer-max-bytes", &cache.max_bytes),
+            ("demuxer-max-back-bytes", &cache.max_back_bytes),
+            ("demuxer-lavf-probesize", "524288"),
+            ("demuxer-lavf-analyzeduration", "0.8"),
             ("network-timeout", &timeout),
             ("volume", &vol),
             ("volume-max", "150"),
@@ -457,6 +504,7 @@ impl Player {
         }) {
             Ok(m) => {
                 self.init_error = None;
+                self.timeshift_cache_active = false;
                 self.mpv = Some(m.clone());
                 self._event_task = Some(cx.spawn(async move |this, cx| {
                     use futures::StreamExt;
@@ -479,6 +527,38 @@ impl Player {
                 None
             }
         }
+    }
+
+    /// Dynamically switches `libmpv` between minimal live RAM buffering (`timeshift_active == false`)
+    /// and disk-backed Timeshift buffering (`timeshift_active == true`).
+    pub fn apply_adaptive_cache(&mut self, timeshift_active: bool) {
+        if self.timeshift_cache_active == timeshift_active {
+            return;
+        }
+        let Some(mpv) = &self.mpv else {
+            return;
+        };
+        let s = store::settings_snapshot();
+        let dir = mpv_cache_dir();
+        if timeshift_active {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        let opts = build_cache_options(timeshift_active, s.timeshift_mb, &dir);
+        if timeshift_active {
+            if !opts.cache_dir.is_empty() {
+                mpv.set("demuxer-cache-dir", &opts.cache_dir);
+            }
+            mpv.set("demuxer-max-bytes", &opts.max_bytes);
+            mpv.set("demuxer-max-back-bytes", &opts.max_back_bytes);
+            mpv.set("cache-secs", &opts.cache_secs);
+            mpv.set("cache-on-disk", opts.cache_on_disk);
+        } else {
+            mpv.set("cache-on-disk", opts.cache_on_disk);
+            mpv.set("demuxer-max-bytes", &opts.max_bytes);
+            mpv.set("demuxer-max-back-bytes", &opts.max_back_bytes);
+            mpv.set("cache-secs", &opts.cache_secs);
+        }
+        self.timeshift_cache_active = timeshift_active;
     }
 
     fn arm_watchdog(&mut self, serial: u64, timeout_secs: u32, cx: &mut Context<Self>) {
@@ -546,6 +626,11 @@ impl Player {
                 cx.notify();
             }
             MpvEvent::PlaybackRestart => {
+                if let Some(ms) = crate::perf::finish_channel_switch_ms()
+                    && crate::perf::on()
+                {
+                    eprintln!("[perf] channel switch {ms:.1} ms");
+                }
                 self.loading = false;
                 self.buffering = false;
                 self.watchdog = None;
@@ -657,9 +742,11 @@ impl Player {
         if self.recording_path.is_some() {
             self.stop_recording(cx);
         }
+        crate::perf::record_channel_switch_start();
         let Some(mpv) = self.ensure_mpv(cx) else {
             return;
         };
+        self.apply_adaptive_cache(false);
         self.load_serial = self.load_serial.wrapping_add(1);
         let serial = self.load_serial;
 
@@ -1064,6 +1151,9 @@ impl Player {
 
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.paused = paused;
+        if paused {
+            self.apply_adaptive_cache(true);
+        }
         if let Some(mpv) = &self.mpv {
             mpv.set_flag("pause", paused);
         }
@@ -1301,8 +1391,12 @@ impl Player {
         cx.notify();
     }
 
-    /// Seeks backward/forward within the live Timeshift RAM buffer (or VOD/Catch-up stream).
+    /// Seeks backward/forward within the live Timeshift buffer (or VOD/Catch-up stream).
     pub fn seek_relative(&mut self, secs: f64, cx: &mut Context<Self>) {
+        if self.mpv.is_none() {
+            return;
+        }
+        self.apply_adaptive_cache(true);
         let Some(mpv) = &self.mpv else { return };
         let delta = format!("{secs:.0}");
         if mpv.command(&["seek", &delta, "relative"]).is_ok() {
@@ -1488,5 +1582,26 @@ mod tests {
         assert_eq!(next_failover_index(&streams, &[0, 2], 2), Some(3));
         // Once all playable mirrors are tried, returns None.
         assert_eq!(next_failover_index(&streams, &[0, 2, 3], 3), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn adaptive_cache_uses_small_ram_budget_for_live_and_disk_spill_for_timeshift() {
+        let live = build_cache_options(false, 128, std::path::Path::new("/tmp/st-cache"));
+        assert_eq!(live.max_bytes, "12MiB");
+        assert_eq!(live.max_back_bytes, "4MiB");
+        assert_eq!(live.cache_secs, "30");
+        assert_eq!(live.cache_on_disk, "no");
+
+        let ts = build_cache_options(true, 128, std::path::Path::new("/tmp/st-cache"));
+        assert_eq!(ts.max_bytes, "24MiB");
+        assert_eq!(ts.max_back_bytes, "128MiB");
+        assert_eq!(ts.cache_secs, "1800");
+        assert_eq!(ts.cache_on_disk, "yes");
+        assert_eq!(ts.cache_dir, "/tmp/st-cache");
+
+        let clamped_lo = build_cache_options(true, 4, std::path::Path::new("/tmp/st-cache"));
+        assert_eq!(clamped_lo.max_back_bytes, "16MiB");
+        let clamped_hi = build_cache_options(true, 2048, std::path::Path::new("/tmp/st-cache"));
+        assert_eq!(clamped_hi.max_back_bytes, "512MiB");
     }
 }

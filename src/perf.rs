@@ -11,7 +11,6 @@ pub static VIEW_RENDERS: AtomicU64 = AtomicU64::new(0);
 pub static APP_RENDERS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 static START: OnceLock<Instant> = OnceLock::new();
-#[cfg_attr(not(test), expect(dead_code, reason = "wired into player switch path in later task"))]
 static SWITCH_START_NS: AtomicU64 = AtomicU64::new(0);
 
 pub fn on() -> bool {
@@ -24,7 +23,6 @@ pub fn add(c: &AtomicU64, v: u64) {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired into player switch path in later task"))]
 fn monotonic_nanos() -> u64 {
     let start = START.get_or_init(Instant::now);
     u64::try_from(start.elapsed().as_nanos())
@@ -33,13 +31,11 @@ fn monotonic_nanos() -> u64 {
 }
 
 /// Records the start timestamp of a channel switch for latency measurement.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired into player switch path in later task"))]
 pub fn record_channel_switch_start() {
     SWITCH_START_NS.store(monotonic_nanos(), Ordering::Relaxed);
 }
 
 /// Completes the active channel-switch measurement and returns elapsed milliseconds.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired into player switch path in later task"))]
 pub fn finish_channel_switch_ms() -> Option<f64> {
     let start_ns = SWITCH_START_NS.swap(0, Ordering::Relaxed);
     if start_ns == 0 {
