@@ -3,7 +3,7 @@ pkgname=streamtv
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Lightweight GPU-accelerated IPTV desktop player built with Rust, GPUI, and libmpv"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://github.com/HuynhBio/StreamTV"
 license=('GPL-3.0-or-later')
 depends=('mpv' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libxcb')
@@ -17,8 +17,10 @@ sha256sums=()
 
 build() {
   cd "${startdir}/../.."
-  export RUSTUP_TOOLCHAIN=stable
-  cargo build --release --locked
+  if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    export RUSTUP_TOOLCHAIN=stable
+    cargo build --release --locked
+  fi
 }
 
 package() {

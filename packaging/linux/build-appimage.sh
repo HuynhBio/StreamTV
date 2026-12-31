@@ -38,7 +38,13 @@ exec "$HERE/usr/bin/streamtv" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
-OUT="$ROOT/dist/StreamTV-${VERSION}-x86_64.AppImage"
-ARCH=x86_64 appimagetool "$APPDIR" "$OUT"
-echo "AppImage ready: $OUT"
+UNAME_ARCH="$(uname -m)"
+OUT="$ROOT/dist/StreamTV-${VERSION}-${UNAME_ARCH}.AppImage"
+ARCH="${UNAME_ARCH}" appimagetool "$APPDIR" "$OUT"
+APP_BYTES=$(stat -c%s "$OUT")
+echo "AppImage ready: $OUT (${APP_BYTES} B)"
+if [ "$APP_BYTES" -ge "$MAX_BYTES" ]; then
+  echo "ERROR: AppImage (${APP_BYTES} B) exceeds 10 MiB budget" >&2
+  exit 1
+fi
 

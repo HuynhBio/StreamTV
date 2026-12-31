@@ -80,11 +80,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev pkg-config xz-utils dpkg-dev
+            libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev pkg-config xz-utils dpkg-dev rpm
 
-      - name: Build Linux binary, portable .tar.xz & .deb
+      - name: Build Linux binary, portable .tar.xz, .deb & .rpm
         run: |
-          chmod +x scripts/build-linux.sh packaging/linux/build-deb.sh packaging/linux/build-appimage.sh
+          chmod +x scripts/build-linux.sh packaging/linux/build-deb.sh packaging/linux/build-rpm.sh packaging/linux/build-appimage.sh
           VER="${{ github.event.inputs.version }}"
           if [ -z "$VER" ] && [ "${{ github.ref_type }}" = "tag" ]; then
             VER="${{ github.ref_name#v }}"
@@ -102,5 +102,8 @@ jobs:
             dist/streamtv-*-linux-*
             dist/StreamTV-*-linux-*.tar.xz
             dist/streamtv_*_*.deb
+            dist/streamtv-*.rpm
+            dist/streamtv-*.pkg.tar.*
             dist/StreamTV-*-*.AppImage
             dist/SHA256SUMS-linux.txt
+
