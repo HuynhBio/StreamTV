@@ -7,15 +7,15 @@ This ledger tracks every optimization experiment (kept or reverted) against the 
 | Dimension | Baseline | Target |
 |---|---:|---|
 | Uncompressed `streamtv.exe` / `streamtv` | `26,022,912 B` (`24.82 MiB`) | `< 10 MB` (`6–8 MB`) |
-| Offline Windows `Setup.exe` / `.7z` / Linux `.deb` | `149,542,960 B` unpacked (`~55–60 MB` packed) | `< 10 MB` (`6.5–8.5 MB`), **no UPX** |
-| Startup, channel switch, search, EPG import | Measured per phase | `>= 2x` faster |
-| Steady-state playback RAM & CPU | Measured per phase | `>= 80%` reduction (`<= 20%` of baseline) |
+| Offline Windows `Setup.exe` / `.7z` / Linux `.deb` | `149,542,960 B` unpacked (packed build pending) | `< 10 MB` (`6.5–8.5 MB`), **no UPX** |
+| Startup, channel switch, search, EPG import | Captured per phase | `>= 2x` faster |
+| Steady-state playback RAM & CPU | Captured per phase | `>= 80%` reduction (`<= 20%` of baseline) |
 
 ---
 
 ## Baseline Measurements (2026-12-31)
 
-Measured on Windows `x86_64` prior to optimization work (`Task 1`):
+Measured on Windows `x86_64` prior to optimization work (`Task 1`); Linux binary/package sizes and runtime latency, steady-state RAM, and CPU baselines are captured on Linux and during each phase's benchmark run:
 
 | Artifact / Metric | Baseline Value | Notes |
 |---|---:|---|
