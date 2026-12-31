@@ -240,6 +240,7 @@ pub fn import_json_file(path: &Path) -> Result<RestoreSummary> {
         let mut conn = store::db().lock();
         restore_backup_into(&mut conn, &backup)?
     };
+    iptv_store::invalidate_catalog_index();
     let imported_settings = backup.settings;
     store::update_settings(|s| {
         *s = merge_safe_settings(s, &imported_settings);

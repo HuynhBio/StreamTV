@@ -53,7 +53,7 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = "symbols"
+strip = true
 
 [profile.dev]
 opt-level = 1

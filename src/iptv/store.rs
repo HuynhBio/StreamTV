@@ -390,26 +390,34 @@ pub fn set_source_error(source_id: i64, err: &str) -> Result<()> {
 }
 
 pub fn set_source_enabled(source_id: i64, enabled: bool) -> Result<usize> {
-    let mut conn = db().lock();
-    let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE sources SET enabled = ?2 WHERE id = ?1",
-        params![source_id, enabled as i32],
-    )?;
-    let total = rebuild_channels_tx(&tx)?;
-    tx.commit()?;
+    let total = {
+        let mut conn = db().lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE sources SET enabled = ?2 WHERE id = ?1",
+            params![source_id, enabled as i32],
+        )?;
+        let total = rebuild_channels_tx(&tx)?;
+        tx.commit()?;
+        total
+    };
+    invalidate_catalog_index();
     Ok(total)
 }
 
 pub fn set_source_mode(source_id: i64, mode: SourceMode) -> Result<usize> {
-    let mut conn = db().lock();
-    let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE sources SET mode = ?2 WHERE id = ?1",
-        params![source_id, mode.as_str()],
-    )?;
-    let total = rebuild_channels_tx(&tx)?;
-    tx.commit()?;
+    let total = {
+        let mut conn = db().lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE sources SET mode = ?2 WHERE id = ?1",
+            params![source_id, mode.as_str()],
+        )?;
+        let total = rebuild_channels_tx(&tx)?;
+        tx.commit()?;
+        total
+    };
+    invalidate_catalog_index();
     Ok(total)
 }
 
@@ -423,25 +431,29 @@ pub fn update_source_meta(
     let is_remote = url::Url::parse(loc)
         .ok()
         .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
-    let mut conn = db().lock();
-    let tx = conn.transaction()?;
-    let prev_loc: Option<String> = tx
-        .query_row("SELECT location FROM sources WHERE id = ?1", [source_id], |r| r.get(0))
-        .optional()?;
-    let loc_changed = prev_loc.as_deref() != Some(loc);
-    if loc_changed {
-        tx.execute(
-            "UPDATE sources SET name = ?2, location = ?3, mode = ?4, is_local = ?5, stored_path = NULL WHERE id = ?1",
-            params![source_id, name.trim(), loc, mode.as_str(), (!is_remote) as i32],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE sources SET name = ?2, mode = ?3 WHERE id = ?1",
-            params![source_id, name.trim(), mode.as_str()],
-        )?;
-    }
-    let total = rebuild_channels_tx(&tx)?;
-    tx.commit()?;
+    let total = {
+        let mut conn = db().lock();
+        let tx = conn.transaction()?;
+        let prev_loc: Option<String> = tx
+            .query_row("SELECT location FROM sources WHERE id = ?1", [source_id], |r| r.get(0))
+            .optional()?;
+        let loc_changed = prev_loc.as_deref() != Some(loc);
+        if loc_changed {
+            tx.execute(
+                "UPDATE sources SET name = ?2, location = ?3, mode = ?4, is_local = ?5, stored_path = NULL WHERE id = ?1",
+                params![source_id, name.trim(), loc, mode.as_str(), (!is_remote) as i32],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE sources SET name = ?2, mode = ?3 WHERE id = ?1",
+                params![source_id, name.trim(), mode.as_str()],
+            )?;
+        }
+        let total = rebuild_channels_tx(&tx)?;
+        tx.commit()?;
+        total
+    };
+    invalidate_catalog_index();
     Ok(total)
 }
 
@@ -467,6 +479,7 @@ pub fn delete_source(source_id: i64) -> Result<usize> {
             &crate::store::playlists_store_dir(),
         );
     }
+    invalidate_catalog_index();
     Ok(total)
 }
 
@@ -1213,8 +1226,12 @@ pub(crate) fn list_all_groups_with_visibility_in(conn: &Connection) -> Vec<(Stri
 
 /// Creates a new custom channel group (visible immediately even with 0 channels).
 pub fn create_group(name: &str) -> Result<()> {
-    let conn = db().lock();
-    create_group_in(&conn, name)
+    let res = {
+        let conn = db().lock();
+        create_group_in(&conn, name)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn create_group_in(conn: &Connection, name: &str) -> Result<()> {
@@ -1241,8 +1258,12 @@ pub(crate) fn create_group_in(conn: &Connection, name: &str) -> Result<()> {
 /// and recording the rename so future playlist refreshes preserve the new name.
 /// Returns how many channels were updated.
 pub fn rename_group(old_name: &str, new_name: &str) -> Result<usize> {
-    let mut conn = db().lock();
-    rename_group_in(&mut conn, old_name, new_name)
+    let res = {
+        let mut conn = db().lock();
+        rename_group_in(&mut conn, old_name, new_name)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn rename_group_in(
@@ -1335,8 +1356,12 @@ pub(crate) fn rename_group_in(
 ///
 /// Returns how many channels were removed.
 pub fn delete_group(group_name: &str) -> Result<usize> {
-    let mut conn = db().lock();
-    delete_group_in(&mut conn, group_name)
+    let res = {
+        let mut conn = db().lock();
+        delete_group_in(&mut conn, group_name)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn delete_group_in(conn: &mut Connection, group_name: &str) -> Result<usize> {
@@ -1387,8 +1412,12 @@ pub(crate) fn delete_group_in(conn: &mut Connection, group_name: &str) -> Result
 /// Moves a channel to a different group locally (preserved across playlist refreshes).
 /// Pass `None` to clear any custom group override.
 pub fn set_channel_group(channel_key: &str, group_name: Option<&str>) -> Result<()> {
-    let mut conn = db().lock();
-    set_channel_group_in(&mut conn, channel_key, group_name)
+    let res = {
+        let mut conn = db().lock();
+        set_channel_group_in(&mut conn, channel_key, group_name)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn set_channel_group_in(
@@ -1435,8 +1464,12 @@ pub fn remove_channel_from_group(
     channel_key: &str,
     group_name: &str,
 ) -> Result<RemoveFromGroupOutcome> {
-    let mut conn = db().lock();
-    remove_channel_from_group_in(&mut conn, channel_key, group_name)
+    let res = {
+        let mut conn = db().lock();
+        remove_channel_from_group_in(&mut conn, channel_key, group_name)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn remove_channel_from_group_in(
@@ -1509,8 +1542,12 @@ pub(crate) fn remove_channel_from_group_in(
 
 /// Shows or hides an entire channel group (`hidden_groups`).
 pub fn set_group_hidden(group_name: &str, hidden: bool) -> Result<()> {
-    let conn = db().lock();
-    set_group_hidden_in(&conn, group_name, hidden)
+    let res = {
+        let conn = db().lock();
+        set_group_hidden_in(&conn, group_name, hidden)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn set_group_hidden_in(
@@ -1538,8 +1575,12 @@ pub fn set_channel_override(
     custom_name: Option<&str>,
     custom_number: Option<u32>,
 ) -> Result<()> {
-    let conn = db().lock();
-    set_channel_override_in(&conn, channel_key, custom_name, custom_number)
+    let res = {
+        let conn = db().lock();
+        set_channel_override_in(&conn, channel_key, custom_name, custom_number)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn set_channel_override_in(
@@ -1590,6 +1631,8 @@ pub fn set_channel_health(
             health_latency_ms = excluded.health_latency_ms",
         params![channel_key, status.as_str(), now_unix(), i64::from(latency_ms)],
     )?;
+    drop(conn);
+    invalidate_catalog_index();
     Ok(())
 }
 
@@ -1600,8 +1643,12 @@ pub fn set_stream_health(
     status: HealthStatus,
     latency_ms: u32,
 ) -> Result<()> {
-    let conn = db().lock();
-    set_stream_health_in(&conn, stream_key, status, latency_ms)
+    let res = {
+        let conn = db().lock();
+        set_stream_health_in(&conn, stream_key, status, latency_ms)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 /// Persists a batch of channel and per-stream health statuses inside a single SQLite transaction
@@ -1643,6 +1690,8 @@ pub fn set_health_batch(
         }
     }
     tx.commit()?;
+    drop(conn);
+    invalidate_catalog_index();
     Ok(())
 }
 
@@ -1744,6 +1793,8 @@ pub fn sync_probed_import_health(probed_streams: &[(String, HealthStatus, u32)])
     }
 
     tx.commit()?;
+    drop(conn);
+    invalidate_catalog_index();
     Ok(())
 }
 
@@ -1766,12 +1817,15 @@ pub(crate) fn set_stream_health_in(
 }
 
 pub fn clear_health_statuses() -> Result<()> {
-    let conn = db().lock();
-    conn.execute(
-        "UPDATE channel_state SET health_status = NULL, health_checked_at = 0, health_latency_ms = 0",
-        [],
-    )?;
-    conn.execute("DELETE FROM stream_health", [])?;
+    {
+        let conn = db().lock();
+        conn.execute(
+            "UPDATE channel_state SET health_status = NULL, health_checked_at = 0, health_latency_ms = 0",
+            [],
+        )?;
+        conn.execute("DELETE FROM stream_health", [])?;
+    }
+    invalidate_catalog_index();
     Ok(())
 }
 
@@ -1779,8 +1833,12 @@ pub fn clear_health_statuses() -> Result<()> {
 /// marking removed channel keys as `hidden = 1` so they stay deleted across playlist refreshes.
 /// Returns `(deleted_channels, deleted_streams)`.
 pub fn delete_channels_by_health(status: HealthStatus) -> Result<(usize, usize)> {
-    let mut conn = db().lock();
-    delete_channels_by_health_in(&mut conn, status)
+    let res = {
+        let mut conn = db().lock();
+        delete_channels_by_health_in(&mut conn, status)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn delete_channels_by_health_in(
@@ -1864,8 +1922,12 @@ pub fn hidden_channel_count() -> usize {
 /// Restores all previously deleted (`hidden = 1`) channels and rebuilds the channel catalog
 /// from saved playlist entries.
 pub fn restore_deleted_channels() -> Result<usize> {
-    let mut conn = db().lock();
-    restore_deleted_channels_in(&mut conn)
+    let res = {
+        let mut conn = db().lock();
+        restore_deleted_channels_in(&mut conn)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn restore_deleted_channels_in(conn: &mut Connection) -> Result<usize> {
@@ -1994,8 +2056,12 @@ pub(crate) fn toggle_channel_in_list_in(
 /// Moves a channel up (`delta = -1`) or down (`delta = 1`) in either the main Favorites list
 /// (`list_id = None`) or a custom favorite list (`list_id = Some(id)`).
 pub fn move_favorite_item(list_id: Option<i64>, channel_key: &str, delta: isize) -> Result<()> {
-    let mut conn = db().lock();
-    move_favorite_item_in(&mut conn, list_id, channel_key, delta)
+    let res = {
+        let mut conn = db().lock();
+        move_favorite_item_in(&mut conn, list_id, channel_key, delta)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn move_favorite_item_in(
@@ -2061,8 +2127,12 @@ pub(crate) fn move_favorite_item_in(
 
 /// Toggles a channel's favorite flag and returns the new favorite state.
 pub fn toggle_favorite(channel_key: &str) -> Result<bool> {
-    let conn = db().lock();
-    toggle_favorite_in(&conn, channel_key)
+    let res = {
+        let conn = db().lock();
+        toggle_favorite_in(&conn, channel_key)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn toggle_favorite_in(conn: &Connection, channel_key: &str) -> Result<bool> {
@@ -2096,8 +2166,12 @@ pub(crate) fn toggle_favorite_in(conn: &Connection, channel_key: &str) -> Result
 
 /// Records the last played timestamp and last successful stream key (`LastPlay`) for a channel.
 pub fn record_last_play(channel_key: &str, stream_key: &str) -> Result<()> {
-    let conn = db().lock();
-    record_last_play_in(&conn, channel_key, stream_key)
+    let res = {
+        let conn = db().lock();
+        record_last_play_in(&conn, channel_key, stream_key)
+    };
+    invalidate_catalog_index();
+    res
 }
 
 pub(crate) fn record_last_play_in(
@@ -2649,6 +2723,48 @@ mod tests {
             elapsed_ms < 20.0,
             "10k CatalogIndex search took {elapsed_ms:.2} ms"
         );
+    }
+
+    #[test]
+    fn catalog_index_invalidates_after_record_last_play_and_toggle_favorite() {
+        let sid = upsert_source(
+            "CacheInvalidationTest",
+            "https://cache-inv-test.local/list.m3u",
+            false,
+            SourceMode::Merge,
+            0,
+        )
+        .unwrap();
+        let parsed = parse(
+            "#EXTM3U\n#EXTINF:-1 tvg-chno=\"901\" group-title=\"CacheTest\",CacheChannel901\nhttps://cache-inv-test.local/1.m3u8\n",
+            ParseConfig::default(),
+        );
+        save_source_entries(sid, &parsed.entries, None).unwrap();
+
+        // Warm CatalogIndex cache before mutating state
+        let initial = query_channels_fast(&ChannelQuery {
+            search: "cachechannel901",
+            ..Default::default()
+        });
+        assert_eq!(initial.len(), 1);
+        let ck = initial[0].channel_key.clone();
+        assert!(!initial[0].favorite);
+        assert_eq!(initial[0].last_played_at, 0);
+
+        // record_last_play & toggle_favorite must immediately invalidate CatalogIndex
+        record_last_play(&ck, "sk-test").unwrap();
+        toggle_favorite(&ck).unwrap();
+
+        let recent = query_channels_fast(&ChannelQuery {
+            search: "cachechannel901",
+            recent_only: true,
+            ..Default::default()
+        });
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].last_played_at > 0);
+        assert!(recent[0].favorite);
+
+        let _ = delete_source(sid);
     }
 }
 

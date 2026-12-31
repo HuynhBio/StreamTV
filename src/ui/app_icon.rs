@@ -128,6 +128,9 @@ pub fn apply_with_window(current: Option<&Window>, cx: &mut App) {
 
 #[cfg(windows)]
 fn resource_id(accent: u32) -> u16 {
+    if accent == BRAND {
+        return 1;
+    }
     ACCENTS
         .iter()
         .position(|a| *a == accent)
@@ -210,6 +213,22 @@ fn update_menu_icon(accent: u32) {
             .args(["-q", "-t", "-f"])
             .arg(base.join("icons/hicolor"))
             .status();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn brand_accent_reuses_primary_icon_resource_id() {
+        assert_eq!(resource_id(BRAND), 1);
+        assert_eq!(resource_id(0xFF0033), 101);
+        assert_eq!(resource_id(0xF0307E), 102);
+        assert_eq!(resource_id(0xAB47BC), 103);
+        assert_eq!(resource_id(0x00BFA5), 105);
+        assert_eq!(resource_id(0x2BA640), 106);
+        assert_eq!(resource_id(0xFFA000), 107);
     }
 }
 

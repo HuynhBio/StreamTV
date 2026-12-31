@@ -996,17 +996,6 @@ fn now_unix() -> i64 {
     Utc::now().timestamp()
 }
 
-#[cfg(test)]
-pub fn upsert_epg_source(
-    name: &str,
-    location: &str,
-    is_local: bool,
-    offset_hours: i32,
-) -> Result<i64> {
-    let conn = db().lock();
-    upsert_epg_source_in(&conn, name, location, is_local, offset_hours)
-}
-
 pub(crate) fn upsert_epg_source_in(
     conn: &Connection,
     name: &str,
@@ -1234,12 +1223,6 @@ fn set_epg_stored_path(id: i64, stored_path: &str) {
 }
 
 /// Saves parsed XMLTV data into SQLite for `source_id` and prunes expired programmes.
-#[cfg(test)]
-pub fn save_parsed_epg(source_id: i64, parsed: &ParsedXmltv) -> Result<usize> {
-    let mut conn = db().lock();
-    save_parsed_epg_in(&mut conn, source_id, parsed, now_unix())
-}
-
 #[cfg(test)]
 pub(crate) fn save_parsed_epg_in(
     conn: &mut Connection,

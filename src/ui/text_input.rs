@@ -1,6 +1,7 @@
 //! Lightweight native single-line `TextInput` replacing `gpui_kit::component::input`.
-//! Supports UTF-8 grapheme cursor navigation (including Vietnamese), selection, clipboard
-//! (Ctrl+A/C/V/X), Enter/Blur events, and full global-shortcut isolation when focused.
+//! Implements GPUI's `EntityInputHandler` for full native IME composition (Vietnamese
+//! IBus-Bamboo / Fcitx5-Unikey on Linux, UniKey & MS-IME on Windows), UTF-8 grapheme cursor
+//! navigation, selection, clipboard (Ctrl+A/C/V/X), and Enter/Blur events.
 use super::*;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -15,12 +16,14 @@ pub enum InputEvent {
     Blur,
 }
 
-/// Pure UTF-8 single-line text buffer with grapheme-safe cursor and selection.
+/// Pure UTF-8 single-line text buffer with grapheme-safe cursor, selection, IME marked range,
+/// and UTF-16 ↔ UTF-8 offset conversion for `EntityInputHandler`.
 #[derive(Clone, Debug, Default)]
 pub struct TextBuffer {
     text: String,
     anchor: usize,
     cursor: usize,
+    marked_range: Option<Range<usize>>,
 }
 
 impl TextBuffer {
@@ -32,6 +35,7 @@ impl TextBuffer {
             text,
             anchor: len,
             cursor: len,
+            marked_range: None,
         }
     }
 
@@ -48,6 +52,7 @@ impl TextBuffer {
         let len = self.text.len();
         self.anchor = len;
         self.cursor = len;
+        self.marked_range = None;
     }
 
     pub fn selected_range(&self) -> Range<usize> {
@@ -60,13 +65,57 @@ impl TextBuffer {
         &self.text[self.selected_range()]
     }
 
+    pub fn marked_range(&self) -> Option<Range<usize>> {
+        self.marked_range.clone().map(|r| {
+            let len = self.text.len();
+            r.start.min(len)..r.end.min(len)
+        })
+    }
+
+    pub fn unmark(&mut self) {
+        self.marked_range = None;
+    }
+
     pub fn select_all(&mut self) {
+        self.marked_range = None;
         self.anchor = 0;
         self.cursor = self.text.len();
     }
 
+    pub fn offset_to_utf16(&self, utf8_offset: usize) -> usize {
+        let clamped = self.clamp_char_boundary(utf8_offset);
+        self.text[..clamped].encode_utf16().count()
+    }
+
+    pub fn offset_from_utf16(&self, utf16_offset: usize) -> usize {
+        let mut utf16 = 0usize;
+        for (idx, ch) in self.text.char_indices() {
+            if utf16 >= utf16_offset {
+                return idx;
+            }
+            utf16 += ch.len_utf16();
+        }
+        self.text.len()
+    }
+
+    pub fn range_to_utf16(&self, range: Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    pub fn range_from_utf16(&self, range: Range<usize>) -> Range<usize> {
+        self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
+    }
+
+    fn clamp_char_boundary(&self, offset: usize) -> usize {
+        let mut o = offset.min(self.text.len());
+        while o > 0 && !self.text.is_char_boundary(o) {
+            o -= 1;
+        }
+        o
+    }
+
     fn prev_grapheme(&self, offset: usize) -> usize {
-        let clamped = offset.min(self.text.len());
+        let clamped = self.clamp_char_boundary(offset);
         self.text[..clamped]
             .grapheme_indices(true)
             .next_back()
@@ -75,7 +124,7 @@ impl TextBuffer {
     }
 
     fn next_grapheme(&self, offset: usize) -> usize {
-        let clamped = offset.min(self.text.len());
+        let clamped = self.clamp_char_boundary(offset);
         self.text[clamped..]
             .grapheme_indices(true)
             .nth(1)
@@ -84,6 +133,7 @@ impl TextBuffer {
     }
 
     pub fn move_left(&mut self, extend: bool) {
+        self.marked_range = None;
         let range = self.selected_range();
         let next = if !extend && !range.is_empty() {
             range.start
@@ -97,6 +147,7 @@ impl TextBuffer {
     }
 
     pub fn move_right(&mut self, extend: bool) {
+        self.marked_range = None;
         let range = self.selected_range();
         let next = if !extend && !range.is_empty() {
             range.end
@@ -110,6 +161,7 @@ impl TextBuffer {
     }
 
     pub fn move_home(&mut self, extend: bool) {
+        self.marked_range = None;
         self.cursor = 0;
         if !extend {
             self.anchor = 0;
@@ -117,6 +169,7 @@ impl TextBuffer {
     }
 
     pub fn move_end(&mut self, extend: bool) {
+        self.marked_range = None;
         self.cursor = self.text.len();
         if !extend {
             self.anchor = self.cursor;
@@ -125,7 +178,11 @@ impl TextBuffer {
 
     pub fn replace_selection(&mut self, replacement: &str) -> bool {
         let clean = Self::sanitize_single_line(replacement);
-        let range = self.selected_range();
+        let range = self
+            .marked_range
+            .take()
+            .unwrap_or_else(|| self.selected_range());
+        let range = self.clamp_char_boundary(range.start)..self.clamp_char_boundary(range.end);
         if range.is_empty() && clean.is_empty() {
             return false;
         }
@@ -136,7 +193,57 @@ impl TextBuffer {
         true
     }
 
+    pub fn replace_range_utf16(&mut self, range_utf16: Option<Range<usize>>, text: &str) -> bool {
+        let range = range_utf16
+            .map(|r| self.range_from_utf16(r))
+            .or_else(|| self.marked_range.take())
+            .unwrap_or_else(|| self.selected_range());
+        self.marked_range = None;
+        let clean = Self::sanitize_single_line(text);
+        let range = self.clamp_char_boundary(range.start)..self.clamp_char_boundary(range.end);
+        if range.is_empty() && clean.is_empty() {
+            return false;
+        }
+        self.text.replace_range(range.clone(), &clean);
+        let new_pos = range.start + clean.len();
+        self.cursor = new_pos;
+        self.anchor = new_pos;
+        true
+    }
+
+    pub fn replace_and_mark_utf16(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_utf16: Option<Range<usize>>,
+    ) {
+        let range = range_utf16
+            .map(|r| self.range_from_utf16(r))
+            .or_else(|| self.marked_range.take())
+            .unwrap_or_else(|| self.selected_range());
+        let clean = Self::sanitize_single_line(new_text);
+        let range = self.clamp_char_boundary(range.start)..self.clamp_char_boundary(range.end);
+        self.text.replace_range(range.clone(), &clean);
+        let end = range.start + clean.len();
+        self.marked_range = (!clean.is_empty()).then_some(range.start..end);
+        if let Some(rel_sel) = new_selected_utf16 {
+            let start_utf16 = self.offset_to_utf16(range.start);
+            self.anchor = self.offset_from_utf16(start_utf16 + rel_sel.start);
+            self.cursor = self.offset_from_utf16(start_utf16 + rel_sel.end);
+        } else {
+            self.anchor = end;
+            self.cursor = end;
+        }
+    }
+
+    pub fn set_selected_range_utf16(&mut self, range_utf16: Range<usize>) {
+        let r = self.range_from_utf16(range_utf16);
+        self.anchor = r.start;
+        self.cursor = r.end;
+    }
+
     pub fn backspace(&mut self) -> bool {
+        self.marked_range = None;
         let range = self.selected_range();
         if !range.is_empty() {
             return self.replace_selection("");
@@ -152,6 +259,7 @@ impl TextBuffer {
     }
 
     pub fn delete(&mut self) -> bool {
+        self.marked_range = None;
         let range = self.selected_range();
         if !range.is_empty() {
             return self.replace_selection("");
@@ -175,7 +283,8 @@ pub struct InputState {
 impl InputState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let _blur_sub = cx.on_blur(&focus_handle, window, |_this, _window, cx| {
+        let _blur_sub = cx.on_blur(&focus_handle, window, |this, _window, cx| {
+            this.buf.unmark();
             cx.emit(InputEvent::Blur);
             cx.notify();
         });
@@ -221,16 +330,14 @@ impl InputState {
         let shift = ks.modifiers.shift;
 
         match ks.key.as_str() {
-            "escape" => {
-                // Allow Escape to propagate (e.g. closing Command Palette or modal)
+            "escape" | "tab" => {
+                // Allow Escape (closing Command Palette / modals) and Tab to propagate.
                 return;
             }
             "enter" => {
+                self.buf.unmark();
                 cx.emit(InputEvent::PressEnter { secondary: shift });
                 cx.stop_propagation();
-                return;
-            }
-            "tab" => {
                 return;
             }
             "backspace" => {
@@ -313,24 +420,117 @@ impl InputState {
                         cx.notify();
                     }
                     cx.stop_propagation();
-                    return;
                 }
-                _ => return,
+                _ => {}
             }
         }
+        // Printable keys & IME composition flow through GPUI's `EntityInputHandler`
+        // (`replace_text_in_range` / `replace_and_mark_text_in_range`) so both Windows WM_CHAR
+        // and Linux IBus-Bamboo / Fcitx5-Unikey work without double-typing.
+    }
+}
 
-        if !cmd
-            && !ks.modifiers.alt
-            && let Some(ch) = ks.key_char.as_deref()
-            && !ch.is_empty()
-            && !ch.chars().all(char::is_control)
-        {
-            if self.buf.replace_selection(ch) {
-                cx.emit(InputEvent::Change);
-                cx.notify();
-            }
-            cx.stop_propagation();
+impl EntityInputHandler for InputState {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.buf.range_from_utf16(range_utf16);
+        adjusted_range.replace(self.buf.range_to_utf16(range.clone()));
+        Some(self.buf.text()[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let r = self.buf.selected_range();
+        Some(UTF16Selection {
+            range: self.buf.range_to_utf16(r),
+            reversed: self.buf.cursor < self.buf.anchor,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.buf.marked_range().map(|r| self.buf.range_to_utf16(r))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.buf.unmark();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.buf.replace_range_utf16(range_utf16, text) {
+            cx.emit(InputEvent::Change);
+            cx.notify();
         }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.buf
+            .replace_and_mark_utf16(range_utf16, new_text, new_selected_range);
+        cx.emit(InputEvent::Change);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Position the OS IME candidate popup directly below the input box.
+        Some(Bounds::new(
+            point(element_bounds.origin.x + px(8.), element_bounds.origin.y),
+            size(px(2.), element_bounds.size.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.buf.offset_to_utf16(self.buf.cursor))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.buf.set_selected_range_utf16(range_utf16);
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        Some(self.buf.offset_to_utf16(self.buf.text().len()))
     }
 }
 
@@ -348,8 +548,11 @@ impl Render for InputState {
         let focused = self.focus_handle.is_focused(window);
         let text = self.buf.text();
         let range = self.buf.selected_range();
+        let marked = self.buf.marked_range();
         let cursor = self.buf.cursor.min(text.len());
         let has_sel = !range.is_empty();
+        let focus_handle = self.focus_handle.clone();
+        let entity = cx.entity().clone();
 
         let content: AnyElement = if text.is_empty() {
             div()
@@ -367,6 +570,24 @@ impl Render for InputState {
                         .truncate()
                         .child(self.placeholder.clone()),
                 )
+                .into_any_element()
+        } else if focused && let Some(mr) = marked.filter(|r| !r.is_empty()) {
+            let before = text[..mr.start].to_string();
+            let comp = text[mr.clone()].to_string();
+            let after = text[mr.end..].to_string();
+            div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .w_full()
+                .overflow_hidden()
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .whitespace_nowrap()
+                .when(!before.is_empty(), |d| d.child(before))
+                .child(div().border_b_1().border_color(p.accent).child(comp))
+                .child(div().w(px(1.5)).h(px(14.)).bg(p.accent).flex_none())
+                .when(!after.is_empty(), |d| d.child(after))
                 .into_any_element()
         } else if focused && has_sel {
             let before = text[..range.start].to_string();
@@ -412,7 +633,25 @@ impl Render for InputState {
                 .into_any_element()
         };
 
+        // Invisible full-bounds canvas registers GPUI's native `ElementInputHandler` so OS IME
+        // (Linux IBus-Bamboo / Fcitx5-Unikey, Windows WM_CHAR / MS-IME) routes text here.
+        let ime_hook = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                if focus_handle.is_focused(window) {
+                    window.handle_input(
+                        &focus_handle,
+                        ElementInputHandler::new(bounds, entity.clone()),
+                        cx,
+                    );
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
         div()
+            .relative()
             .track_focus(&self.focus_handle)
             .key_context("TextInput")
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -440,6 +679,7 @@ impl Render for InputState {
             .items_center()
             .cursor_text()
             .overflow_hidden()
+            .child(ime_hook)
             .child(content)
     }
 }
@@ -483,5 +723,26 @@ mod tests {
         assert!(buf.delete()); // removes 'T'
         assert_eq!(buf.text(), "ruyền hìn");
     }
-}
 
+    #[::core::prelude::v1::test]
+    fn test_text_input_ime_utf16_marked_composition_and_commit() {
+        let mut buf = TextBuffer::new("VTV ");
+        // Simulate Linux IBus-Bamboo / Windows MS-IME composing "Việt"
+        buf.replace_and_mark_utf16(None, "Vie", None);
+        assert_eq!(buf.text(), "VTV Vie");
+        assert_eq!(buf.marked_range(), Some(4..7));
+
+        buf.replace_and_mark_utf16(None, "Việt", None);
+        assert_eq!(buf.text(), "VTV Việt");
+        let mr = buf.marked_range().expect("marked");
+        assert_eq!(&buf.text()[mr.clone()], "Việt");
+        // UTF-16 length of "VTV Việt" is 8 code units (all BMP), while UTF-8 len is 11 bytes
+        assert_eq!(buf.offset_to_utf16(buf.text().len()), 8);
+        assert_eq!(buf.offset_from_utf16(4), 4);
+
+        // Commit IME composition text
+        assert!(buf.replace_range_utf16(None, "Việt Nam"));
+        assert_eq!(buf.text(), "VTV Việt Nam");
+        assert!(buf.marked_range().is_none());
+    }
+}
