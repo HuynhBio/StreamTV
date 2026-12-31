@@ -5,7 +5,7 @@
 //! - Concept 4: Soft Matte / Linear (Flat graphite + horizontal bottom EPG timeline)
 //! - Concept 5: Tiling Minimal (Borderless Linux Tiling WM with Catppuccin / Tokyo Night)
 use crate::store::CustomColors;
-use gpui_kit::*;
+use gpui::*;
 use serde::{Deserialize, Serialize};
 
 /// Built-in community color schemes that populate `CustomColors` in 1 click.

@@ -83,15 +83,17 @@ pub fn open_iptvorg(channel: IptvOrgChannel, add_mode: SourceMode, cx: &mut App)
     };
 
     let ch_init = channel.clone();
-    let res = gpui_kit::open_window(opts, cx, |window, cx| {
+    let res = cx.open_window(opts, |window, cx| {
         apply_theme(Some(window), cx);
         cx.new(|cx| PreviewView::new(ch_init, add_mode, window, cx))
     });
 
     match res {
-        Ok((h, pv)) => {
-            cx.set_global(PreviewWindow(Some((h, pv))));
-            app_icon::apply(cx);
+        Ok(h) => {
+            if let Ok(pv) = h.entity(cx) {
+                cx.set_global(PreviewWindow(Some((*h, pv))));
+                app_icon::apply(cx);
+            }
         }
         Err(e) => toast(cx, e.to_string()),
     }

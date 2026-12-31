@@ -1,5 +1,5 @@
 //! Accent-tinted app icon for the in-app logo, Windows window/taskbar icon, and Linux desktop icon.
-use gpui_kit::*;
+use gpui::*;
 
 /// Accent colours with a ready-made icon, in resource order (101, 102, ...).
 pub const ACCENTS: [u32; 7] = [

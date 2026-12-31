@@ -3,7 +3,7 @@
 //! All transitions run through GPUI's GPU renderer (opacity, absolute offsets,
 //! transforms) so they behave identically on Windows and Linux (Wayland & X11)
 //! without triggering mid-animation grid reflows.
-use gpui_kit::*;
+use gpui::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Duration;

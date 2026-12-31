@@ -1,5 +1,5 @@
 //! Self-contained Lucide SVG icon subset for StreamTV (zero external asset-pack crate).
-use gpui_kit::{AssetSource, SharedString};
+use gpui::{AssetSource, SharedString};
 use std::borrow::Cow;
 
 const SVG_HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#;

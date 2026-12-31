@@ -4,7 +4,7 @@
 //! it. Pages place a `player_slot()` where the video should appear; `SlotFollower`
 //! draws the player over that slot in the same frame (it reads the slot bounds
 //! during prepaint, after the views that record them).
-use gpui_kit::*;
+use gpui::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;

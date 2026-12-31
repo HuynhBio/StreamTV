@@ -11,7 +11,7 @@ use crate::iptv::store::{
 };
 use crate::store;
 use crate::ui::{blocking, toast};
-use gpui_kit::*;
+use gpui::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;

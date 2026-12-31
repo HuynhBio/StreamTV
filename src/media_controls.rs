@@ -1,7 +1,7 @@
 //! Windows System Media Transport Controls (SMTC) integration for StreamTV.
 use crate::player::controller::{Player, PlayerHandle, player};
 use futures::{StreamExt, channel::mpsc};
-use gpui_kit::{App, Entity, Subscription, Window};
+use gpui::{App, Entity, Subscription, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::{

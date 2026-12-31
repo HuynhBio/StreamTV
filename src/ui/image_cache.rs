@@ -1,7 +1,7 @@
 //! Bounded LRU image cache for channel logos (`tvg-logo`) and UI imagery.
 //! Uses a bounded LIFO work stack, public-host SSRF guard, and strict pre-decode image limits.
 use futures::channel::oneshot;
-use gpui_kit::*;
+use gpui::*;
 use parking_lot::{Condvar, Mutex};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

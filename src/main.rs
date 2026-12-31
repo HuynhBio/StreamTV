@@ -25,7 +25,7 @@ mod theme;
 mod tray;
 mod ui;
 
-use gpui_kit::*;
+use gpui::*;
 
 /// Window placement from the last session (bounds, display, maximized), or a
 /// centered default sized to the primary display.
@@ -102,6 +102,19 @@ pub fn save_window_bounds(window: &Window, cx: &App) {
     store::save_window_placement_json(&v.to_string());
 }
 
+fn current_platform() -> std::rc::Rc<dyn Platform> {
+    #[cfg(target_os = "windows")]
+    {
+        std::rc::Rc::new(
+            gpui_windows::WindowsPlatform::new(false).expect("failed to initialize Windows platform"),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        gpui_linux::current_platform(false)
+    }
+}
+
 fn main() {
     perf::mark("main");
     // Ensure local connections bypass user-configured HTTP proxies.
@@ -115,12 +128,11 @@ fn main() {
     perf::init();
     perf::mark("store+display");
 
-    gpui_kit::application()
+    Application::with_platform(current_platform())
         .with_assets(assets::Assets)
         .with_http_client(ui::UreqHttp::new())
         .run(|cx: &mut App| {
             perf::mark("gpui running");
-            gpui_kit::init(cx);
             i18n::apply_component_locale();
             ui::apply_theme(None, cx);
             let window_background = ui::window_background_for_pal(ui::pal(cx));
@@ -144,7 +156,7 @@ fn main() {
                 low_power_frame_interval: None,
                 ..Default::default()
             };
-            gpui_kit::open_window(opts, cx, |window, cx| {
+            cx.open_window(opts, |window, cx| {
                 ui::apply_theme(Some(window), cx);
                 #[cfg(windows)]
                 media_controls::init(window, cx);

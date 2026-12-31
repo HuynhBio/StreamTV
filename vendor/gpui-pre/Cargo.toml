@@ -368,20 +368,10 @@ default-features = false
 [dependencies.image]
 version = "0.25.1"
 features = [
-    "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
     "ico",
     "jpeg",
     "png",
-    "pnm",
-    "qoi",
-    "rayon",
-    "tga",
-    "tiff",
     "webp",
 ]
 default-features = false

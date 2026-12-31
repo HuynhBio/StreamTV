@@ -71,9 +71,7 @@ pub fn t(source: &str) -> &str {
     language().translate(source)
 }
 
-pub fn apply_component_locale() {
-    gpui_kit::component::set_locale(language().code());
-}
+pub fn apply_component_locale() {}
 
 pub fn format(source: &str, args: &[&dyn Display]) -> String {
     format_template(t(source), args)

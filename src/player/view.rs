@@ -6,7 +6,7 @@ use crate::i18n::{t as translate, tf};
 use crate::iptv::epg::{self, NowNext};
 use crate::store;
 use crate::ui::*;
-use gpui_kit::*;
+use gpui::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};

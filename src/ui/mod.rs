@@ -14,8 +14,8 @@ pub mod text_input;
 mod topbar_drag;
 pub mod widgets;
 
-use gpui_kit::*;
-pub use gpui_kit::prelude::*;
+use gpui::*;
+pub use gpui::prelude::*;
 pub use preset::{COLOR_SCHEMES, GlassTint, PresetLayout, TilingPalette, UiPreset};
 use std::sync::Arc;
 
@@ -494,19 +494,10 @@ pub fn window_background_for_pal(p: Pal) -> WindowBackgroundAppearance {
     }
 }
 
-fn sync_kit_theme(p: Pal, rem: Option<Pixels>, cx: &mut App) {
-    gpui_kit::component::Theme::update(cx, |t| {
-        t.caret = p.accent;
-        t.ring = p.accent;
-        t.selection = p.accent.opacity(0.35);
-        if let Some(rem) = rem {
-            t.font_size = rem;
-        }
-        if p.is_transparent() {
-            t.tokens.background = transparent_black().into();
-            t.window_border = transparent_black();
-        }
-    });
+fn sync_kit_theme(_p: Pal, rem: Option<Pixels>, window: Option<&mut Window>, _cx: &mut App) {
+    if let (Some(rem), Some(w)) = (rem, window) {
+        w.set_rem_size(rem);
+    }
 }
 
 fn build_pal_for_settings(
@@ -556,7 +547,7 @@ pub fn preview_background_opacity(opacity: f32, window: &mut Window, cx: &mut Ap
     let colors = s.effective_theme_colors();
     let (p, _) = build_pal_for_settings(&s, Some(window), opacity, layers, &colors);
     cx.set_global(p);
-    sync_kit_theme(p, None, cx);
+    sync_kit_theme(p, None, Some(window), cx);
     window.set_background_appearance(window_background_for_pal(p));
     app::apply_transparent_frame(window, p.is_transparent());
     cx.refresh_windows();
@@ -573,7 +564,7 @@ pub fn preview_layer_opacity(
     let colors = s.effective_theme_colors();
     let (p, _) = build_pal_for_settings(&s, Some(window), bg_op, layer_opacity, &colors);
     cx.set_global(p);
-    sync_kit_theme(p, None, cx);
+    sync_kit_theme(p, None, Some(window), cx);
     window.set_background_appearance(window_background_for_pal(p));
     app::apply_transparent_frame(window, p.is_transparent());
     cx.refresh_windows();
@@ -589,7 +580,7 @@ pub fn preview_theme_colors(
     let (bg_op, layers) = s.effective_opacity();
     let (p, _) = build_pal_for_settings(&s, Some(window), bg_op, layers, colors);
     cx.set_global(p);
-    sync_kit_theme(p, None, cx);
+    sync_kit_theme(p, None, Some(window), cx);
     window.set_background_appearance(window_background_for_pal(p));
     app::apply_transparent_frame(window, p.is_transparent());
     cx.refresh_windows();
@@ -620,19 +611,10 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     let s = crate::store::settings_snapshot();
     let (bg_op, layers) = s.effective_opacity();
     let colors = s.effective_theme_colors();
-    let (p, dark) = build_pal_for_settings(&s, window.as_deref(), bg_op, layers, &colors);
+    let (p, _dark) = build_pal_for_settings(&s, window.as_deref(), bg_op, layers, &colors);
     cx.set_global(p);
     let rem = rem_size_for_scale(s.ui_scale);
-    gpui_kit::component::Theme::change(
-        if dark {
-            gpui_kit::component::ThemeMode::Dark
-        } else {
-            gpui_kit::component::ThemeMode::Light
-        },
-        window.as_deref_mut(),
-        cx,
-    );
-    sync_kit_theme(p, Some(rem), cx);
+    sync_kit_theme(p, Some(rem), window.as_deref_mut(), cx);
     if let Some(w) = window {
         w.set_background_appearance(window_background_for_pal(p));
         app::apply_transparent_frame(w, p.is_transparent());
@@ -944,7 +926,7 @@ pub fn wordmark(cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::rem_size_for_scale;
-    use gpui_kit::px;
+    use gpui::px;
 
     #[test]
     fn rem_size_clamps_and_scales_base_16() {

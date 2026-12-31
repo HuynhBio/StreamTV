@@ -1,7 +1,7 @@
 //! Linux MPRIS integration (GNOME/KDE media widgets, lock screen, `playerctl`, and media keys).
 use crate::media_session::{self, Command, Snapshot, State};
 use futures::{StreamExt, channel::mpsc};
-use gpui_kit::App;
+use gpui::App;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;

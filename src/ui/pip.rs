@@ -247,7 +247,7 @@ fn open_pip(cx: &mut App, take_focus: bool) {
         low_power_frame_interval: None,
         ..Default::default()
     };
-    let res = gpui_kit::open_window(opts, cx, |window, cx| {
+    let res = cx.open_window(opts, |window, cx| {
         let _ = set_window_always_on_top(window, on_top);
         let pl = active.clone();
         let view = cx.new(|cx| {
@@ -289,8 +289,8 @@ fn open_pip(cx: &mut App, take_focus: bool) {
         })
     });
     match res {
-        Ok((h, _)) => {
-            cx.set_global(PipWindow(Some((h, active.clone()))));
+        Ok(h) => {
+            cx.set_global(PipWindow(Some((*h, active.clone()))));
             let _ = h.update(cx, |_, window, cx| {
                 let _ = set_window_always_on_top(window, on_top);
                 crate::idle_inhibit::set_pip_window(cx, Some(window));

@@ -7,7 +7,7 @@ description = "A lightweight standalone IPTV desktop player in Rust + GPUI + lib
 license = "GPL-3.0-or-later"
 
 [dependencies]
-gpui-kit = "0.10"
+gpui = { package = "gpui-pre", path = "vendor/gpui-pre" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,10 +33,12 @@ raw-window-handle = "0.6"
 mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+gpui_windows = { package = "gpui-pre-windows", path = "vendor/gpui-pre-windows" }
 # already in the tree through GPUI's Windows backend
 windows = { version = "0.62", features = ["Foundation", "Media", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gpui_linux = { package = "gpui-pre-linux", path = "vendor/gpui-pre-linux" }
 # already in the tree through GPUI (ashpd); MPRIS for the desktop's media widget, see src/mpris.rs
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
@@ -47,8 +49,8 @@ x11rb = { version = "0.13", features = ["screensaver"] }
 opt-level = 2
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"

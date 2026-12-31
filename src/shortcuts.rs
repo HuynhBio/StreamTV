@@ -1,5 +1,5 @@
 //! Customizable keyboard shortcuts tailored for IPTV playback, player view, and navigation.
-use gpui_kit::KeyDownEvent;
+use gpui::KeyDownEvent;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

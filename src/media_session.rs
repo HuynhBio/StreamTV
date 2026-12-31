@@ -1,6 +1,6 @@
 //! Playback snapshot and commands shared with Linux MPRIS (`src/mpris.rs`).
 use crate::player::controller::{Player, PlayerHandle, player};
-use gpui_kit::{App, Entity, Subscription};
+use gpui::{App, Entity, Subscription};
 use std::cell::RefCell;
 use std::rc::Rc;
 

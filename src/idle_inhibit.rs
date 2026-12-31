@@ -1,6 +1,6 @@
 //! Keeps the display awake while TV plays in the main or picture-in-picture window.
 
-use gpui_kit::{App, Global, Window};
+use gpui::{App, Global, Window};
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]

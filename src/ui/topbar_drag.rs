@@ -1,5 +1,5 @@
 //! Enables dragging the custom frameless titlebar on Windows and Linux.
-use gpui_kit::*;
+use gpui::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -31,7 +31,6 @@ pub(super) fn wrap(bar: Stateful<Div>, window: &mut Window, cx: &mut App) -> Div
                         if (event.position - origin).magnitude() >= 5. =>
                     {
                         gesture.set(Gesture::Moving);
-                        gpui_kit::base::TextSelection::end(window, cx);
                         crate::ui::pip::begin_window_move(window);
                         cx.stop_propagation();
                     }

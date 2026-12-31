@@ -17,7 +17,7 @@
 //! `STREAMTV_SW_RENDER=1` always forces `RenderBackend::Software`.
 
 use anyhow::{Result, anyhow};
-use gpui_kit::Window;
+use gpui::Window;
 
 /// Active video rendering backend for `libmpv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 //! Custom theme & transparency engine (inspired by Stream-Tube-Desktop):
 //! 10 customizable UI color slots (#RRGGBB / #RRGGBBAA), global + 4-layer independent
 //! opacity control (0%–100%), curated swatches, and portable JSON export/import.
-use gpui_kit::{Hsla, hsla};
+use gpui::{Hsla, hsla};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 

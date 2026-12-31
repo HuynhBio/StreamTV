@@ -1,6 +1,6 @@
 //! Windows system tray integration (minimize to tray with Open / Quit menu).
 #![allow(clippy::missing_const_for_thread_local)]
-use gpui_kit::Window;
+use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
 use std::sync::OnceLock;
