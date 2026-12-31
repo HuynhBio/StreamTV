@@ -24,6 +24,7 @@ param(
     [string]$MpvTag = "v0.40.0",
     [string]$LibplaceboTag = "v7.349.0",
     [switch]$InstallDeps,
+    [switch]$ForceRebuild,
     [switch]$NoInstallToThirdParty
 )
 
@@ -142,7 +143,8 @@ switch ($Backend) {
         }
 
         Write-Host "`n[MSYS2] Running packaging/windows/build-minimal-mpv.sh..." -ForegroundColor Yellow
-        $cmd = "cd '$msysRootPath' && FFMPEG_TAG='$FfmpegTag' MPV_TAG='$MpvTag' LIBPLACEBO_TAG='$LibplaceboTag' bash packaging/windows/build-minimal-mpv.sh '$msysOutPath'"
+        $forceVal = if ($ForceRebuild) { "1" } else { "0" }
+        $cmd = "cd '$msysRootPath' && FORCE_REBUILD='$forceVal' FFMPEG_TAG='$FfmpegTag' MPV_TAG='$MpvTag' LIBPLACEBO_TAG='$LibplaceboTag' bash packaging/windows/build-minimal-mpv.sh '$msysOutPath'"
         & $MsysBash -lc $cmd
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
@@ -166,7 +168,8 @@ switch ($Backend) {
         }
 
         Write-Host "`n[WSL] Cross-compiling minimal IPTV libmpv-2.dll..." -ForegroundColor Yellow
-        $cmd = "cd '$wslRootPath' && FFMPEG_TAG='$FfmpegTag' MPV_TAG='$MpvTag' LIBPLACEBO_TAG='$LibplaceboTag' bash packaging/windows/build-minimal-mpv.sh '$wslOutPath'"
+        $forceVal = if ($ForceRebuild) { "1" } else { "0" }
+        $cmd = "cd '$wslRootPath' && FORCE_REBUILD='$forceVal' FFMPEG_TAG='$FfmpegTag' MPV_TAG='$MpvTag' LIBPLACEBO_TAG='$LibplaceboTag' bash packaging/windows/build-minimal-mpv.sh '$wslOutPath'"
         & wsl.exe @wslArgs -- bash -lc $cmd
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

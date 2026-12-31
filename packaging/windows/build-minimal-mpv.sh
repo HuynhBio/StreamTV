@@ -63,8 +63,8 @@ cpu = 'x86_64'
 endian = 'little'
 
 [built-in options]
-c_args = ['-Os', '-ffunction-sections', '-fdata-sections']
-cpp_args = ['-Os', '-ffunction-sections', '-fdata-sections']
+c_args = ['-Os', '-ffunction-sections']
+cpp_args = ['-Os', '-ffunction-sections']
 c_link_args = ['-Wl,--gc-sections', '-static-libgcc', '-static-libstdc++', '-Wl,-Bstatic', '-lstdc++', '-lwinpthread', '-Wl,-Bdynamic']
 cpp_link_args = ['-Wl,--gc-sections', '-static-libgcc', '-static-libstdc++', '-Wl,-Bstatic', '-lwinpthread', '-Wl,-Bdynamic']
 EOF
@@ -98,7 +98,7 @@ cd "$WORK_DIR/ffmpeg"
   --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata \
   --enable-hwaccel=h264_d3d11va,h264_d3d11va2,h264_dxva2,hevc_d3d11va,hevc_d3d11va2,hevc_dxva2,vp9_d3d11va,vp9_d3d11va2,av1_d3d11va,av1_d3d11va2,mpeg2_d3d11va,mpeg2_d3d11va2 \
   --enable-filter=cropdetect,equalizer,yadif,scale,format,aformat,aresample,anull,null \
-  --extra-cflags="-Os -ffunction-sections -fdata-sections" \
+  --extra-cflags="-Os -ffunction-sections" \
   --extra-ldflags="-Wl,--gc-sections"
 make -j"$JOBS"
 make install
@@ -137,7 +137,7 @@ EXTRA_MPV_ARGS=()
 if [ "$IS_MSYS" -eq 1 ]; then
   EXTRA_MPV_ARGS=(
     -Dprefer_static=true
-    -Dc_args="-Os -ffunction-sections -fdata-sections"
+    -Dc_args="-Os -ffunction-sections"
     -Dc_link_args="-Wl,--gc-sections -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic"
   )
 fi
