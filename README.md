@@ -184,6 +184,33 @@ Chạy ứng dụng sau khi build:
 .\target\release\streamtv.exe
 ```
 
+#### 3. Biên dịch thủ công (không dùng script)
+
+- **Bước A — Chuẩn bị `libmpv-2.dll`** (chọn 1 trong 2 cách):
+  - *Cách 1 (khuyến nghị — bản tối giản `~13 MiB`)*: Mở **MSYS2 MINGW64** rồi chạy:
+    ```bash
+    pacman -S --needed --noconfirm git make diffutils \
+      mingw-w64-x86_64-toolchain mingw-w64-x86_64-meson mingw-w64-x86_64-ninja \
+      mingw-w64-x86_64-nasm mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cmake \
+      mingw-w64-x86_64-zlib mingw-w64-x86_64-libass mingw-w64-x86_64-python-jinja
+    bash packaging/windows/build-minimal-mpv.sh dist/minimal-mpv
+    cp dist/minimal-mpv/libmpv-2.dll third_party/mpv/libmpv-2.dll
+    ```
+  - *Cách 2 (dùng sẵn)*: Đặt tệp `libmpv-2.dll` vào `third_party\mpv\libmpv-2.dll` (hoặc để trống, `build.rs` sẽ tự tải bản shinchiro mặc định khi chạy `cargo build`).
+
+- **Bước B — Biên dịch `streamtv.exe`** (trong PowerShell, `rustup` tự dùng bản `nightly-2026-12-29` từ `rust-toolchain.toml`):
+  ```powershell
+  # 1) Biên dịch tối ưu dung lượng tối đa (~6.20 MiB, dùng build-std + panic=immediate-abort):
+  $env:STREAMTV_SKIP_DLL_FETCH = "1"
+  $env:CARGO_PROFILE_RELEASE_PANIC = "immediate-abort"
+  cargo build --release --target x86_64-pc-windows-msvc -Z panic-immediate-abort -Z build-std=std,panic_abort
+  # File thực thi nằm tại: target\x86_64-pc-windows-msvc\release\streamtv.exe
+
+  # 2) Hoặc biên dịch release tiêu chuẩn nhanh hơn (~7.5 MiB, không cần build-std):
+  cargo build --release
+  # File thực thi nằm tại: target\release\streamtv.exe
+  ```
+
 ---
 
 ### Linux (Wayland & X11)
@@ -238,9 +265,27 @@ Script [`scripts/build-linux.sh`](scripts/build-linux.sh) hỗ trợ đầy đ�
   nix-shell -p pkg-config mpv vulkan-loader libxkbcommon wayland libxcb openssl sqlite ffmpeg
   ```
 
+#### 3. Biên dịch thủ công (không dùng script)
+
+Sau khi đã cài phụ thuộc theo distro ở mục 2 (`rustup` tự dùng bản `nightly-2026-12-29` + `rust-src` từ `rust-toolchain.toml`):
+
+```bash
+# 1) Biên dịch tối ưu dung lượng tối đa (dùng build-std + panic=immediate-abort):
+HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
+  cargo build --release --target "$HOST_TRIPLE" -Z panic-immediate-abort -Z build-std=std,panic_abort
+# File thực thi nằm tại: target/${HOST_TRIPLE}/release/streamtv
+
+# 2) Hoặc biên dịch release tiêu chuẩn (không cần build-std):
+cargo build --release
+# File thực thi nằm tại: target/release/streamtv
+```
+
 Chạy ứng dụng sau khi build:
 ```bash
 ./target/release/streamtv
+# Hoặc nếu build theo Cách 1:
+./target/${HOST_TRIPLE}/release/streamtv
 ```
 
 ---
