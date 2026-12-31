@@ -1,7 +1,7 @@
 # Builds a self-contained Windows Portable bundle (.7z LZMA2 or .zip) for StreamTV.
-# Usage: .\packaging\windows\build-portable.ps1 [-Version 0.1.0] [-SkipBuild] [-Format 7z|zip]
+# Usage: .\packaging\windows\build-portable.ps1 [-Version 0.1.1] [-SkipBuild] [-Format 7z|zip]
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.1.1",
     [switch]$SkipBuild,
     [ValidateSet("7z", "zip")]
     [string]$Format = "7z"

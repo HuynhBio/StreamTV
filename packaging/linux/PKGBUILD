@@ -1,12 +1,12 @@
 # Maintainer: Nguyễn Nhật Huỳnh
 pkgname=streamtv
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Lightweight GPU-accelerated IPTV desktop player built with Rust, GPUI, and libmpv"
 arch=('x86_64' 'aarch64')
 url="https://github.com/HuynhBio/StreamTV"
 license=('GPL-3.0-or-later')
-depends=('mpv' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libxcb')
+depends=('mpv' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libxcb' 'openssl' 'sqlite')
 optdepends=(
   'ffmpeg: scheduled background recording and remuxing'
   'acestream-engine: AceStream channel playback'

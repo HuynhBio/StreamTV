@@ -3,7 +3,7 @@
 # Requires: cargo (unless SKIP_BUILD=1), rpmbuild (on PATH)
 set -euo pipefail
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.1.1}"
 RELEASE="${2:-1}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
