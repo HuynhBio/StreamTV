@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Cross-compiles a minimal IPTV-focused libmpv-2.dll for Windows x86_64 (~12-14 MiB unpacked,
+# Builds a minimal IPTV-focused libmpv-2.dll for Windows x86_64 (~12-14 MiB unpacked,
 # ~4.5-5.5 MiB compressed with LZMA2) using D3D11/DXVA2 hardware decoding and Windows SChannel TLS.
 #
-# Intended to run on Ubuntu/Debian Linux (or Docker/GitHub Actions) with MinGW-w64:
-#   sudo apt-get install -y mingw-w64 meson ninja-build nasm yasm pkg-config git cmake python3
+# Supported host environments:
+#   1. Native Windows MSYS2 MINGW64 (pacman -S mingw-w64-x86_64-{toolchain,meson,ninja,nasm,yasm,pkgconf,cmake} git make)
+#   2. Linux / WSL / Docker cross-compile (apt install mingw-w64 meson ninja-build nasm yasm pkg-config git cmake python3)
 #
 # Usage: ./packaging/windows/build-minimal-mpv.sh [output_dir]
 set -euo pipefail
@@ -17,16 +18,35 @@ FFMPEG_TAG="${FFMPEG_TAG:-n7.1.1}"
 MPV_TAG="${MPV_TAG:-v0.40.0}"
 LIBPLACEBO_TAG="${LIBPLACEBO_TAG:-v7.349.0}"
 
+HOST_OS="$(uname -s)"
+IS_MSYS=0
+case "$HOST_OS" in
+  MINGW*|MSYS*|CYGWIN*) IS_MSYS=1 ;;
+esac
+
 mkdir -p "$WORK_DIR" "$PREFIX" "$OUT_DIR"
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+if [ "$IS_MSYS" -eq 1 ]; then
+  export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:/mingw64/lib/pkgconfig"
+  export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:/mingw64/lib/pkgconfig"
+  STRIP_BIN="strip"
+  FFMPEG_CROSS_ARGS=()
+  MESON_CROSS_ARGS=()
+else
+  STRIP_BIN="x86_64-w64-mingw32-strip"
+  FFMPEG_CROSS_ARGS=(--cross-prefix=x86_64-w64-mingw32-)
+  MESON_CROSS_ARGS=(--cross-file "$WORK_DIR/mingw64-cross.txt")
+fi
 
+echo "==> Host: ${HOST_OS} (MSYS2 native=${IS_MSYS}) | Jobs: ${JOBS}"
 echo "==> [1/4] Fetching FFmpeg ($FFMPEG_TAG), libplacebo ($LIBPLACEBO_TAG), mpv ($MPV_TAG)..."
 cd "$WORK_DIR"
 [ -d ffmpeg ] || git clone --depth 1 --branch "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg.git ffmpeg
 [ -d libplacebo ] || git clone --depth 1 --branch "$LIBPLACEBO_TAG" --recursive https://code.videolan.org/videolan/libplacebo.git libplacebo
 [ -d mpv ] || git clone --depth 1 --branch "$MPV_TAG" https://github.com/mpv-player/mpv.git mpv
 
+if [ "$IS_MSYS" -eq 0 ]; then
 cat > "$WORK_DIR/mingw64-cross.txt" <<EOF
 [binaries]
 c = 'x86_64-w64-mingw32-gcc'
@@ -48,13 +68,14 @@ cpp_args = ['-Os', '-ffunction-sections', '-fdata-sections']
 c_link_args = ['-Wl,--gc-sections', '-static-libgcc']
 cpp_link_args = ['-Wl,--gc-sections', '-static-libgcc', '-static-libstdc++']
 EOF
+fi
 
 echo "==> [2/4] Building minimal IPTV FFmpeg (D3D11VA/DXVA2 + SChannel TLS)..."
 cd "$WORK_DIR/ffmpeg"
 ./configure \
   --arch=x86_64 \
   --target-os=mingw32 \
-  --cross-prefix=x86_64-w64-mingw32- \
+  "${FFMPEG_CROSS_ARGS[@]}" \
   --prefix="$PREFIX" \
   --pkg-config=pkg-config \
   --enable-static \
@@ -83,8 +104,9 @@ make install
 
 echo "==> [3/4] Building minimal libplacebo (D3D11 only, no Vulkan/shaderc)..."
 cd "$WORK_DIR/libplacebo"
+rm -rf build
 meson setup build \
-  --cross-file "$WORK_DIR/mingw64-cross.txt" \
+  "${MESON_CROSS_ARGS[@]}" \
   --prefix="$PREFIX" \
   --default-library=static \
   --buildtype=minsize \
@@ -102,8 +124,17 @@ ninja -C build -j"$JOBS" install
 
 echo "==> [4/4] Building minimal IPTV libmpv-2.dll..."
 cd "$WORK_DIR/mpv"
+rm -rf build
+EXTRA_MPV_ARGS=()
+if [ "$IS_MSYS" -eq 1 ]; then
+  EXTRA_MPV_ARGS=(
+    -Dc_args="-Os -ffunction-sections -fdata-sections"
+    -Dc_link_args="-Wl,--gc-sections -static-libgcc"
+  )
+fi
 meson setup build \
-  --cross-file "$WORK_DIR/mingw64-cross.txt" \
+  "${MESON_CROSS_ARGS[@]}" \
+  "${EXTRA_MPV_ARGS[@]}" \
   --prefix="$PREFIX" \
   --buildtype=minsize \
   -Dlibmpv=true \
@@ -129,9 +160,8 @@ meson setup build \
   -Dwasapi=enabled \
   -Dwin32-threads=enabled
 ninja -C build -j"$JOBS"
-x86_64-w64-mingw32-strip --strip-unneeded build/libmpv-2.dll
+"$STRIP_BIN" --strip-unneeded build/libmpv-2.dll
 
 cp build/libmpv-2.dll "$OUT_DIR/libmpv-2.dll"
 sha256sum "$OUT_DIR/libmpv-2.dll" | tee "$OUT_DIR/libmpv-2.dll.sha256"
 ls -lh "$OUT_DIR/libmpv-2.dll"
-
