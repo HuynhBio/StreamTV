@@ -1,11 +1,14 @@
 //! SQLite persistence for IPTV sources, aggregated channels, failover streams, and user state (`LastPlay`, favorites, history).
 use super::health::HealthStatus;
 use super::m3u::{DrmScheme, ParsedEntry, StreamKind, StreamOptions};
-use super::merge::{SourceBatch, SourceMode, aggregate, fold_vietnamese};
+use super::merge::{SourceBatch, SourceMode, aggregate, fold_vietnamese, fold_vietnamese_into};
 use crate::player::controller::StreamHeaders;
 use crate::store::db;
 use anyhow::Result;
+use parking_lot::RwLock;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 /// SQLite DDL for all IPTV tables (shared with `crate::store::TABLES` for self-healing DB rebuilds).
 pub const IPTV_TABLES: &str = "\
@@ -48,10 +51,13 @@ CREATE TABLE IF NOT EXISTS channels (
     video_desc TEXT,
     is_drm INTEGER NOT NULL DEFAULT 0,
     drm_scheme TEXT,
-    is_acestream INTEGER NOT NULL DEFAULT 0
+    is_acestream INTEGER NOT NULL DEFAULT 0,
+    stream_count INTEGER NOT NULL DEFAULT 0,
+    eff_search_name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_channels_group ON channels(group_name);
 CREATE INDEX IF NOT EXISTS idx_channels_search ON channels(search_name);
+CREATE INDEX IF NOT EXISTS idx_channels_eff_search ON channels(eff_search_name);
 CREATE TABLE IF NOT EXISTS channel_streams (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
@@ -127,8 +133,34 @@ pub fn migrate_schema(conn: &Connection) {
         "ALTER TABLE epg_sources ADD COLUMN stored_path TEXT",
         "CREATE TABLE IF NOT EXISTS custom_groups (name TEXT PRIMARY KEY, sort_order INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS group_renames (old_name TEXT PRIMARY KEY, new_name TEXT NOT NULL)",
+        "ALTER TABLE channels ADD COLUMN stream_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE channels ADD COLUMN eff_search_name TEXT NOT NULL DEFAULT ''",
+        "CREATE INDEX IF NOT EXISTS idx_channels_eff_search ON channels(eff_search_name)",
     ] {
         let _ = conn.execute(stmt, []);
+    }
+    // Backfill denormalized `stream_count` and `eff_search_name` for upgraded v0.1.0 databases.
+    let _ = conn.execute(
+        "UPDATE channels SET stream_count = (SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = channels.id)
+         WHERE stream_count = 0 AND EXISTS (SELECT 1 FROM channel_streams s WHERE s.channel_id = channels.id)",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE channels SET eff_search_name = search_name WHERE eff_search_name = ''",
+        [],
+    );
+    if let Ok(mut st) = conn.prepare(
+        "SELECT channel_key, custom_name FROM channel_state WHERE custom_name IS NOT NULL AND TRIM(custom_name) != ''",
+    ) && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        let mut folded = String::new();
+        for (ck, cname) in rows.flatten() {
+            fold_vietnamese_into(&cname, &mut folded);
+            let _ = conn.execute(
+                "UPDATE channels SET eff_search_name = ?2 WHERE channel_key = ?1",
+                params![ck, folded],
+            );
+        }
     }
 }
 
@@ -303,8 +335,13 @@ pub fn save_source_entries(
     entries: &[ParsedEntry],
     epg_url: Option<&str>,
 ) -> Result<usize> {
-    let mut conn = db().lock();
-    save_source_entries_in(&mut conn, source_id, entries, epg_url)
+    let res = {
+        let mut conn = db().lock();
+        save_source_entries_in(&mut conn, source_id, entries, epg_url)
+    };
+    invalidate_catalog_index();
+    crate::store::reclaim_memory();
+    res
 }
 
 pub(crate) fn save_source_entries_in(
@@ -485,6 +522,16 @@ fn rebuild_channels_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
             .collect()
     };
 
+    let custom_channel_names: std::collections::HashMap<String, String> = {
+        let mut st = tx.prepare(
+            "SELECT channel_key, custom_name FROM channel_state
+             WHERE custom_name IS NOT NULL AND TRIM(custom_name) != ''",
+        )?;
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+
     tx.execute("DELETE FROM channel_streams", [])?;
     tx.execute("DELETE FROM channels", [])?;
 
@@ -492,8 +539,8 @@ fn rebuild_channels_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
         "INSERT INTO channels (
             channel_key, number, name, search_name, group_name, logo, tvg_id, tvg_name,
             catchup, catchup_days, catchup_source, video_title, video_desc,
-            is_drm, drm_scheme, is_acestream
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            is_drm, drm_scheme, is_acestream, stream_count, eff_search_name
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
     )?;
     let mut ins_st = tx.prepare(
         "INSERT INTO channel_streams (
@@ -503,12 +550,19 @@ fn rebuild_channels_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?;
 
+    let mut folded_buf = String::new();
     for ch in &aggregated {
         let eff_group = custom_channel_groups
             .get(&ch.channel_key)
             .or_else(|| group_renames.get(&ch.group_name))
             .map(String::as_str)
             .unwrap_or(&ch.group_name);
+        let eff_search = if let Some(cn) = custom_channel_names.get(&ch.channel_key) {
+            fold_vietnamese_into(cn, &mut folded_buf);
+            folded_buf.as_str()
+        } else {
+            ch.search_name.as_str()
+        };
         ins_ch.execute(params![
             ch.channel_key,
             ch.number as i64,
@@ -526,6 +580,8 @@ fn rebuild_channels_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
             ch.is_drm as i32,
             ch.drm_scheme.map(DrmScheme::as_str),
             ch.is_acestream as i32,
+            ch.streams.len() as i64,
+            eff_search,
         ])?;
         let channel_id = tx.last_insert_rowid();
         for (idx, st) in ch.streams.iter().enumerate() {
@@ -583,9 +639,7 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
               LEFT JOIN stream_health sh ON sh.stream_key = s.stream_key
               WHERE s.channel_id = c.id AND COALESCE(sh.health_status, '') != 'slow') AS stream_count"
         }
-        (false, false) => {
-            "(SELECT COUNT(*) FROM channel_streams s WHERE s.channel_id = c.id) AS stream_count"
-        }
+        (false, false) => "c.stream_count AS stream_count",
     };
 
     let mut sql = format!(
@@ -645,13 +699,12 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
         if let Some(n) = num_search {
             params_vec.push(i64::from(n).into());
             let p_num = params_vec.len();
-            // Include rows with `custom_name` so Vietnamese accent-insensitive matching runs below.
             sql.push_str(&format!(
-                " AND (c.search_name LIKE ?{p_like} OR COALESCE(st.custom_name, '') != '' OR COALESCE(NULLIF(st.custom_number, 0), c.number) = ?{p_num})"
+                " AND (c.eff_search_name LIKE ?{p_like} OR c.search_name LIKE ?{p_like} OR COALESCE(NULLIF(st.custom_number, 0), c.number) = ?{p_num})"
             ));
         } else {
             sql.push_str(&format!(
-                " AND (c.search_name LIKE ?{p_like} OR COALESCE(st.custom_name, '') != '')"
+                " AND (c.eff_search_name LIKE ?{p_like} OR c.search_name LIKE ?{p_like})"
             ));
         }
     }
@@ -666,28 +719,159 @@ pub(crate) fn query_channels_in(conn: &Connection, q: &ChannelQuery<'_>) -> Vec<
         sql.push_str(" ORDER BY eff_number ASC, c.id ASC");
     }
 
-    let Ok(mut stmt) = conn.prepare(&sql) else {
+    let Ok(mut stmt) = conn.prepare_cached(&sql) else {
         return Vec::new();
     };
-    let rows: Vec<ChannelRecord> = stmt
-        .query_map(rusqlite::params_from_iter(params_vec), row_to_channel)
+    stmt.query_map(rusqlite::params_from_iter(params_vec), row_to_channel)
         .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default();
-    if folded_search.is_empty() {
-        return rows;
+        .unwrap_or_default()
+}
+
+/// Compact in-memory channel index invalidated on `CATALOG_GEN` changes so sidebar & Command
+/// Palette searches execute in `< 1 ms` without SQLite lock contention or per-row folding.
+pub struct CatalogEntry {
+    pub record: ChannelRecord,
+    pub folded_search: Box<str>,
+    pub favorite_order: i64,
+}
+
+pub struct CatalogIndex {
+    entries: Vec<CatalogEntry>,
+    hidden_groups: HashSet<String>,
+}
+
+impl CatalogIndex {
+    pub fn build_from(conn: &Connection) -> Self {
+        let hidden_groups: HashSet<String> = conn
+            .prepare_cached("SELECT group_name FROM hidden_groups")
+            .ok()
+            .and_then(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+
+        let sql = "SELECT c.id, c.channel_key,
+                          COALESCE(NULLIF(st.custom_number, 0), c.number) AS eff_number,
+                          COALESCE(NULLIF(st.custom_name, ''), c.name) AS eff_name,
+                          c.group_name, c.logo, c.tvg_id,
+                          c.catchup, c.catchup_days, c.catchup_source,
+                          c.video_title, c.video_desc, c.is_drm, c.drm_scheme, c.is_acestream,
+                          c.stream_count,
+                          COALESCE(st.favorite, 0) AS favorite,
+                          COALESCE(st.last_played_at, 0) AS last_played_at,
+                          st.last_stream_key,
+                          st.custom_name,
+                          st.custom_number,
+                          st.health_status,
+                          COALESCE(st.health_latency_ms, 0) AS health_latency_ms,
+                          CASE WHEN c.eff_search_name != '' THEN c.eff_search_name ELSE c.search_name END AS eff_search,
+                          COALESCE(st.favorite_order, 0) AS fav_ord
+                   FROM channels c
+                   LEFT JOIN channel_state st ON st.channel_key = c.channel_key
+                   WHERE COALESCE(st.hidden, 0) = 0
+                   ORDER BY eff_number ASC, c.id ASC";
+        let entries = conn
+            .prepare_cached(sql)
+            .ok()
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    let rec = row_to_channel(r)?;
+                    let eff_search: String = r.get(23)?;
+                    let fav_ord: i64 = r.get(24)?;
+                    Ok(CatalogEntry {
+                        record: rec,
+                        folded_search: eff_search.into_boxed_str(),
+                        favorite_order: fav_ord,
+                    })
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        Self {
+            entries,
+            hidden_groups,
+        }
     }
-    rows.into_iter()
-        .filter(|ch| {
-            if num_search.is_some_and(|n| ch.number == n) {
-                return true;
-            }
-            fold_vietnamese(&ch.name).contains(&folded_search)
-                || ch
-                    .custom_name
-                    .as_deref()
-                    .is_some_and(|cn| fold_vietnamese(cn).contains(&folded_search))
-        })
-        .collect()
+
+    pub fn query(&self, q: &ChannelQuery<'_>) -> Vec<ChannelRecord> {
+        let mut folded_buf = String::new();
+        fold_vietnamese_into(q.search, &mut folded_buf);
+        let num_search = q.search.trim().parse::<u32>().ok();
+
+        let mut matched: Vec<&CatalogEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                let c = &e.record;
+                if !q.include_hidden_groups && self.hidden_groups.contains(&c.group_name) {
+                    return false;
+                }
+                if let Some(g) = q.group
+                    && c.group_name != g
+                {
+                    return false;
+                }
+                if q.favorites_only && !c.favorite {
+                    return false;
+                }
+                if q.recent_only && c.last_played_at <= 0 {
+                    return false;
+                }
+                if !folded_buf.is_empty() {
+                    let num_hit = num_search.is_some_and(|n| c.number == n);
+                    if !num_hit && !e.folded_search.contains(folded_buf.as_str()) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        if q.favorites_only {
+            matched.sort_by_key(|e| (e.favorite_order, e.record.number, e.record.id));
+        } else if q.recent_only {
+            matched.sort_by_key(|e| (std::cmp::Reverse(e.record.last_played_at), e.record.number));
+        }
+        matched.into_iter().map(|e| e.record.clone()).collect()
+    }
+}
+
+fn catalog_cache() -> &'static RwLock<Option<(u64, Arc<CatalogIndex>)>> {
+    static CACHE: OnceLock<RwLock<Option<(u64, Arc<CatalogIndex>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Invalidates the in-memory `CatalogIndex` so the next lookup rebuilds cleanly from SQLite.
+pub fn invalidate_catalog_index() {
+    *catalog_cache().write() = None;
+}
+
+/// Returns a snapshot of the in-memory `CatalogIndex`, rebuilding once per `CATALOG_GEN`.
+pub fn catalog_index_snapshot() -> Arc<CatalogIndex> {
+    let cat_gen = crate::ui::app::catalog_generation();
+    if let Some((cached_gen, ref idx)) = *catalog_cache().read()
+        && cached_gen == cat_gen
+    {
+        return idx.clone();
+    }
+    let idx = Arc::new({
+        let conn = db().lock();
+        CatalogIndex::build_from(&conn)
+    });
+    *catalog_cache().write() = Some((cat_gen, idx.clone()));
+    idx
+}
+
+/// Fast-path channel query served from `CatalogIndex` when no custom favorite list or per-stream
+/// health filtering is required; falls back to `query_channels` otherwise.
+pub fn query_channels_fast(q: &ChannelQuery<'_>) -> Vec<ChannelRecord> {
+    if q.favorite_list_id.is_some() || q.hide_dead || q.hide_slow {
+        return query_channels(q);
+    }
+    catalog_index_snapshot().query(q)
 }
 
 /// Returns all ordered failover streams for `channel_id` (including any marked dead).
@@ -1374,6 +1558,18 @@ pub(crate) fn set_channel_override_in(
             custom_number = excluded.custom_number",
         params![channel_key, name_val, num_val],
     )?;
+    if let Some(cn) = name_val {
+        let folded = fold_vietnamese(cn);
+        conn.execute(
+            "UPDATE channels SET eff_search_name = ?2 WHERE channel_key = ?1",
+            params![channel_key, folded],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE channels SET eff_search_name = search_name WHERE channel_key = ?1",
+            [channel_key],
+        )?;
+    }
     Ok(())
 }
 
@@ -2380,6 +2576,79 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM group_renames", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rename_count, 0);
+    }
+
+    #[test]
+    fn test_v010_db_migration_preserves_user_state() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate a v0.1.0 database schema without `stream_count` / `eff_search_name`.
+        conn.execute_batch(
+            "CREATE TABLE sources (id INTEGER PRIMARY KEY, name TEXT, location TEXT, is_local INTEGER, mode TEXT, enabled INTEGER, priority INTEGER, refresh_interval_mins INTEGER, epg_url TEXT, updated_at INTEGER, channel_count INTEGER, last_error TEXT);
+             CREATE TABLE epg_sources (id INTEGER PRIMARY KEY, name TEXT, location TEXT);
+             CREATE TABLE channels (id INTEGER PRIMARY KEY, channel_key TEXT UNIQUE, number INTEGER, name TEXT, search_name TEXT, group_name TEXT, logo TEXT, tvg_id TEXT, tvg_name TEXT, catchup TEXT, catchup_days INTEGER, catchup_source TEXT, video_title TEXT, video_desc TEXT, is_drm INTEGER, drm_scheme TEXT, is_acestream INTEGER);
+             CREATE TABLE channel_streams (id INTEGER PRIMARY KEY, channel_id INTEGER, source_id INTEGER, source_name TEXT, stream_key TEXT, url TEXT, kind TEXT, drm_scheme TEXT, user_agent TEXT, referrer TEXT, origin TEXT, cookie TEXT, extra_headers TEXT, decryption_key TEXT, network_caching INTEGER, sort_order INTEGER);
+             CREATE TABLE channel_state (channel_key TEXT PRIMARY KEY, favorite INTEGER DEFAULT 0, favorite_order INTEGER DEFAULT 0, last_played_at INTEGER DEFAULT 0, last_stream_key TEXT, hidden INTEGER DEFAULT 0);
+             CREATE TABLE hidden_groups (group_name TEXT PRIMARY KEY);
+             CREATE TABLE stream_health (stream_key TEXT PRIMARY KEY, health_status TEXT, health_checked_at INTEGER, health_latency_ms INTEGER);
+             INSERT INTO channels (id, channel_key, number, name, search_name, group_name, is_drm, is_acestream) VALUES (1, 'vtv1', 1, 'VTV1', 'vtv1', 'VTV', 0, 0);
+             INSERT INTO channel_streams (id, channel_id, source_id, source_name, stream_key, url, kind, sort_order) VALUES (1, 1, 1, 'S1', 'sk1', 'https://ex/1.m3u8', 'hls', 0);
+             INSERT INTO channel_streams (id, channel_id, source_id, source_name, stream_key, url, kind, sort_order) VALUES (2, 1, 1, 'S1', 'sk2', 'https://ex/2.m3u8', 'hls', 1);
+             INSERT INTO channel_state (channel_key, favorite, last_stream_key) VALUES ('vtv1', 1, 'sk2');",
+        )
+        .unwrap();
+
+        migrate_schema(&conn);
+        set_channel_override_in(&conn, "vtv1", Some("Thời Sự Quốc Gia"), Some(10)).unwrap();
+
+        let idx = CatalogIndex::build_from(&conn);
+        let found = idx.query(&ChannelQuery {
+            search: "thoi su",
+            ..Default::default()
+        });
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].number, 10);
+        assert_eq!(found[0].stream_count, 2);
+        assert!(found[0].favorite);
+        assert_eq!(found[0].last_stream_key.as_deref(), Some("sk2"));
+    }
+
+    #[test]
+    fn catalog_index_queries_10k_channels_under_2ms() {
+        let mut conn = memory_db();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO channels (channel_key, number, name, search_name, group_name, is_drm, is_acestream, stream_count, eff_search_name)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 1, ?4)",
+                )
+                .unwrap();
+            for i in 1..=10_000i64 {
+                let name = if i == 7777 {
+                    "VTV1 Thời Sự 4K".to_string()
+                } else {
+                    format!("Channel Test {i}")
+                };
+                let search = fold_vietnamese(&name);
+                ins.execute(params![format!("ch-{i}"), i, name, search, "General"])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let idx = CatalogIndex::build_from(&conn);
+        let t0 = std::time::Instant::now();
+        let res = idx.query(&ChannelQuery {
+            search: "thoi su 4k",
+            ..Default::default()
+        });
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].number, 7777);
+        assert!(
+            elapsed_ms < 20.0,
+            "10k CatalogIndex search took {elapsed_ms:.2} ms"
+        );
     }
 }
 

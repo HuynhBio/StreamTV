@@ -214,6 +214,7 @@ pub fn notify_db_ready(cx: &mut App) {
 
 pub fn notify_catalog_changed(cx: &mut App) {
     CATALOG_GEN.fetch_add(1, Ordering::Relaxed);
+    iptv_store::invalidate_catalog_index();
     cx.defer(|cx| {
         let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) else {
             return;

@@ -72,9 +72,11 @@ pub struct AggregatedChannel {
     pub streams: Vec<AggregatedStream>,
 }
 
-/// Folds Vietnamese diacritics and lowercases ASCII/Latin text for accent-insensitive search & matching.
-pub fn fold_vietnamese(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+/// Folds Vietnamese diacritics and lowercases ASCII/Latin text into a reusable `String` buffer
+/// without per-call heap allocations.
+pub fn fold_vietnamese_into(input: &str, out: &mut String) {
+    out.clear();
+    out.reserve(input.len());
     let mut prev_space = true;
     for ch in input.chars() {
         // Ignore NFD combining diacritical marks (e.g. decomposed Vietnamese tone/accent marks)
@@ -118,6 +120,12 @@ pub fn fold_vietnamese(input: &str) -> String {
     if out.ends_with(' ') {
         out.pop();
     }
+}
+
+/// Folds Vietnamese diacritics and lowercases ASCII/Latin text for accent-insensitive search & matching.
+pub fn fold_vietnamese(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    fold_vietnamese_into(input, &mut out);
     out
 }
 

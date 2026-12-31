@@ -121,7 +121,7 @@ impl TvSidebar {
                         .filter(|lid| fav_lists.iter().any(|l| l.id == *lid));
                     let valid_group = selected_group
                         .filter(|sel| groups.iter().any(|(g, _)| g == sel));
-                    let rows = iptv_store::query_channels(&ChannelQuery {
+                    let rows = iptv_store::query_channels_fast(&ChannelQuery {
                         search: &q_text,
                         group: valid_group.as_deref(),
                         favorites_only: valid_fav_list.is_none()
