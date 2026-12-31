@@ -1,10 +1,10 @@
-//! Icon assets: the gpui-kit Lucide subset plus extra icons needed by StreamTV.
+//! Self-contained Lucide SVG icon subset for StreamTV (zero external asset-pack crate).
 use gpui_kit::{AssetSource, SharedString};
 use std::borrow::Cow;
 
 const SVG_HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#;
 
-const EXTRA: &[(&str, &str)] = &[
+const ICONS: &[(&str, &str)] = &[
     ("icons/play-fill.svg", r#"<path fill="currentColor" d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/>"#),
     ("icons/pause-fill.svg", r#"<rect fill="currentColor" x="14" y="3" width="5" height="18" rx="1"/><rect fill="currentColor" x="5" y="3" width="5" height="18" rx="1"/>"#),
     ("icons/tv.svg", r#"<path d="m17 2-5 5-5-5"/><rect width="20" height="15" x="2" y="7" rx="2"/>"#),
@@ -42,6 +42,20 @@ const EXTRA: &[(&str, &str)] = &[
     ("icons/skip-back.svg", r#"<polygon points="19 20 9 12 19 4 19 20"/><line x1="5" x2="5" y1="19" y2="5"/>"#),
     ("icons/skip-forward.svg", r#"<polygon points="5 4 15 12 5 20 5 4"/><line x1="19" x2="19" y1="5" y2="19"/>"#),
     ("icons/monitor.svg", r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#),
+    // Previously served by `gpui-kit-assets`:
+    ("icons/check.svg", r#"<path d="M20 6 9 17l-5-5"/>"#),
+    ("icons/circle-alert.svg", r#"<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>"#),
+    ("icons/loader-circle.svg", r#"<path d="M21 12a9 9 0 1 1-6.219-8.56"/>"#),
+    ("icons/maximize.svg", r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#),
+    ("icons/minimize.svg", r#"<path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/>"#),
+    ("icons/minus.svg", r#"<path d="M5 12h14"/>"#),
+    ("icons/picture-in-picture.svg", r#"<path d="M2 10h6V4"/><path d="m2 4 6 6"/><path d="M21 10V7a2 2 0 0 0-2-2h-7"/><path d="M3 14v2a2 2 0 0 0 2 2h3"/><rect x="12" y="14" width="10" height="7" rx="1"/>"#),
+    ("icons/refresh-cw.svg", r#"<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>"#),
+    ("icons/settings.svg", r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>"#),
+    ("icons/square.svg", r#"<rect width="18" height="18" x="3" y="3" rx="2"/>"#),
+    ("icons/volume-2.svg", r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>"#),
+    ("icons/volume-x.svg", r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/>"#),
+    ("icons/x.svg", r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#),
 ];
 
 pub struct Assets;
@@ -60,16 +74,89 @@ impl AssetSource for Assets {
                 crate::ui::app_icon::logo_svg(accent).into_bytes(),
             )));
         }
-        if let Some((_, body)) = EXTRA.iter().find(|(p, _)| *p == path) {
+        if let Some((_, body)) = ICONS.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Owned(
                 format!("{SVG_HEAD}{body}</svg>").into_bytes(),
             )));
         }
-        gpui_kit::assets::AllAssets.load(path)
+        Ok(None)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        gpui_kit::assets::AllAssets.list(path)
+        Ok(ICONS
+            .iter()
+            .filter(|(p, _)| p.starts_with(path))
+            .map(|(p, _)| SharedString::from(*p))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_used_svg_icons_load_without_gpui_kit_assets() {
+        const REQUIRED: &[&str] = &[
+            "activity",
+            "arrow-down",
+            "arrow-up",
+            "audio-lines",
+            "bell",
+            "calendar",
+            "camera",
+            "captions",
+            "check",
+            "chevron-down",
+            "chevron-left",
+            "chevron-right",
+            "chevron-up",
+            "circle-alert",
+            "circle-dot",
+            "external-link",
+            "eye",
+            "eye-off",
+            "hard-drive",
+            "history",
+            "list",
+            "loader-circle",
+            "maximize",
+            "minimize",
+            "minus",
+            "monitor",
+            "panel-left",
+            "panel-right",
+            "pause-fill",
+            "pencil",
+            "picture-in-picture",
+            "pin",
+            "play-fill",
+            "plus",
+            "refresh-cw",
+            "rotate-cw",
+            "search",
+            "settings",
+            "skip-back",
+            "skip-forward",
+            "sliders-horizontal",
+            "square",
+            "star",
+            "star-fill",
+            "trash-2",
+            "tv",
+            "volume-2",
+            "volume-x",
+            "wifi",
+            "x",
+        ];
+        for name in REQUIRED {
+            let path = format!("icons/{name}.svg");
+            let bytes = Assets
+                .load(&path)
+                .expect("asset load ok")
+                .unwrap_or_else(|| panic!("missing icon: {path}"));
+            assert!(bytes.starts_with(b"<svg"), "invalid svg for {path}");
+        }
     }
 }
 

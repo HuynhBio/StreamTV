@@ -1,6 +1,6 @@
 //! Shared page scrolling and layout helpers.
+use super::scrollbar::{Scrollbar, ScrollbarMode};
 use super::*;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 pub fn page_scroll(id: &'static str, handle: &ScrollHandle) -> PageScroll {
     PageScroll {
