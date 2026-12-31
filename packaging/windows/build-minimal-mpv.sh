@@ -70,6 +70,7 @@ cpp_link_args = ['-Wl,--gc-sections', '-static-libgcc', '-static-libstdc++']
 EOF
 fi
 
+if [ "${FORCE_REBUILD:-0}" -eq 1 ] || [ ! -f "$PREFIX/lib/pkgconfig/libavcodec.pc" ]; then
 echo "==> [2/4] Building minimal IPTV FFmpeg (D3D11VA/DXVA2 + SChannel TLS)..."
 cd "$WORK_DIR/ffmpeg"
 ./configure \
@@ -101,8 +102,11 @@ cd "$WORK_DIR/ffmpeg"
   --extra-ldflags="-Wl,--gc-sections"
 make -j"$JOBS"
 make install
+else
+echo "==> [2/4] Reusing already-built FFmpeg in $PREFIX (set FORCE_REBUILD=1 to rebuild)."
+fi
 
-echo "==> [3/4] Building minimal libplacebo (D3D11 only, no Vulkan/shaderc)..."
+echo "==> [3/4] Building minimal libplacebo (core only — no Vulkan/shaderc/spirv-cross)..."
 cd "$WORK_DIR/libplacebo"
 rm -rf build
 meson setup build \
@@ -112,7 +116,7 @@ meson setup build \
   --buildtype=minsize \
   -Dvulkan=disabled \
   -Dopengl=disabled \
-  -Dd3d11=enabled \
+  -Dd3d11=disabled \
   -Dshaderc=disabled \
   -Dglslang=disabled \
   -Dlcms=disabled \
@@ -153,11 +157,12 @@ meson setup build \
   -Dvulkan=disabled \
   -Dshaderc=disabled \
   -Dspirv-cross=disabled \
-  -Dgl=disabled \
+  -Dgl=enabled \
+  -Dgl-win32=enabled \
   -Ddirect3d=disabled \
-  -Dd3d11=enabled \
+  -Dd3d11=disabled \
   -Dd3d-hwaccel=enabled \
-  -Dd3d9-hwaccel=disabled \
+  -Dd3d9-hwaccel=enabled \
   -Dwasapi=enabled \
   -Dwin32-threads=enabled
 ninja -C build -j"$JOBS"
