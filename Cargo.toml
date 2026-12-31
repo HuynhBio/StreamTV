@@ -11,9 +11,8 @@ gpui = { package = "gpui-pre", path = "vendor/gpui-pre" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "3", features = ["json", "socks-proxy"] }
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip", "json", "socks-proxy"] }
 url = "2"
-rusqlite = { version = "0.43", features = ["bundled"] }
 parking_lot = "0.12"
 sha2 = "0.11"
 base64 = "0.22"
@@ -34,11 +33,13 @@ mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_windows = { package = "gpui-pre-windows", path = "vendor/gpui-pre-windows" }
+rusqlite = { version = "0.43", features = ["bundled"] }
 # already in the tree through GPUI's Windows backend
 windows = { version = "0.62", features = ["Foundation", "Media", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_linux = { package = "gpui-pre-linux", path = "vendor/gpui-pre-linux" }
+rusqlite = "0.43"
 # already in the tree through GPUI (ashpd); MPRIS for the desktop's media widget, see src/mpris.rs
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }

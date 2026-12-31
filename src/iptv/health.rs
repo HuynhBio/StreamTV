@@ -703,7 +703,7 @@ fn build_probe_agent() -> (ureq::Agent, Option<String>) {
     let s = store::settings_snapshot();
     let udpxy = (!s.udpxy_url.trim().is_empty()).then(|| s.udpxy_url.clone());
 
-    let mut builder = ureq::Agent::config_builder()
+    let mut builder = crate::http::agent_config_builder()
         .ip_family(crate::http::ip_family(&s))
         .http_status_as_error(false)
         .timeout_connect(Some(PROBE_CONNECT_TIMEOUT))
@@ -998,7 +998,7 @@ mod tests {
     #[test]
     fn probes_live_http_200_and_rejects_html_empty_m3u8_and_404() {
         let (addr, server) = spawn_mock_http(4);
-        let agent = ureq::Agent::config_builder()
+        let agent = crate::http::agent_config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(3)))
             .build()
@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn filters_parsed_entries_by_import_quality() {
         let (addr, server) = spawn_mock_http(4);
-        let agent = ureq::Agent::config_builder()
+        let agent = crate::http::agent_config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(3)))
             .build()

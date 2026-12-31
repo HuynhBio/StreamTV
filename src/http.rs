@@ -23,6 +23,15 @@ struct CachedAgent {
     agent: ureq::Agent,
 }
 
+pub(crate) fn agent_config_builder() -> ConfigBuilder<AgentScope> {
+    ureq::Agent::config_builder().tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build(),
+    )
+}
+
 pub fn ip_family(settings: &crate::store::Settings) -> IpFamily {
     if settings.ipv4_only {
         IpFamily::Ipv4Only
@@ -48,7 +57,7 @@ impl NetworkAgent {
         if let Some(current) = cached.iter().find(|c| c.family == family) {
             return current.agent.clone();
         }
-        let mut builder = configure(ureq::Agent::config_builder()).ip_family(family);
+        let mut builder = configure(agent_config_builder()).ip_family(family);
         if !proxy_trimmed.is_empty()
             && let Ok(proxy) = ureq::Proxy::new(proxy_trimmed)
         {

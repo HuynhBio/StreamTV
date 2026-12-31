@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Minimal Linux build script for StreamTV: checks system/Rust dependencies
-# (with optional --install-deps for popular distros) and builds target/release/streamtv.
+# (with optional --install-deps for popular distros) and builds a maximally
+# size-optimized target/release/streamtv using the pinned nightly toolchain
+# (`rust-toolchain.toml` + `-Z build-std=std,panic_abort` + `panic_immediate_abort`).
 #
 # Usage:
 #   ./scripts/build-linux.sh
@@ -15,7 +17,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --install-deps) INSTALL_DEPS=1; shift ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     *)
@@ -49,14 +51,14 @@ esac
 
 print_dep_hint() {
   case "$FAMILY" in
-    debian)   echo "  sudo apt-get update && sudo apt-get install -y build-essential pkg-config libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev" ;;
-    fedora)   echo "  sudo dnf install -y gcc pkgconf-pkg-config mpv-libs mpv-libs-devel vulkan-loader libxkbcommon-devel wayland-devel libxcb-devel" ;;
-    opensuse) echo "  sudo zypper install -y gcc pkg-config libmpv2 mpv-devel libvulkan1 libxkbcommon-devel wayland-devel libxcb-devel" ;;
-    arch)     echo "  sudo pacman -S --needed base-devel pkgconf mpv vulkan-icd-loader libxkbcommon wayland libxcb" ;;
-    alpine)   echo "  sudo apk add build-base pkgconf mpv-dev vulkan-loader libxkbcommon-dev wayland-dev libxcb-dev" ;;
-    void)     echo "  sudo xbps-install -S base-devel pkg-config mpv-devel vulkan-loader libxkbcommon-devel wayland-devel libxcb-devel" ;;
-    nixos)    echo "  nix-shell -p pkg-config mpv vulkan-loader libxkbcommon wayland libxcb" ;;
-    *)        echo "  Install: gcc/cc, pkg-config, libmpv, vulkan-loader, libxkbcommon-dev, wayland-dev, libxcb-dev" ;;
+    debian)   echo "  sudo apt-get update && sudo apt-get install -y build-essential pkg-config libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev libssl-dev libsqlite3-dev" ;;
+    fedora)   echo "  sudo dnf install -y gcc pkgconf-pkg-config mpv-libs mpv-libs-devel vulkan-loader libxkbcommon-devel wayland-devel libxcb-devel openssl-devel sqlite-devel" ;;
+    opensuse) echo "  sudo zypper install -y gcc pkg-config libmpv2 mpv-devel libvulkan1 libxkbcommon-devel wayland-devel libxcb-devel libopenssl-devel sqlite3-devel" ;;
+    arch)     echo "  sudo pacman -S --needed base-devel pkgconf mpv vulkan-icd-loader libxkbcommon wayland libxcb openssl sqlite" ;;
+    alpine)   echo "  sudo apk add build-base pkgconf mpv-dev vulkan-loader libxkbcommon-dev wayland-dev libxcb-dev openssl-dev sqlite-dev" ;;
+    void)     echo "  sudo xbps-install -S base-devel pkg-config mpv-devel vulkan-loader libxkbcommon-devel wayland-devel libxcb-devel openssl-devel sqlite-devel" ;;
+    nixos)    echo "  nix-shell -p pkg-config mpv vulkan-loader libxkbcommon wayland libxcb openssl sqlite" ;;
+    *)        echo "  Install: gcc/cc, pkg-config, libmpv, vulkan-loader, libxkbcommon-dev, wayland-dev, libxcb-dev, openssl-dev, sqlite3-dev" ;;
   esac
 }
 
@@ -69,22 +71,22 @@ install_distro_deps() {
   case "$FAMILY" in
     debian)
       $sudo_cmd apt-get update
-      $sudo_cmd apt-get install -y build-essential pkg-config libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev
+      $sudo_cmd apt-get install -y build-essential pkg-config libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev libssl-dev libsqlite3-dev
       ;;
     fedora)
-      $sudo_cmd dnf install -y gcc pkgconf-pkg-config mpv-libs mpv-libs-devel vulkan-loader libxkbcommon-devel wayland-devel libxcb-devel
+      $sudo_cmd dnf install -y gcc pkgconf-pkg-config mpv-libs mpv-libs-devel vulkan-loader libxkbcommon-devel wayland-devel libxcb-devel openssl-devel sqlite-devel
       ;;
     opensuse)
-      $sudo_cmd zypper --non-interactive install gcc pkg-config libmpv2 mpv-devel libvulkan1 libxkbcommon-devel wayland-devel libxcb-devel
+      $sudo_cmd zypper --non-interactive install gcc pkg-config libmpv2 mpv-devel libvulkan1 libxkbcommon-devel wayland-devel libxcb-devel libopenssl-devel sqlite3-devel
       ;;
     arch)
-      $sudo_cmd pacman -S --needed --noconfirm base-devel pkgconf mpv vulkan-icd-loader libxkbcommon wayland libxcb
+      $sudo_cmd pacman -S --needed --noconfirm base-devel pkgconf mpv vulkan-icd-loader libxkbcommon wayland libxcb openssl sqlite
       ;;
     alpine)
-      $sudo_cmd apk add build-base pkgconf mpv-dev vulkan-loader libxkbcommon-dev wayland-dev libxcb-dev
+      $sudo_cmd apk add build-base pkgconf mpv-dev vulkan-loader libxkbcommon-dev wayland-dev libxcb-dev openssl-dev sqlite-dev
       ;;
     void)
-      $sudo_cmd xbps-install -Sy base-devel pkg-config mpv-devel vulkan-loader libxkbcommon-devel wayland-devel libxcb-devel
+      $sudo_cmd xbps-install -Sy base-devel pkg-config mpv-devel vulkan-loader libxkbcommon-devel wayland-devel libxcb-devel openssl-devel sqlite-devel
       ;;
     *)
       echo "ERROR: automatic --install-deps is unsupported on '${DISTRO_ID}'." >&2
@@ -118,7 +120,7 @@ if [ "${#missing_tools[@]}" -gt 0 ]; then
 fi
 
 missing_libs=()
-for lib in xkbcommon wayland-client xcb; do
+for lib in xkbcommon wayland-client xcb openssl sqlite3; do
   pkg-config --exists "$lib" 2>/dev/null || missing_libs+=("$lib")
 done
 
@@ -137,13 +139,23 @@ if [ "${#missing_libs[@]}" -gt 0 ]; then
   exit 1
 fi
 
-echo "  rustc: $(rustc --version)"
-echo "  cargo: $(cargo --version)"
-echo "  libs:  xkbcommon, wayland-client, xcb, libmpv OK"
+HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+echo "  rustc:  $(rustc --version)"
+echo "  cargo:  $(cargo --version)"
+echo "  target: ${HOST_TRIPLE}"
+echo "  libs:   xkbcommon, wayland-client, xcb, openssl, sqlite3, libmpv OK"
 
 echo ""
-echo "[2/2] Building release executable (cargo build --release)..."
-cargo build --release
+if rustc --version | grep -q 'nightly'; then
+  echo "[2/2] Building release executable (nightly -Z build-std + panic_immediate_abort)..."
+  CARGO_PROFILE_RELEASE_PANIC=immediate-abort cargo build --release --target "$HOST_TRIPLE" -Z panic-immediate-abort -Z build-std=std,panic_abort
+  BUILT_BIN="$ROOT/target/${HOST_TRIPLE}/release/streamtv"
+  mkdir -p "$ROOT/target/release"
+  install -m755 "$BUILT_BIN" "$ROOT/target/release/streamtv"
+else
+  echo "[2/2] Building release executable (cargo build --release)..."
+  cargo build --release
+fi
 
 BIN="$ROOT/target/release/streamtv"
 if [ ! -f "$BIN" ]; then

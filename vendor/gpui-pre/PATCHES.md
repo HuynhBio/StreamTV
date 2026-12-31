@@ -21,3 +21,9 @@ position put the end of the text on the first line. When such a line is wider th
 wrap width, `layout_wrapped_line` now wraps it in logical order (UAX #14 break
 opportunities, honouring `max_lines`), shapes every line on its own and joins them with
 wrap boundaries. Test: `right_to_left_lines_wrap_in_logical_order`.
+
+Binary-size trim (`Cargo.toml`, `src/svg_renderer.rs`, `src/platform.rs`):
+disabled unused `resvg` text/system-fonts/raster-images features (removing
+`fontdb`, `rustybuzz`, `ttf-parser`, `regex`, and duplicate `png 0.17`), gated
+`backtrace` behind `leak-detection`, and trimmed `image` codecs to `jpeg`,
+`png`, `webp` (StreamTV uses pure-path Lucide SVGs and PNG/JPEG/WebP logos).

@@ -1,0 +1,6 @@
+# Pinned nightly toolchain for reproducible `-Z build-std=std,panic_abort`
+# + `panic_immediate_abort` size-optimized builds on both Windows and Linux.
+[toolchain]
+channel = "nightly-2026-12-29"
+components = ["rust-src"]
+

@@ -61,7 +61,7 @@ pub fn build_session(base_url: &str, content_id: &str) -> Result<AceSession> {
 /// Checks whether the AceStream Engine responds on `base_url` within a short timeout.
 pub fn is_engine_running(base_url: &str) -> bool {
     let url = format!("{}/webui/api/service?method=get_version", base_url.trim_end_matches('/'));
-    let agent = ureq::Agent::config_builder()
+    let agent = crate::http::agent_config_builder()
         .timeout_global(Some(Duration::from_millis(1500)))
         .http_status_as_error(false)
         .build()
@@ -205,7 +205,7 @@ pub fn stop_session_async(session: AceSession) {
             "{}/ace/cmd?id={}&pid={}&method=stop",
             session.base_url, session.content_id, session.pid
         );
-        let agent = ureq::Agent::config_builder()
+        let agent = crate::http::agent_config_builder()
             .timeout_global(Some(Duration::from_secs(2)))
             .http_status_as_error(false)
             .build()

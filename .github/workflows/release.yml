@@ -38,7 +38,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-29
+          components: rust-src
 
       - uses: actions/download-artifact@v4
         with:
@@ -77,13 +80,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-29
+          components: rust-src
 
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev pkg-config xz-utils dpkg-dev rpm
+            libmpv-dev libmpv2 libvulkan1 libxkbcommon-dev libwayland-dev libxcb1-dev libssl-dev libsqlite3-dev pkg-config xz-utils dpkg-dev rpm
 
       - name: Build Linux executable, .deb & .rpm
         run: |

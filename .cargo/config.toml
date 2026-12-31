@@ -1,10 +1,17 @@
 # Link the C runtime statically on Windows, so the app starts on PCs that don't
-# have the Visual C++ Redistributable installed (VCRUNTIME140.dll)
+# have the Visual C++ Redistributable installed (VCRUNTIME140.dll).
+# `/OPT:REF` + `/OPT:ICF` remove unreferenced code/data and fold identical functions.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
 
 [target.aarch64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
 
 [target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--gc-sections"]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,--gc-sections"]
+
+[target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-Wl,--gc-sections"]
