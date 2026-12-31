@@ -128,8 +128,9 @@ rm -rf build
 EXTRA_MPV_ARGS=()
 if [ "$IS_MSYS" -eq 1 ]; then
   EXTRA_MPV_ARGS=(
+    -Dprefer_static=true
     -Dc_args="-Os -ffunction-sections -fdata-sections"
-    -Dc_link_args="-Wl,--gc-sections -static-libgcc"
+    -Dc_link_args="-Wl,--gc-sections -static-libgcc -static-libstdc++"
   )
 fi
 meson setup build \

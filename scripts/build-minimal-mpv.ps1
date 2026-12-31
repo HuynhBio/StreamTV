@@ -18,7 +18,7 @@
 param(
     [ValidateSet("auto", "msys2", "wsl", "docker")]
     [string]$Backend = "auto",
-    [string]$Msys2Root = "C:\msys64",
+    [string]$Msys2Root = "",
     [string]$WslDistro = "",
     [string]$FfmpegTag = "n7.1.1",
     [string]$MpvTag = "v0.40.0",
@@ -61,6 +61,39 @@ function Test-DockerReady {
     }
 }
 
+function Find-Msys2Root([string]$ExplicitRoot) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitRoot)) {
+        return $ExplicitRoot
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:MSYS2_ROOT)) {
+        $candidates.Add($env:MSYS2_ROOT)
+    }
+    foreach ($entry in ($env:PATH -split ';')) {
+        if ($entry -match '^(.*?)\\(mingw64|ucrt64|clang64|mingw32|usr)\\bin\\?$') {
+            $candidates.Add($Matches[1])
+        }
+    }
+    foreach ($p in @(
+        "C:\msys64",
+        "D:\msys64",
+        "E:\msys64",
+        "C:\tools\msys64",
+        "D:\tools\msys64",
+        "D:\SDK\msys64",
+        (Join-Path $env:LOCALAPPDATA "msys64")
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) { $candidates.Add($p) }
+    }
+    foreach ($dir in ($candidates | Select-Object -Unique)) {
+        if (Test-Path (Join-Path $dir "usr\bin\bash.exe")) {
+            return $dir
+        }
+    }
+    return "C:\msys64"
+}
+
+$Msys2Root = Find-Msys2Root $Msys2Root
 $MsysBash = Join-Path $Msys2Root "usr\bin\bash.exe"
 $HasMsys2 = Test-Path $MsysBash
 $HasWsl = Test-WslReady
@@ -103,8 +136,8 @@ switch ($Backend) {
         $env:CHERE_INVOKING = "1"
 
         if ($InstallDeps) {
-            Write-Host "`n[MSYS2] Installing MINGW64 build toolchain..." -ForegroundColor Yellow
-            & $MsysBash -lc "pacman -S --needed --noconfirm git make mingw-w64-x86_64-toolchain mingw-w64-x86_64-meson mingw-w64-x86_64-ninja mingw-w64-x86_64-nasm mingw-w64-x86_64-yasm mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cmake"
+            Write-Host "`n[MSYS2] Installing MINGW64 build toolchain ($Msys2Root)..." -ForegroundColor Yellow
+            & $MsysBash -lc "pacman -S --needed --noconfirm git make diffutils mingw-w64-x86_64-toolchain mingw-w64-x86_64-meson mingw-w64-x86_64-ninja mingw-w64-x86_64-nasm mingw-w64-x86_64-yasm mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cmake mingw-w64-x86_64-zlib mingw-w64-x86_64-libass mingw-w64-x86_64-python-jinja"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
 
