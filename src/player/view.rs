@@ -116,7 +116,7 @@ impl Render for VideoSurfaceView {
         let vf = self.video_frame.read(cx);
         let frame = vf.frame.clone();
         let auto_trim = vf.auto_trim;
-        let (mpv, vsize, backend, bound_wid, has_stream, has_error, in_pip) = {
+        let (mpv, vsize, backend, bound_wid, has_stream, has_error, in_pip, video_suspended) = {
             let pl = self.player.read(cx);
             (
                 pl.mpv(),
@@ -126,6 +126,7 @@ impl Render for VideoSurfaceView {
                 pl.current.is_some(),
                 pl.error.is_some(),
                 pl.is_in_pip(),
+                pl.is_video_suspended(),
             )
         };
         let (pip, preview) = self.surface_flags.get();
@@ -142,6 +143,7 @@ impl Render for VideoSurfaceView {
         let aspect_mode = aspect::Mode::parse(&store::settings_snapshot().aspect_mode);
         let scale = window.scale_factor();
         let active_owner = pip || preview || !in_pip;
+        let visible_in_window = active_owner && (!video_suspended || pip || preview);
         let view_wid = self
             .native_surface
             .borrow()
@@ -153,7 +155,7 @@ impl Render for VideoSurfaceView {
             view_wid,
             has_stream,
             has_error,
-            active_owner,
+            visible_in_window,
         );
         let native_surface = self.native_surface.clone();
 
@@ -243,6 +245,19 @@ impl Render for VideoSurfaceView {
         .absolute()
         .size_full()
     }
+}
+
+const OSD_MOUSE_MOVE_THROTTLE: Duration = Duration::from_millis(150);
+
+/// Returns `true` when mouse movement should reset the OSD hide timer and trigger a HUD repaint.
+/// While controls are already visible, moves within 150 ms are ignored so dragging the pointer
+/// across the video spawns at most ~6 timers/sec instead of 60–120/sec.
+pub fn should_notify_on_mouse_move(
+    controls_visible: bool,
+    last_activity: Instant,
+    now: Instant,
+) -> bool {
+    !controls_visible || now.saturating_duration_since(last_activity) >= OSD_MOUSE_MOVE_THROTTLE
 }
 
 pub struct PlayerView {
@@ -479,8 +494,12 @@ impl Render for PlayerView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, _, _, cx| {
-                this.poke(cx);
-                cx.notify();
+                let controls_visible = this.show_controls(this.player.read(cx));
+                if should_notify_on_mouse_move(controls_visible, this.last_activity, Instant::now())
+                {
+                    this.poke(cx);
+                    cx.notify();
+                }
             }))
             .when(settings.video_wheel_volume || compact_chrome, |d| {
                 d.on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -1596,6 +1615,10 @@ impl Render for PlayerView {
                                                     ),
                                                 );
                                                 this.video_surface.update(cx, |_, cx| cx.notify());
+                                                this.player.update(cx, |pl, cx| {
+                                                    pl.sync_aspect_mode(cx);
+                                                    cx.notify();
+                                                });
                                                 cx.notify();
                                             })),
                                     )
@@ -1836,5 +1859,30 @@ fn osd_btn(
             cx.stop_propagation();
             on_click(ev, window, cx);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn test_poke_throttle_skips_redundant_repaints_within_150ms() {
+        let t0 = Instant::now();
+        assert!(!should_notify_on_mouse_move(
+            true,
+            t0,
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(should_notify_on_mouse_move(
+            true,
+            t0,
+            t0 + Duration::from_millis(160)
+        ));
+        assert!(should_notify_on_mouse_move(
+            false,
+            t0,
+            t0 + Duration::from_millis(10)
+        ));
+    }
 }
 

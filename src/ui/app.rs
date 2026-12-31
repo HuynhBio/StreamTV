@@ -417,6 +417,21 @@ fn is_window_minimized(_window: &Window) -> bool {
     false
 }
 
+fn sync_main_window_minimize(window: &Window, minimized: bool, cx: &mut App) {
+    if !minimized {
+        crate::ui::pip::set_main_display(window, cx);
+    }
+    crate::ui::pip::main_window_minimized(minimized, cx);
+    player(cx).update(cx, |pl, cx| {
+        let suspend = crate::player::controller::should_suspend_video(
+            minimized,
+            pl.is_in_pip(),
+            pl.is_recording(),
+        );
+        pl.set_video_suspended(suspend, cx);
+    });
+}
+
 impl Shell {
     pub fn new(app: Entity<AppView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let pl = player(cx);
@@ -479,17 +494,13 @@ impl Shell {
 
         let _activation = cx.observe_window_activation(window, |_, window, cx| {
             if window.is_window_active() {
-                crate::ui::pip::set_main_display(window, cx);
-                crate::ui::pip::main_window_minimized(false, cx);
+                sync_main_window_minimize(window, is_window_minimized(window), cx);
             }
         });
 
         let _bounds = cx.observe_window_bounds(window, |this: &mut Shell, window, cx| {
             let minimized = is_window_minimized(window);
-            if !minimized {
-                crate::ui::pip::set_main_display(window, cx);
-            }
-            crate::ui::pip::main_window_minimized(minimized, cx);
+            sync_main_window_minimize(window, minimized, cx);
 
             let fs = window.is_fullscreen();
             let ui = cx.default_global::<UiState>();
@@ -1796,7 +1807,10 @@ impl AppView {
                 let pl = player(cx);
                 let vf = pl.read(cx).video_frame.clone();
                 vf.update(cx, |_, cx| cx.notify());
-                pl.update(cx, |_, cx| cx.notify());
+                pl.update(cx, |pl, cx| {
+                    pl.sync_aspect_mode(cx);
+                    cx.notify();
+                });
             }
             Some(Action::PlayPause) if !ev.is_held => {
                 player(cx).update(cx, |pl, cx| {
@@ -2119,7 +2133,7 @@ impl AppView {
                                 .hover(move |s| s.bg(p.hover).text_color(p.text))
                                 .child("—")
                                 .on_click(|_, window, cx| {
-                                    pip::main_window_minimized(true, cx);
+                                    sync_main_window_minimize(window, true, cx);
                                     #[cfg(windows)]
                                     if crate::tray::hide(window) {
                                         crate::idle_inhibit::set_main_visible(cx, false);
@@ -2437,7 +2451,7 @@ impl AppView {
                         .child(div().w(px(1.)).h(px(16.)).bg(p.border).mx(px(2.)))
                         .child(
                             icon_button("win-min", "minus", cx).on_click(|_, window, cx| {
-                                pip::main_window_minimized(true, cx);
+                                sync_main_window_minimize(window, true, cx);
                                 #[cfg(windows)]
                                 if crate::tray::hide(window) {
                                     crate::idle_inhibit::set_main_visible(cx, false);
@@ -2863,7 +2877,7 @@ impl AppView {
                             .child(div().w(px(1.)).h(px(16.)).bg(p.border).mx(px(4.)))
                             .child(
                                 icon_button("win-min", "minus", cx).on_click(|_, window, cx| {
-                                    pip::main_window_minimized(true, cx);
+                                    sync_main_window_minimize(window, true, cx);
                                     #[cfg(windows)]
                                     if crate::tray::hide(window) {
                                         crate::idle_inhibit::set_main_visible(cx, false);

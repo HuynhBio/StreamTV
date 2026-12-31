@@ -252,6 +252,14 @@ pub fn build_cache_options(
     }
 }
 
+const CROPDETECT_VF: &str = "@cropdetect:lavfi=[cropdetect=limit=24:round=2:reset=30]";
+
+/// Returns `true` when hidden/minimized main-window video decoding should be suspended
+/// (`vid=no`), preserving audio and never interrupting PiP or active `stream-record`.
+pub fn should_suspend_video(window_minimized: bool, in_pip: bool, is_recording: bool) -> bool {
+    window_minimized && !in_pip && !is_recording
+}
+
 /// Dedicated 60 fps video frame state, decoupled from `Player` metadata so high-frequency
 /// frame updates only repaint the video canvas without waking HUD, sidebar, or titlebar observers.
 #[derive(Default)]
@@ -303,6 +311,10 @@ pub struct Player {
     pub recording_path: Option<String>,
     pub recording_started_at: Option<Instant>,
     in_pip: bool,
+    video_suspended: bool,
+    saved_vid_before_suspend: Option<String>,
+    cropdetect_active: bool,
+    cropdetect_task: Option<Task<()>>,
     standalone: bool,
     timeshift_cache_active: bool,
     load_serial: u64,
@@ -374,6 +386,10 @@ impl Player {
             recording_path: None,
             recording_started_at: None,
             in_pip: false,
+            video_suspended: false,
+            saved_vid_before_suspend: None,
+            cropdetect_active: false,
+            cropdetect_task: None,
             standalone,
             timeshift_cache_active: false,
             load_serial: 0,
@@ -440,6 +456,8 @@ impl Player {
         self.bound_wid = None;
         self.native_wid = None;
         self.native_gpu_disabled = true;
+        self.cropdetect_active = false;
+        self.cropdetect_task = None;
         *self.native_surface.borrow_mut() = None;
         if crate::perf::on() {
             eprintln!("[mpv] native GPU surface unavailable ({reason}); falling back to sw");
@@ -630,6 +648,8 @@ impl Player {
                 self.bound_wid = bound_wid;
                 self.init_error = None;
                 self.timeshift_cache_active = false;
+                self.cropdetect_active = false;
+                self.cropdetect_task = None;
                 self.mpv = Some(m.clone());
                 self._event_task = Some(cx.spawn(async move |this, cx| {
                     use futures::StreamExt;
@@ -642,6 +662,7 @@ impl Player {
                         }
                     }
                 }));
+                self.sync_aspect_mode(cx);
                 Some(m)
             }
             Err(e) => {
@@ -881,6 +902,8 @@ impl Player {
         self.time = 0.0;
         self.duration = 0.0;
         self.auto_crop = super::aspect::AutoCrop::default();
+        mpv.set("video-crop", "");
+        self.sync_aspect_mode(cx);
 
         // Reset per-stream headers & demuxer options cleanly before every channel switch.
         // Re-sanitize all header values & names at the sink to prevent CRLF / option injection.
@@ -998,7 +1021,12 @@ impl Player {
             mpv.set("http-proxy", "");
         }
 
-        mpv.set("vid", "auto");
+        if self.video_suspended {
+            self.saved_vid_before_suspend = Some("auto".to_string());
+            mpv.set("vid", "no");
+        } else {
+            mpv.set("vid", "auto");
+        }
         mpv.set("aid", "auto");
         mpv.set_flag("pause", false);
 
@@ -1243,11 +1271,19 @@ impl Player {
         }
         self.load_serial = self.load_serial.wrapping_add(1);
         self.watchdog = None;
+        self.cropdetect_task = None;
+        self.saved_vid_before_suspend = None;
         self.stop_active_ace();
         if let Some(mpv) = &self.mpv {
             mpv.reset_presented_frames();
+            if self.cropdetect_active {
+                mpv.set("vf", "");
+                mpv.set("video-crop", "");
+            }
             let _ = mpv.command(&["stop"]);
         }
+        self.cropdetect_active = false;
+        self.auto_crop = super::aspect::AutoCrop::default();
         self.current = None;
         self.active_channel = None;
         self.streams.clear();
@@ -1384,7 +1420,11 @@ impl Player {
         {
             let target_id = t.id;
             let label = t.display_label();
-            mpv.set("vid", &target_id.to_string());
+            if self.video_suspended {
+                self.saved_vid_before_suspend = Some(target_id.to_string());
+            } else {
+                mpv.set("vid", &target_id.to_string());
+            }
             for tr in &mut self.tracks {
                 if tr.kind == TrackKind::Video {
                     tr.selected = tr.id == target_id;
@@ -1490,6 +1530,9 @@ impl Player {
             toast(cx, translate("No active stream to record"));
             return;
         };
+        if self.video_suspended {
+            self.set_video_suspended(false, cx);
+        }
         let Some(mpv) = &self.mpv else { return };
         let s = store::settings_snapshot();
         let dir = crate::iptv::record::recordings_dir();
@@ -1588,10 +1631,154 @@ impl Player {
         self.in_pip
     }
 
+    pub fn is_video_suspended(&self) -> bool {
+        self.video_suspended
+    }
+
     pub fn set_in_pip(&mut self, in_pip: bool, cx: &mut Context<Self>) {
         self.in_pip = in_pip;
+        if in_pip && self.video_suspended {
+            self.set_video_suspended(false, cx);
+        }
         self.refresh_idle_guard(cx);
         cx.notify();
+    }
+
+    /// Suspends (`vid=no`) or resumes (`vid=<prev>`) video decoding when the main window
+    /// is hidden/minimized, hiding or showing the native GPU child surface accordingly.
+    pub fn set_video_suspended(&mut self, suspended: bool, cx: &mut Context<Self>) {
+        if self.video_suspended == suspended {
+            return;
+        }
+        if suspended {
+            let prev_vid = self
+                .mpv
+                .as_ref()
+                .and_then(|mpv| mpv.get_string("vid"))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && v != "no")
+                .or_else(|| {
+                    self.video_tracks()
+                        .into_iter()
+                        .find(|t| t.selected)
+                        .map(|t| t.id.to_string())
+                })
+                .unwrap_or_else(|| "auto".to_string());
+            self.saved_vid_before_suspend = Some(prev_vid);
+            self.video_suspended = true;
+            if let Some(mpv) = &self.mpv {
+                mpv.set("vid", "no");
+            }
+            if let Some(surf) = self.native_surface.borrow_mut().as_mut() {
+                surf.set_visible(false);
+            }
+        } else {
+            let prev_vid = self
+                .saved_vid_before_suspend
+                .take()
+                .unwrap_or_else(|| "auto".to_string());
+            self.video_suspended = false;
+            if let Some(mpv) = &self.mpv {
+                mpv.set("vid", &prev_vid);
+                mpv.redraw();
+            }
+            if self.render_backend == RenderBackend::NativeGpu
+                && self.current.is_some()
+                && self.error.is_none()
+                && !self.in_pip
+                && let Some(surf) = self.native_surface.borrow_mut().as_mut()
+            {
+                surf.set_visible(true);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Synchronizes `libmpv` `cropdetect` video filter & 1 Hz metadata polling when
+    /// `aspect_mode == "auto"` in `RenderBackend::NativeGpu` mode, and clears `vf`
+    /// when leaving `"auto"` mode.
+    pub fn sync_aspect_mode(&mut self, cx: &mut Context<Self>) {
+        let auto_mode = store::settings_snapshot().aspect_mode == "auto";
+        let wants_native_cropdetect =
+            auto_mode && self.render_backend == RenderBackend::NativeGpu && self.mpv.is_some();
+
+        if !wants_native_cropdetect {
+            self.cropdetect_task = None;
+            if self.cropdetect_active {
+                self.cropdetect_active = false;
+                if let Some(mpv) = &self.mpv {
+                    mpv.set("vf", "");
+                    mpv.set("video-crop", "");
+                }
+            }
+            if !auto_mode {
+                self.auto_crop = super::aspect::AutoCrop::default();
+                self.video_frame.update(cx, |vf, cx| {
+                    if vf.auto_trim != (0.0, 0.0) {
+                        vf.auto_trim = (0.0, 0.0);
+                        cx.notify();
+                    }
+                });
+            }
+            return;
+        }
+
+        if !self.cropdetect_active {
+            if let Some(mpv) = &self.mpv {
+                mpv.set("vf", CROPDETECT_VF);
+            }
+            self.cropdetect_active = true;
+        }
+
+        if self.cropdetect_task.is_none() {
+            self.cropdetect_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(1))
+                        .await;
+                    let keep = this
+                        .update(cx, |pl, cx| pl.poll_native_cropdetect(cx))
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn poll_native_cropdetect(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.render_backend != RenderBackend::NativeGpu
+            || store::settings_snapshot().aspect_mode != "auto"
+        {
+            self.sync_aspect_mode(cx);
+            return false;
+        }
+        let Some(mpv) = &self.mpv else {
+            self.cropdetect_active = false;
+            self.cropdetect_task = None;
+            return false;
+        };
+        if self.current.is_none() || self.paused || self.video_suspended {
+            return true;
+        }
+        let (vw, vh) = self.video_size;
+        if vw <= 0.0 || vh <= 0.0 {
+            return true;
+        }
+        if let Some(raw) = mpv.get_string("vf-metadata/cropdetect") {
+            let detected = super::aspect::parse_cropdetect_metadata(&raw, vw as f32, vh as f32);
+            if self.auto_crop.feed(detected) {
+                let trim = self.auto_crop.trim;
+                let crop_prop = super::aspect::mpv_video_crop(trim, vw, vh).unwrap_or_default();
+                mpv.set("video-crop", &crop_prop);
+                self.video_frame.update(cx, |vf, cx| {
+                    vf.auto_trim = trim;
+                    cx.notify();
+                });
+            }
+        }
+        true
     }
 
     pub fn refresh_idle_guard(&self, cx: &mut App) {
@@ -1750,5 +1937,13 @@ mod tests {
         assert!(Arc::ptr_eq(&evicted, &f1));
         assert!(Arc::ptr_eq(state.old_frame.as_ref().unwrap(), &f2));
         assert!(Arc::ptr_eq(state.frame.as_ref().unwrap(), &f3));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_hidden_window_suspends_and_resumes_video() {
+        assert!(should_suspend_video(true, false, false)); // minimized, no PiP, not recording -> suspend
+        assert!(!should_suspend_video(true, true, false)); // minimized, PiP active -> keep running
+        assert!(!should_suspend_video(true, false, true)); // minimized, recording active -> keep running
+        assert!(!should_suspend_video(false, false, false)); // visible -> keep running
     }
 }

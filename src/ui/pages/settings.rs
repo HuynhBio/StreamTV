@@ -2017,7 +2017,10 @@ impl SettingsPage {
                             let pl = player_ctrl::player(cx);
                             let vf = pl.read(cx).video_frame.clone();
                             vf.update(cx, |_, cx| cx.notify());
-                            pl.update(cx, |_, cx| cx.notify());
+                            pl.update(cx, |pl, cx| {
+                                pl.sync_aspect_mode(cx);
+                                cx.notify();
+                            });
                             notify_settings_page(&sp, cx);
                         },
                     )

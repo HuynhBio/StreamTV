@@ -193,6 +193,105 @@ pub fn detect_bars(data: &[u8], w: u32, h: u32) -> Option<(f32, f32)> {
     Some((tx as f32 / w as f32, ty as f32 / h as f32))
 }
 
+fn parse_cropdetect_number(val: &serde_json::Value) -> Option<f32> {
+    match val {
+        serde_json::Value::Number(n) => n.as_f64().map(|v| v as f32),
+        serde_json::Value::String(s) => s.trim().parse::<f32>().ok(),
+        _ => None,
+    }
+}
+
+/// Parses `libmpv`'s `vf-metadata/cropdetect` (JSON object or `key=value` text) into
+/// normalized `(horiz_trim, vert_trim)` fractions matching [`detect_bars`] semantics.
+pub fn parse_cropdetect_metadata(raw: &str, video_w: f32, video_h: f32) -> Option<(f32, f32)> {
+    if !video_w.is_finite() || !video_h.is_finite() || video_w <= 0.0 || video_h <= 0.0 {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (mut x, mut y, mut w, mut h) = (None, None, None, None);
+    let (mut x1, mut x2, mut y1, mut y2) = (None, None, None, None);
+    let mut assign = |k: &str, v: f32| {
+        if !v.is_finite() {
+            return;
+        }
+        let key = k.trim().strip_prefix("lavfi.cropdetect.").unwrap_or(k.trim());
+        match key {
+            "x" => x = Some(v),
+            "y" => y = Some(v),
+            "w" => w = Some(v),
+            "h" => h = Some(v),
+            "x1" => x1 = Some(v),
+            "x2" => x2 = Some(v),
+            "y1" => y1 = Some(v),
+            "y2" => y2 = Some(v),
+            _ => {}
+        }
+    };
+
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        for (k, val) in &map {
+            if let Some(num) = parse_cropdetect_number(val) {
+                assign(k, num);
+            }
+        }
+    } else {
+        for line in trimmed.split(['\n', '\r', ',', ';']) {
+            for token in line.split_whitespace() {
+                if let Some((k, val)) = token.split_once('=').or_else(|| token.split_once(':')) {
+                    let clean_v = val.trim().trim_matches('"').trim_matches('\'');
+                    if let Ok(num) = clean_v.parse::<f32>() {
+                        assign(k.trim_matches('"'), num);
+                    }
+                }
+            }
+        }
+    }
+
+    let (cx, cy, cw, ch) = match (x, y, w, h) {
+        (Some(cx), Some(cy), Some(cw), Some(ch)) => (cx, cy, cw, ch),
+        _ => match (x1, x2, y1, y2) {
+            (Some(lx), Some(rx), Some(ty), Some(by)) => (lx, ty, rx - lx + 1.0, by - ty + 1.0),
+            _ => return None,
+        },
+    };
+    if cw <= 0.0 || ch <= 0.0 {
+        return None;
+    }
+
+    let left = cx.max(0.0);
+    let right = (video_w - (cx + cw)).max(0.0);
+    let top = cy.max(0.0);
+    let bottom = (video_h - (cy + ch)).max(0.0);
+    let horiz = left.min(right) / video_w;
+    let vert = top.min(bottom) / video_h;
+    if horiz > MAX_TRIM || vert > MAX_TRIM {
+        return None;
+    }
+    Some((horiz.clamp(0.0, MAX_TRIM), vert.clamp(0.0, MAX_TRIM)))
+}
+
+/// Converts normalized `(horiz_trim, vert_trim)` into an `mpv` `video-crop` geometry string
+/// (`WxH+X+Y`), returning `None` when no cropping is needed.
+pub fn mpv_video_crop(trim: (f32, f32), video_w: f64, video_h: f64) -> Option<String> {
+    if !video_w.is_finite()
+        || !video_h.is_finite()
+        || video_w <= 0.0
+        || video_h <= 0.0
+        || (trim.0 <= 0.0 && trim.1 <= 0.0)
+    {
+        return None;
+    }
+    let x = (trim.0.clamp(0.0, MAX_TRIM) * video_w as f32).round().max(0.0) as u32;
+    let y = (trim.1.clamp(0.0, MAX_TRIM) * video_h as f32).round().max(0.0) as u32;
+    let w = (video_w as f32 - 2.0 * x as f32).round().max(1.0) as u32;
+    let h = (video_h as f32 - 2.0 * y as f32).round().max(1.0) as u32;
+    Some(format!("{w}x{h}+{x}+{y}"))
+}
+
 /// Bars this close are the same bars.
 const TOLERANCE: f32 = 0.006;
 /// Detections in a row it takes before the picture zooms in further.
@@ -390,5 +489,16 @@ mod tests {
         assert_eq!(next_mode("bogus"), "original");
         assert_eq!(Mode::parse("bogus"), Mode::Original);
         assert_eq!(Mode::parse("21:9"), Mode::Ratio(2.39));
+    }
+
+    #[test]
+    fn test_parse_cropdetect_metadata_computes_normalized_trim() {
+        // JSON or key-value from mpv `vf-metadata/cropdetect` (x1/x2/y1/y2 or w/h/x/y)
+        let trim = parse_cropdetect_metadata(
+            r#"{"lavfi.cropdetect.x":"0","lavfi.cropdetect.y":"140","lavfi.cropdetect.w":"1920","lavfi.cropdetect.h":"800"}"#,
+            1920.0,
+            1080.0,
+        );
+        assert!(trim.is_some());
     }
 }
